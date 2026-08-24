@@ -13,7 +13,7 @@ use crate::config::{
 };
 use crate::logging::LogHandle;
 use crate::proxy::{server, AppState, ModelHealth};
-use crate::usage::{usage_provider_for, UsageSnapshot};
+use crate::usage::{usage_provider_for, UsageError, UsageSnapshot};
 
 #[tauri::command]
 pub async fn get_providers(state: State<'_, AppState>) -> Result<Vec<Provider>, String> {
@@ -478,12 +478,21 @@ pub async fn provider_has_usage_sk(
     Ok(state.secrets.get_usage_sk(&provider_id).map_err(|e| e.to_string())?.is_some())
 }
 
-/// Query a provider's usage snapshot (60s cache). Errors degrade to an `Err` string for the UI.
+/// 用量查询失败的结构化错误：kind 驱动前端文案/样式映射，detail 是原始细节
+/// (tooltip 展示)。kind 字面量与前端 `src/lib/types.ts` 保持一致。
+#[derive(Clone, Debug, Serialize)]
+pub struct UsageErrorInfo {
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Query a provider's usage snapshot (60s cache). Errors degrade to a structured
+/// `UsageErrorInfo` (kind + detail) for the UI.
 #[tauri::command]
 pub async fn get_usage(
     state: State<'_, AppState>,
     provider_id: String,
-) -> Result<UsageSnapshot, String> {
+) -> Result<UsageSnapshot, UsageErrorInfo> {
     query_usage(&state, &provider_id).await
 }
 
@@ -503,7 +512,7 @@ pub async fn get_usage_statistics(
 pub struct UsageEntry {
     pub provider_id: String,
     pub snapshot: Option<UsageSnapshot>,
-    pub error: Option<String>,
+    pub error: Option<UsageErrorInfo>,
 }
 
 #[tauri::command]
@@ -1294,7 +1303,7 @@ pub async fn clear_request_log(
 
 /// Core usage query with cache. Reads config for base_url + AK, the keyring for the api key and
 /// the usage SK. Mirrors the breaker's `usage_snapshot_realtime` path (but cache-aware).
-pub(crate) async fn query_usage(state: &AppState, provider_id: &str) -> Result<UsageSnapshot, String> {
+pub(crate) async fn query_usage(state: &AppState, provider_id: &str) -> Result<UsageSnapshot, UsageErrorInfo> {
     let now = state.clock.now_secs();
     if let Some(cached) = state.usage_cache.get(provider_id, now) {
         return Ok(cached);
@@ -1304,18 +1313,26 @@ pub(crate) async fn query_usage(state: &AppState, provider_id: &str) -> Result<U
         let p = cfg.providers
             .iter()
             .find(|p| p.id == provider_id)
-            .ok_or_else(|| format!("provider {provider_id} not found"))?;
+            .ok_or_else(|| UsageErrorInfo {
+                kind: "other".into(),
+                detail: format!("provider {provider_id} not found"),
+            })?;
         (p.openai_base_url.clone().unwrap_or_default(), p.vendor.clone())
     };
     // AK from config + SK from keyring (the SK is never persisted in config).
     let usage_creds = state.usage_creds(provider_id).await;
-    let provider = usage_provider_for(&vendor)
-        .ok_or_else(|| format!("服务商 '{vendor}' 不支持用量查询"))?;
-    let api_key = state.secrets.get_key(provider_id).map_err(|e| e.to_string())?;
+    let provider = usage_provider_for(&vendor).ok_or_else(|| UsageErrorInfo {
+        kind: "unsupported".into(),
+        detail: format!("服务商 '{vendor}' 不支持用量查询"),
+    })?;
+    let api_key = state
+        .secrets
+        .get_key(provider_id)
+        .map_err(|e| UsageErrorInfo { kind: "other".into(), detail: e.to_string() })?;
     let snap = provider
         .query(api_key.as_deref(), usage_creds.as_ref(), &base_url)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e: UsageError| UsageErrorInfo { kind: e.kind().into(), detail: e.to_string() })?;
     state.usage_cache.set(provider_id, snap.clone(), now);
     state.notify_usage_snapshot(provider_id, &snap);
     Ok(snap)
@@ -2302,6 +2319,53 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("reset never applied");
+    }
+
+    // ---- query_usage 结构化错误(spec 2026-08-24)----
+
+    #[tokio::test]
+    async fn query_usage_missing_provider_is_other_kind() {
+        use crate::proxy::AppStateInner;
+        let dir = tempfile::tempdir().unwrap();
+        let state: AppState =
+            Arc::new(AppStateInner::load(dir.path(), Arc::new(MemoryStore::default())).unwrap());
+        let err = query_usage(&state, "nope").await.unwrap_err();
+        assert_eq!(err.kind, "other");
+        assert!(err.detail.contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn query_usage_unknown_vendor_is_unsupported_kind() {
+        use crate::proxy::AppStateInner;
+        let dir = tempfile::tempdir().unwrap();
+        let state: AppState =
+            Arc::new(AppStateInner::load(dir.path(), Arc::new(MemoryStore::default())).unwrap());
+        {
+            let mut cfg = state.config.read().await.clone();
+            cfg.providers.push(Provider {
+                id: "p9".into(),
+                vendor: "custom-vendor".into(),
+                display_name: "自定义".into(),
+                openai_base_url: Some("https://x/v1".into()),
+                anthropic_base_url: None,
+                usage_creds: None,
+            });
+            *state.config.write().await = cfg;
+        }
+        let err = query_usage(&state, "p9").await.unwrap_err();
+        assert_eq!(err.kind, "unsupported");
+        assert!(err.detail.contains("custom-vendor"));
+    }
+
+    #[tokio::test]
+    async fn query_usage_missing_key_is_not_configured_kind() {
+        use crate::proxy::AppStateInner;
+        let dir = tempfile::tempdir().unwrap();
+        let state: AppState =
+            Arc::new(AppStateInner::load(dir.path(), Arc::new(MemoryStore::default())).unwrap());
+        cfg_with_zhipu_provider(&state).await; // id=p1, vendor=zhipu, keyring 无 key
+        let err = query_usage(&state, "p1").await.unwrap_err();
+        assert_eq!(err.kind, "not_configured");
     }
 
     // ---- model_catalog_sizes / set_custom_output_size（spec §2）----
