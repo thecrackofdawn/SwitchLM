@@ -2368,6 +2368,22 @@ mod tests {
         assert_eq!(err.kind, "not_configured");
     }
 
+    #[test]
+    fn usage_entry_error_serializes_kind_and_detail() {
+        // types.ts 手工镜像的唯一锁定：错误路径的序列化形状必须是 {error: {kind, detail}}
+        //（serde 无 rename，字段名原样到达前端）。
+        let entry = UsageEntry {
+            provider_id: "p1".into(),
+            snapshot: None,
+            error: Some(UsageErrorInfo { kind: "auth".into(), detail: "HTTP 401".into() }),
+        };
+        let v = serde_json::to_value(&entry).unwrap();
+        assert_eq!(v["error"]["kind"], "auth");
+        assert_eq!(v["error"]["detail"], "HTTP 401");
+        assert_eq!(v["provider_id"], "p1");
+        assert!(v["snapshot"].is_null());
+    }
+
     // ---- model_catalog_sizes / set_custom_output_size（spec §2）----
 
     #[tokio::test]
