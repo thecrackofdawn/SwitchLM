@@ -1,5 +1,6 @@
 import type { Provider, UsageEntry, UsageSnapshot, UsageTier } from "./types";
 import { hasUsageAdapter, isUsageSupportedVendor } from "./selectLabel";
+import { errorMeta } from "./usageError";
 
 // Low-balance warn floor for consumption providers, in the same units as `snapshot.remaining`.
 // Currency-specific (CNY today) — revisit if a non-CNY consumption vendor is added.
@@ -133,15 +134,21 @@ export function deriveQuotaChips(
     const label = provider.display_name;
     const snap = entry.snapshot;
 
-    // No snapshot: an adapted vendor's query actually failed → "查询失败"; a known vendor without an
+    // No snapshot: an adapted vendor's query actually failed → kind 映射文案
+    // (认证失败/网络异常/未配置密钥/千问未登录…); a known vendor without an
     // adapter → "不支持". Both render a neutral placeholder chip.
     if (!snap) {
       const supported = hasUsageAdapter(provider.vendor);
+      const meta = errorMeta(entry.error?.kind, provider.vendor);
       chips.push({
         key: entry.provider_id,
         label,
-        text: supported ? "查询失败" : "不支持",
-        tooltip: supported ? (entry.error?.detail ?? undefined) : "该服务商暂不支持用量查询",
+        text: supported ? meta.text : "不支持",
+        tooltip: supported
+          ? entry.error?.detail
+            ? `${meta.text}\n${entry.error.detail}`
+            : meta.text
+          : "该服务商暂不支持用量查询",
         status: "neutral",
       });
       continue;

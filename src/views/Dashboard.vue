@@ -238,7 +238,7 @@ const hasRoutes = computed(() => config.profiles.length > 0);
           <template #trigger>
             <NTag :type="tagType(c.status)" size="small" round><span class="quota__name">{{ c.label }}</span> {{ c.text }}</NTag>
           </template>
-          {{ c.tooltip }}
+          <div style="max-width: 360px; word-break: break-all; white-space: pre-line">{{ c.tooltip }}</div>
         </NTooltip>
       </NSpace>
       <span v-else class="quota__empty mono">—</span>
