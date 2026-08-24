@@ -192,6 +192,21 @@ pub enum UsageError {
     CodingPlan(String),
 }
 
+impl UsageError {
+    /// 错误类别(前端按此映射中文文案与样式)。保持与 `UsageErrorInfo.kind`
+    /// (commands.rs)及前端 `src/lib/types.ts` 的 kind 字面量一致。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            UsageError::NotConfigured => "not_configured",
+            UsageError::UnsupportedByProvider => "unsupported",
+            UsageError::Network(_) => "network",
+            UsageError::AuthFailed(_) => "auth",
+            UsageError::Parse(_) => "parse",
+            UsageError::CodingPlan(_) => "other",
+        }
+    }
+}
+
 /// Per-provider usage/quota adapter. Each impl uses the credentials it needs: 智谱 uses the
 /// inference `api_key` (Bearer); 火山 uses `usage_creds` (AK/SK, control-plane OpenAPI Sig V4).
 /// `base_url` is the provider's configured base URL (adapters derive their management endpoint).
@@ -281,6 +296,16 @@ mod tests {
         let c = UsageCache::new(60);
         c.set("zhipu", snap(50.0), 1000);
         assert!(c.get("zhipu", 1060).is_none()); // exactly ttl -> expired (now - stored < ttl is false)
+    }
+
+    #[test]
+    fn usage_error_kind_mapping() {
+        assert_eq!(UsageError::NotConfigured.kind(), "not_configured");
+        assert_eq!(UsageError::UnsupportedByProvider.kind(), "unsupported");
+        assert_eq!(UsageError::Network("x".into()).kind(), "network");
+        assert_eq!(UsageError::AuthFailed("x".into()).kind(), "auth");
+        assert_eq!(UsageError::Parse("x".into()).kind(), "parse");
+        assert_eq!(UsageError::CodingPlan("x".into()).kind(), "other");
     }
 
     #[test]
