@@ -141,7 +141,7 @@ export function deriveQuotaChips(
         key: entry.provider_id,
         label,
         text: supported ? "查询失败" : "不支持",
-        tooltip: supported ? (entry.error ?? undefined) : "该服务商暂不支持用量查询",
+        tooltip: supported ? (entry.error?.detail ?? undefined) : "该服务商暂不支持用量查询",
         status: "neutral",
       });
       continue;

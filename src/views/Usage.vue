@@ -37,19 +37,35 @@ interface UsageCard extends UsageEntry {
   usageUrl?: string;
 }
 
+/** kind → 错误行文案 + NTag 颜色(spec 2026-08-24)。未知 kind 回落 other。 */
+const ERROR_KIND_META: Record<string, { text: string; type: "error" | "warning" }> = {
+  auth: { text: "认证失败，请检查密钥", type: "error" },
+  not_configured: { text: "未配置密钥", type: "error" },
+  network: { text: "网络异常，稍后自动重试", type: "warning" },
+  parse: { text: "响应解析失败", type: "warning" },
+  unsupported: { text: "不支持用量查询", type: "error" },
+  other: { text: "查询失败", type: "error" },
+};
+function errorMeta(kind?: string | null) {
+  return (kind && ERROR_KIND_META[kind]) || ERROR_KIND_META.other;
+}
+
 const cards = computed<UsageCard[]>(() =>
-  runtime.usage.map((entry) => {
-    const provider = config.providers.find((p) => p.id === entry.provider_id);
-    return {
-      ...entry,
-      name: provider ? provider.display_name : entry.provider_id,
-      vendor: provider?.vendor ?? null,
-      rows: windows.map((w) => {
-        const t = entry.snapshot?.tiers?.find((x) => x.window === w.key);
-        return { key: w.key, label: w.label, pct: t?.used_pct ?? null, reset: t?.reset_at ?? null };
-      }),
-    };
-  }),
+  runtime.usage
+    // 不支持用量查询的厂商(如自定义 vendor)整卡隐藏——正常态,不是故障(spec)
+    .filter((entry) => entry.error?.kind !== "unsupported")
+    .map((entry) => {
+      const provider = config.providers.find((p) => p.id === entry.provider_id);
+      return {
+        ...entry,
+        name: provider ? provider.display_name : entry.provider_id,
+        vendor: provider?.vendor ?? null,
+        rows: windows.map((w) => {
+          const t = entry.snapshot?.tiers?.find((x) => x.window === w.key);
+          return { key: w.key, label: w.label, pct: t?.used_pct ?? null, reset: t?.reset_at ?? null };
+        }),
+      };
+    }),
 );
 
 /** 窗口 key(与后端 tiers 一致)→ stats 字段。 */
@@ -266,8 +282,14 @@ usePolling(() => runtime.refresh(), () => refreshSecs.value * 1000);
                 </NTooltip>
                 <NTag v-else-if="c.snapshot?.plan" size="small" type="info">{{ c.snapshot.plan }}</NTag>
               </NSpace>
-              <NTag v-if="c.error" type="error" size="small">{{ c.error }}</NTag>
             </NSpace>
+
+            <NTooltip v-if="c.error" placement="top">
+              <template #trigger>
+                <NTag :type="errorMeta(c.error.kind).type" size="small">{{ errorMeta(c.error.kind).text }}</NTag>
+              </template>
+              <div style="max-width: 360px; word-break: break-all">{{ c.error.detail }}</div>
+            </NTooltip>
 
         <!-- Consumption billing (e.g. DeepSeek): show balance only -->
         <template v-if="c.snapshot">

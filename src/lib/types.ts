@@ -101,10 +101,17 @@ export interface UsageTier {
   reset_at?: number | null;
 }
 
+/** 用量查询失败的结构化错误(和 Rust commands::UsageErrorInfo 镜像)。
+ *  kind: "auth" | "network" | "parse" | "not_configured" | "unsupported" | "other" */
+export interface UsageErrorInfo {
+  kind: string;
+  detail: string;
+}
+
 export interface UsageEntry {
   provider_id: string;
   snapshot?: UsageSnapshot | null;
-  error?: string | null;
+  error?: UsageErrorInfo | null;
 }
 
 /** 每服务商用量统计(和 Rust statistics::WindowStats 镜像,snake_case)。 */
