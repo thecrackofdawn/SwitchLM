@@ -9,6 +9,7 @@ import draggable from "vuedraggable";
 import { usePolling } from "../lib/usePolling";
 import { vendorLabel } from "../lib/selectLabel";
 import { getProviderUsageUrl } from "../lib/commands";
+import { errorMeta } from "../lib/usageError";
 import { openUrl } from '@tauri-apps/plugin-opener';
 
 const msg = useMessage();
@@ -35,19 +36,6 @@ interface UsageCard extends UsageEntry {
   vendor: string | null;
   rows: TierRow[];
   usageUrl?: string;
-}
-
-/** kind → 错误行文案 + NTag 颜色(spec 2026-08-24)。未知 kind 回落 other。 */
-const ERROR_KIND_META: Record<string, { text: string; type: "error" | "warning" }> = {
-  auth: { text: "认证失败，请检查密钥", type: "error" },
-  not_configured: { text: "未配置密钥", type: "error" },
-  network: { text: "网络异常，稍后自动重试", type: "warning" },
-  parse: { text: "响应解析失败", type: "warning" },
-  unsupported: { text: "不支持用量查询", type: "error" },
-  other: { text: "查询失败", type: "error" },
-};
-function errorMeta(kind?: string | null) {
-  return (kind && ERROR_KIND_META[kind]) || ERROR_KIND_META.other;
 }
 
 const cards = computed<UsageCard[]>(() =>
@@ -286,7 +274,7 @@ usePolling(() => runtime.refresh(), () => refreshSecs.value * 1000);
 
             <NTooltip v-if="c.error" placement="top">
               <template #trigger>
-                <NTag :type="errorMeta(c.error.kind).type" size="small">{{ errorMeta(c.error.kind).text }}</NTag>
+                <NTag :type="errorMeta(c.error.kind, c.vendor).type" size="small">{{ errorMeta(c.error.kind, c.vendor).text }}</NTag>
               </template>
               <div style="max-width: 360px; word-break: break-all">{{ c.error.detail }}</div>
             </NTooltip>
