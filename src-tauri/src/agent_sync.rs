@@ -531,7 +531,9 @@ pub async fn sync_round(
         let notes_changed = status.last_notes().as_deref() != Some(note_set.as_str());
         if notes_changed && !plan.notes.is_empty() {
             for note in &plan.notes {
-                tracing::warn!(target: "switchlm::sync", "{note}");
+                // 前缀点名功能与目标文件：裸的 "skip 'x'（未匹配任何路由）" 会被误读成
+                // 代理转发路径的跳过日志。
+                tracing::warn!(target: "switchlm::sync", "上下文同步(Claude Code settings.json): {note}");
             }
         }
         status.record_notes(if plan.notes.is_empty() { None } else { Some(note_set) });
@@ -769,7 +771,8 @@ pub async fn sync_opencode_round(
         let changed_notes = status.oc_notes().as_deref() != Some(note_set.as_str());
         if changed_notes && !notes.is_empty() {
             for n in &notes {
-                tracing::warn!(target: "switchlm::sync", "{n}");
+                // 同 Claude 轮：前缀区分于代理转发路径的日志。
+                tracing::warn!(target: "switchlm::sync", "上下文同步(OpenCode opencode.jsonc): {n}");
             }
         }
         status.record_oc_notes(if notes.is_empty() { None } else { Some(note_set) });
