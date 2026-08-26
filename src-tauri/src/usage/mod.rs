@@ -190,6 +190,8 @@ pub enum UsageError {
     Parse(String),
     #[error("coding plan quota query failed: {0}")]
     CodingPlan(String),
+    #[error("no active subscription for this provider")]
+    NotSubscribed,
 }
 
 impl UsageError {
@@ -203,6 +205,7 @@ impl UsageError {
             UsageError::AuthFailed(_) => "auth",
             UsageError::Parse(_) => "parse",
             UsageError::CodingPlan(_) => "other",
+            UsageError::NotSubscribed => "not_subscribed",
         }
     }
 }

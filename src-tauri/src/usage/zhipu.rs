@@ -279,10 +279,17 @@ impl UsageProvider for ZhipuUsageProvider {
             return Err(UsageError::AuthFailed(format!("HTTP {status}")));
         }
 
-        let v: Value = resp
-            .json()
+        // 先 bytes() 再解析（与 query_quota_detailed 一致）：读体失败（超时/连接中断）是
+        // 瞬时 -> Network；拿到完整响应体后解析失败才是确定性 -> Parse（附原文片段，便于
+        // 定位上游实际返回了什么）。reqwest 的 json() 把两类错误都包成同一条 decode 错误。
+        let raw = resp
+            .bytes()
             .await
-            .map_err(|e| UsageError::Network(e.to_string()))?;
+            .map_err(|e| UsageError::Network(format!("read body: {e}")))?;
+        let v: Value = serde_json::from_slice(&raw).map_err(|e| {
+            let preview: String = String::from_utf8_lossy(&raw).chars().take(200).collect();
+            UsageError::Parse(format!("{e}; body: {preview}"))
+        })?;
 
         let data = v
             .get("data")
@@ -487,6 +494,25 @@ mod tests {
             .await;
         let err = ZhipuUsageProvider.query(Some("sk"), Some(&UsageCreds::default()), &mock.uri()).await.unwrap_err();
         assert!(matches!(err, UsageError::Parse(_)));
+    }
+
+    #[tokio::test]
+    async fn zhipu_non_json_body_is_parse_error_with_snippet() {
+        // 网关/WAF 返回 HTML 等非 JSON 体时，错误消息必须带上原文片段，
+        // 否则只能看到 reqwest 笼统的 "error decoding response body"。
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/monitor/usage/quota/limit"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("<html>blocked</html>"))
+            .mount(&mock)
+            .await;
+        let err = ZhipuUsageProvider.query(Some("sk"), None, &mock.uri()).await.unwrap_err();
+        match err {
+            UsageError::Parse(msg) => {
+                assert!(msg.contains("body: <html>blocked</html>"), "msg = {msg}");
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
     }
 
     #[test]

@@ -102,7 +102,7 @@ export interface UsageTier {
 }
 
 /** 用量查询失败的结构化错误(和 Rust commands::UsageErrorInfo 镜像)。
- *  kind: "auth" | "network" | "parse" | "not_configured" | "unsupported" | "other" */
+ *  kind: "auth" | "network" | "parse" | "not_configured" | "not_subscribed" | "unsupported" | "other" */
 export interface UsageErrorInfo {
   kind: string;
   detail: string;

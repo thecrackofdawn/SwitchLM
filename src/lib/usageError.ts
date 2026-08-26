@@ -4,6 +4,7 @@
 export const ERROR_KIND_META: Record<string, { text: string; type: "error" | "warning" }> = {
   auth: { text: "认证失败，请检查密钥", type: "error" },
   not_configured: { text: "未配置密钥", type: "error" },
+  not_subscribed: { text: "未订阅套餐", type: "error" },
   network: { text: "网络异常，稍后自动重试", type: "warning" },
   parse: { text: "响应解析失败", type: "warning" },
   unsupported: { text: "不支持用量查询", type: "error" },

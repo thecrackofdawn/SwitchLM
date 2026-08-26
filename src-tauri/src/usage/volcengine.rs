@@ -513,8 +513,10 @@ enum VolcOutcome {
     Auth(String),
     /// 瞬时传输失败（网络/超时/读体中断）。
     Transient(String),
-    /// 确定性非鉴权失败（4xx 业务错误 / 非法 JSON / 未订阅）。
+    /// 确定性非鉴权失败（4xx 业务错误 / 非法 JSON）。
     Soft(String),
+    /// 未订阅套餐（签名成功但响应为空或全零额度）。
+    NotSubscribed,
 }
 
 // ── 套餐档位 + 订阅元信息（GetPersonalPlan -> PlanType / StartTime / AutoRenew）──
@@ -731,12 +733,9 @@ async fn query_volcengine(
     if !soft_errors.is_empty() {
         VolcOutcome::Soft(soft_errors.join("; "))
     } else if !empty_responses.is_empty() {
-        // 签名已通过、请求到达业务层，但响应里没有可解析的额度。带上原始响应，
-        // 便于核对真实字段名/包裹层，或确认确实未订阅。
-        VolcOutcome::Soft(format!(
-            "No active subscription found (signature OK). Raw: {}",
-            empty_responses.join(" || ")
-        ))
+        // 签名已通过、请求到达业务层，但响应里没有可解析的额度（全零或空 Result）。
+        // 这表示鉴权成功但账号未订阅套餐，应返回 NotSubscribed 而非通用错误。
+        VolcOutcome::NotSubscribed
     } else {
         VolcOutcome::Soft(
             "No active Agent Plan or Coding Plan subscription found for this credential"
@@ -785,6 +784,7 @@ impl UsageProvider for VolcengineUsageProvider {
             VolcOutcome::Auth(detail) => Err(UsageError::AuthFailed(detail)),
             VolcOutcome::Transient(detail) => Err(UsageError::Network(detail)),
             VolcOutcome::Soft(detail) => Err(UsageError::CodingPlan(detail)),
+            VolcOutcome::NotSubscribed => Err(UsageError::NotSubscribed),
         }
     }
 }
