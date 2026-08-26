@@ -147,6 +147,7 @@ export const setUsageRefreshInterval = (seconds: number) =>
   invoke<void>("set_usage_refresh_interval", { seconds });
 export const setLogLevel = (level: string) => invoke<void>("set_log_level", { level });
 export const openLogDir = () => invoke<void>("open_log_dir");
+export const openRequestLogDir = () => invoke<void>("open_request_log_dir");
 export const setRequestRecording = (enabled: boolean) =>
   invoke<void>("set_request_recording", { enabled });
 export const setBackgroundDestroy = (enabled: boolean) =>

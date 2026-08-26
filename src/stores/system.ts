@@ -103,6 +103,10 @@ export const useSystemStore = defineStore("system", () => {
     await api.openLogDir();
   }
 
+  async function openRequestLogDir() {
+    await api.openRequestLogDir();
+  }
+
   async function restart() {
     await api.restartServer();
     await Promise.all([refresh(), loadEnvSnippet()]);
@@ -139,6 +143,7 @@ export const useSystemStore = defineStore("system", () => {
     saveSyncClaudeContext,
     clearRequestLog,
     openLogDir,
+    openRequestLogDir,
     restart,
     quit,
     setAutostart,

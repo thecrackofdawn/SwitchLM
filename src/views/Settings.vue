@@ -79,6 +79,13 @@ async function openLogs() {
     msg.error(`打开失败：${String(e)}`);
   }
 }
+async function openRequestLogs() {
+  try {
+    await system.openRequestLogDir();
+  } catch (e) {
+    msg.error(`打开失败：${String(e)}`);
+  }
+}
 
 async function savePort() {
   if (portInput.value == null) return;
@@ -210,9 +217,7 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
       </NSpace>
     </NCard>
 
-    <!-- 请求记录功能已禁用(未上线):经本地验证本地很难命中缓存,功能价值不高,不上线。
-         代码保留待后续请求观测功能复用,重新启用时恢复下方卡片即可。 -->
-    <NCard v-if="false" title="请求记录" size="small">
+    <NCard title="请求记录" size="small">
       <NSpace vertical :size="10">
         <NSpace align="center" :size="12">
           <NSwitch
@@ -223,6 +228,7 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
         </NSpace>
         <NSpace align="center" :size="12">
           <NButton :disabled="!system.settings?.request_recording" @click="clearRequests">清空记录</NButton>
+          <NButton @click="openRequestLogs">打开记录文件夹</NButton>
           <span class="muted">仅本地存储、不上传；默认关闭。开启后可在 app_data/request_log/ 查看 requests.jsonl</span>
         </NSpace>
       </NSpace>

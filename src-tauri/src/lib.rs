@@ -167,9 +167,19 @@ pub fn run() {
                 crate::logging::level_filter_for(&cfg.settings.log_level),
             );
             let cfg_for_tray = cfg.clone();
-            // 请求记录功能已禁用(未上线,见 recording/mod.rs 顶部注释):即使配置中
-            // request_recording=true 也不挂载记录器,保持零开销。代码保留待后续观测功能。
-            let recorder: Option<std::sync::Arc<crate::recording::RequestRecorder>> = None;
+            // 请求记录:按配置挂载记录器。开启则 spawn 后台写盘任务并持有发送端,
+            // dispatch 末端据此落 JSONL;关闭则不挂载(零开销)。热切换见 set_request_recording。
+            let recorder: Option<std::sync::Arc<crate::recording::RequestRecorder>> =
+                if cfg.settings.request_recording {
+                    let (rec, rx) = crate::recording::RequestRecorder::channel();
+                    tauri::async_runtime::spawn(crate::recording::run_writer(
+                        rx,
+                        dir.join("request_log"),
+                    ));
+                    Some(rec)
+                } else {
+                    None
+                };
             let state: proxy::AppState = Arc::new(AppStateInner {
                 config: tokio::sync::RwLock::new(cfg),
                 catalog: tokio::sync::RwLock::new(catalog),
@@ -298,6 +308,7 @@ pub fn run() {
             commands::set_usage_refresh_interval,
             commands::set_log_level,
             commands::open_log_dir,
+            commands::open_request_log_dir,
             commands::set_request_recording,
             commands::set_background_destroy,
             commands::set_sync_claude_context,
