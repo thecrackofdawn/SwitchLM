@@ -1,7 +1,9 @@
-//! 请求记录:纯哈希函数(规范 JSON → SHA-256)。见 spec §6。
+//! 请求记录:纯哈希函数(规范 JSON → SHA-256)+ 响应分类器 + 流式延迟落盘守卫。见 spec §6。
 //!
 //! 启动时按配置挂载记录器(见 lib.rs),设置页开关可热切换(见 set_request_recording);
-//! dispatch 末端经记录器落一条 JSONL(见 dispatch.rs)。写盘任务消费 Msg 写盘或清空目录。
+//! dispatch 末端经记录器落一条 JSONL(见 dispatch.rs)——非流式即取响应体即记;流式经
+//! `DeferredRecord` 挂进响应流,全部数据送完后才落盘(客户端断开由 Drop 兜底,标记
+//! truncated)。写盘任务消费 Msg 写盘或清空目录。
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -81,7 +83,10 @@ pub fn hash_messages(req: &Value, is_anthropic: bool) -> String {
 #[allow(unused_imports)]
 use serde_json::json;
 
-/// 每请求一行的记录。见 spec §5。`body` 是入站原始请求体(无损、未归一化)。
+/// 每请求一行的记录。见 spec §5。`body` 是入站原始请求体(无损、未归一化);
+/// `response` 是客户端实际收到的完整响应(非流式 = 整个 JSON;流式 = SSE 事件
+/// data 载荷数组),调度失败(无响应)为 `None`;`truncated` 仅流式有意义
+/// (`Some(true)` = 流中途断掉,客户端断开或上游中断)。
 #[derive(Serialize)]
 pub struct RequestRecord {
     pub ts: String,
@@ -93,12 +98,78 @@ pub struct RequestRecord {
     pub stream: bool,
     pub bytes: usize,
     pub body: Value,
+    pub response: Option<Value>,
+    pub truncated: Option<bool>,
     pub hash_full: String,
     pub hash_messages: String,
     pub outcome: &'static str,
     pub status: Option<u16>,
     pub ms: u128,
     pub hops: usize,
+}
+
+/// 响应缓冲 → `response` 字段值。统一分类,不按路径分支:
+/// 1. 整体可解析 JSON → 对象(非流式 2xx 响应、流式的非 2xx JSON 错误体);
+/// 2. 否则按 SSE 事件(`\n\n` 分隔)拆 `data:` 载荷 → 数组(流式 2xx)。JSON 载荷
+///    存对象,非 JSON(如 `[DONE]`)存字符串;截断流末尾不完整事件的 data 行也保留;
+/// 3. 都不匹配 → lossy 字符串兜底(实际不该出现)。空缓冲 → `None`。
+pub(crate) fn classify_response(bytes: &[u8]) -> Option<Value> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
+        return Some(v);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut events = Vec::new();
+    for ev in text.split("\n\n") {
+        if let Some(data) = crate::statistics::extract::sse_event_data(ev.as_bytes()) {
+            events.push(serde_json::from_str::<Value>(&data).unwrap_or(Value::String(data)));
+        }
+    }
+    if !events.is_empty() {
+        return Some(Value::Array(events));
+    }
+    Some(Value::String(text.into_owned()))
+}
+
+/// 流式响应的延迟落盘守卫:dispatch 末端把已知的元数据建成记录后交给它,随响应
+/// 流逐字节累积;**全部数据送完**后 `complete()` 填 `response`/最终 `ms` 并落盘。
+/// 客户端中途断开(生成器被 drop)时由 `Drop` 兜底落盘已累积部分(`truncated=true`),
+/// 不会丢记录;`complete` 内部 `Option::take` 保证不双写。
+pub struct DeferredRecord {
+    recorder: Arc<RequestRecorder>,
+    rec: Option<RequestRecord>,
+    start: std::time::Instant,
+    buf: Vec<u8>,
+}
+
+impl DeferredRecord {
+    pub fn new(recorder: Arc<RequestRecorder>, rec: RequestRecord, start: std::time::Instant) -> Self {
+        Self { recorder, rec: Some(rec), start, buf: Vec::new() }
+    }
+
+    /// 累积一帧客户端可见字节。
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// 流结束(正常 `truncated=false` / 中断 `true`)→ 填充并落盘。幂等。
+    pub fn complete(&mut self, truncated: bool) {
+        if let Some(mut r) = self.rec.take() {
+            r.response = classify_response(&self.buf);
+            r.truncated = Some(truncated);
+            r.ms = self.start.elapsed().as_millis();
+            self.recorder.record(r);
+        }
+    }
+}
+
+impl Drop for DeferredRecord {
+    fn drop(&mut self) {
+        // 未经 complete 的 drop = 流被中途丢弃(客户端断开);照记,标记截断。
+        self.complete(true);
+    }
 }
 
 /// 后台写盘任务消费的消息:写一条记录,或清空整个目录。
@@ -319,6 +390,102 @@ mod tests {
         assert_ne!(hash_messages(&an, true), hash_messages(&an2, true));
     }
 
+    // ---- classify_response: 响应缓冲 → 记录字段(spec §5 response) ----
+
+    #[test]
+    fn classify_json_body_whole_as_object() {
+        // 非流式 2xx / 流式非 2xx 错误体:整个 body 就是 JSON。
+        let b = br#"{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+        let v = classify_response(b).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "ok");
+    }
+
+    #[test]
+    fn classify_sse_buffer_into_event_array() {
+        // 流式 2xx:按事件拆 data 载荷,JSON 载荷存对象,非 JSON(如 [DONE])存字符串。
+        let b = b"data: {\"type\":\"message_start\"}\n\n\
+                 data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n\
+                 data: [DONE]\n\n";
+        let v = classify_response(b).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["type"], "message_start");
+        assert_eq!(arr[1]["delta"]["text"], "hi");
+        assert_eq!(arr[2], json!("[DONE]"));
+    }
+
+    #[test]
+    fn classify_keeps_trailing_incomplete_event() {
+        // 截断的流:末尾事件没有收尾的 \n\n,已有的 data 行仍应保留。
+        let b = b"data: {\"a\":1}\n\ndata: {\"b\":2}";
+        let v = classify_response(b).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn classify_non_json_non_sse_falls_back_to_lossy_string() {
+        let v = classify_response(b"upstream said no").unwrap();
+        assert_eq!(v, json!("upstream said no"));
+    }
+
+    #[test]
+    fn classify_empty_buffer_is_none() {
+        assert!(classify_response(b"").is_none());
+    }
+
+    // ---- DeferredRecord: 流式响应延迟落盘守卫 ----
+
+    fn base_record(stream: bool) -> RequestRecord {
+        let mut r = sample_record("d001", json!({"messages":[]}));
+        r.stream = stream;
+        r
+    }
+
+    /// 消费通道里的下一条记录;空则 panic。
+    fn next_msg(rx: &mut mpsc::Receiver<Msg>) -> RequestRecord {
+        match rx.try_recv() {
+            Ok(Msg::Record(r)) => r,
+            _ => panic!("expected a record in the channel"),
+        }
+    }
+
+    #[test]
+    fn deferred_complete_fires_record_with_response() {
+        let (rec, mut rx) = RequestRecorder::channel();
+        let mut d = DeferredRecord::new(rec, base_record(true), std::time::Instant::now());
+        d.push(b"event: message_start\n");
+        d.push(b"data: {\"type\":\"message_start\"}\n\n"); // 跨 chunk 的事件也要拼上
+        d.complete(false);
+        let r = next_msg(&mut rx);
+        let arr = r.response.unwrap().as_array().unwrap().clone();
+        assert_eq!(arr[0]["type"], "message_start");
+        assert_eq!(r.truncated, Some(false));
+    }
+
+    #[test]
+    fn deferred_complete_is_idempotent() {
+        let (rec, mut rx) = RequestRecorder::channel();
+        let mut d = DeferredRecord::new(rec, base_record(true), std::time::Instant::now());
+        d.push(b"data: {\"x\":1}\n\n");
+        d.complete(false);
+        d.complete(false); // 二次调用不得再发
+        assert!(next_msg(&mut rx).req_id == "d001");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn deferred_drop_without_complete_fires_truncated() {
+        // 客户端断开 → 生成器被 drop → 守卫 Drop 兜底落盘,truncated=true。
+        let (rec, mut rx) = RequestRecorder::channel();
+        {
+            let mut d = DeferredRecord::new(rec, base_record(true), std::time::Instant::now());
+            d.push(b"data: {\"x\":1}\n\n");
+        } // drop
+        let r = next_msg(&mut rx);
+        assert_eq!(r.truncated, Some(true));
+        assert_eq!(r.response.unwrap().as_array().unwrap().len(), 1);
+    }
+
     use std::io::Read;
     use std::path::PathBuf;
 
@@ -341,6 +508,8 @@ mod tests {
             stream: false,
             bytes: 42,
             body,
+            response: None,
+            truncated: None,
             hash_full: "sha256:abc".into(),
             hash_messages: "sha256:def".into(),
             outcome: "ok",

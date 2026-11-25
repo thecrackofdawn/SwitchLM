@@ -91,27 +91,52 @@
 ## 4. 记录管线:在 dispatch 末端落点
 
 `proxy/dispatch.rs::dispatch()` 是两条协议边共用的唯一收口(edge handler 只是薄壳)。
-在 `dispatch` **末端**、返回 `result` 之前插入记录(此时 `result`、`outcome`、`ms`、
-`served` 全部已知;`req`、`body`、`protocol`、`req_id` 都在作用域内):
+在 `dispatch` **末端**、返回 `result` 之前记录(此时 `result`、`outcome`、`ms`、
+`served` 全部已知;`req`、`body`、`protocol`、`req_id` 都在作用域内)。
+**响应体进同一条记录**(2026-10 扩展),按流式与否分两条捕获路径:
 
 ```text
 … compute result / outcome / served / ms (现有逻辑, 见 dispatch.rs L110–L133) …
 
 if let Some(recorder) = &state.recorder {
     let rec = RequestRecord {
-        ts: now_local_rfc3339(),
-        req_id, protocol, requested, served_vendor, served_model, stream,
+        ts, req_id, protocol, requested, served_vendor, served_model, stream,
         bytes: body.len(),
         body: req.clone(),                 // 入站原始请求体(已解析的 Value),无损
+        response: None, truncated: None,   // 填充方式见下
         hash_full: hash_full(&req),
         hash_messages: hash_messages(&req, protocol),
         outcome, status, ms, hops: outcome.hops,
     };
-    recorder.record(rec);                  // 同步算哈希(快) + try_send;写盘在后台
+    match result {
+        // 流式:包装响应体——逐帧透传并累积,**全部数据送完**后由 DeferredRecord
+        // 落盘(填 response + 最终 ms + truncated);客户端断开 → Drop 兜底落盘
+        // 已累积部分并标记 truncated=true。
+        Ok(resp) if stream  => wrap(resp, DeferredRecord::new(recorder, rec, start)),
+        // 非流式:body 本就全量缓冲(上游 resp.bytes())——to_bytes 取出、记录、
+        // 用原字节重建响应(客户端所见字节不变)。
+        Ok(resp)            => { rec.response = classify_response(&bytes); recorder.record(rec); rebuild(resp) }
+        // 调度失败:无响应可记,落只有请求体的记录。
+        Err(_)              => recorder.record(rec),
+    }
 }
 result
 ```
 
+- **流式落盘时机**是本扩展的核心约束:「等所有数据都返回后再记录」——记录在响应流
+  正常结束(生成器走完)时发出;`DeferredRecord::complete` 内部 `Option::take` 防双写,
+  `Drop` 兜底保证断连也有一条(truncated)记录。包装层加在 dispatch 返回口,对三条
+  流式路径(translate / OpenAI 透传 / Anthropic 透传)统一生效,记录的都是**客户端
+  视角**的最终字节(translate 路径即翻译后的 Anthropic SSE);statistics 的 token tap
+  在内层,不受影响。
+- **`response` 内容由统一分类器 `classify_response(bytes)` 决定**,不按路径分支:
+  整体可解析 JSON → 对象(非流式 2xx、流式非 2xx 错误体);否则按 SSE 事件拆 `data:`
+  载荷 → 数组(流式 2xx;JSON 载荷存对象,非 JSON 如 `[DONE]` 存字符串,截断流末尾
+  不完整事件的 data 行也保留);都不匹配 → lossy 字符串兜底。空缓冲 → `null`。
+- **回落过程中被否掉的 hop 不记**(限流 SSE 首块是内部探测噪声),与"一条请求一条
+  记录、只反映客户端最终收到的东西"一致。
+- **`ms` 语义**:非流式 = dispatch 总耗时(不变);流式 = 从请求开始到**流全部送完**
+  的总耗时(原为到 commit 的时间,已改)。
 - **哈希在 dispatch 同步算**(SHA-256 对 100KB 体量亚毫秒级);`body` 走 `req.clone()`
   (一次浅拷贝,Value 内部 Arc 共享字符串,开销可接受)。
 - **写盘是慢操作,放后台 task**,不进请求关键路径。
@@ -130,6 +155,8 @@ result
  "requested":"claude-sonnet-4","vendor":"zhipu","model":"glm-4.6","stream":true,
  "bytes":45231,
  "body":{"model":"claude-sonnet-4","system":"…","messages":[…],"tools":[…],"max_tokens":4096,"stream":true},
+ "response":[{"type":"message_start","message":{…}},{"type":"content_block_delta","delta":{…}},"[DONE]"],
+ "truncated":false,
  "hash_full":"sha256:9f2c…","hash_messages":"sha256:b71a…",
  "outcome":"ok","status":200,"ms":1234,"hops":2}
 ```
@@ -144,11 +171,13 @@ result
 | `stream` | 是否流式。 |
 | `bytes` | 原始入站请求体字节数(`body.len()`)。 |
 | `body` | **完整入站请求体**(已解析的 JSON 对象,紧凑序列化,无损、未归一化)。是分析的事实来源;**含用户代码与可能的密钥,仅本地存储**(见 §8/§11)。 |
+| `response` | **客户端实际收到的完整响应**(2026-10 扩展)。非流式 = 整个 JSON 对象(echo model 已改写);流式 = SSE 事件 `data:` 载荷数组(JSON 载荷存对象,非 JSON 如 `[DONE]` 存字符串;translate 路径为翻译后的 Anthropic 事件)。调度失败为 `null`。同样敏感,仅本地存储。 |
+| `truncated` | 仅流式:`false` = 完整送达;`true` = 流中途断掉(客户端断开或上游中断,`response` 是已收部分);非流式为 `null`。 |
 | `hash_full` | 整请求体规范哈希(§6)——未来全响应缓存的 key,预计算以便 O(1) 分组。 |
 | `hash_messages` | 仅对话内容哈希(归一化后)——预计算以便 O(1) 分组。 |
 | `outcome` | `"ok"`=已透传 2xx 响应(**可缓存**);`"error"`=非 2xx 透传或调度失败。 |
 | `status` | 透传的 HTTP 状态;调度失败(`Err`)时为 `null`。 |
-| `ms` / `hops` | dispatch 总耗时 / fallback 跳数。 |
+| `ms` / `hops` | 总耗时(非流式 = dispatch 耗时;流式 = 请求开始到流全部送完)/ fallback 跳数。 |
 
 > **为什么 `outcome` 是关键字段**:重复只有在原请求产出了**可缓存响应**时才有价值。
 > 复制一次 rate-limit 的重复对缓存毫无意义。因此重复率分析只在 `outcome=="ok"` 的行上做。
@@ -180,8 +209,10 @@ result
   任意 `jq`/python 可直接分析。
 - **轮转**:复用 `logging::RollingFileWriter` 的滚动模式,用更大上限
   (50 MiB × 5 文件 = 至多 250 MiB)。每条记录都带 `ts`,故按大小滚动不影响按时间切片。
-  > 完整请求体使单条记录可能达数十~上百 KB;250 MiB 上限在重度使用下约覆盖 10 天量级,
-  > 足够一个测量窗口。需要更久则先把数据导出再继续。
+  > 完整请求体使单条记录可能达数十~上百 KB;2026-10 加入响应体后单条进一步变大
+  > (长回复含 thinking 可达数百 KB),250 MiB 上限的重度使用覆盖天数会缩短(原 ~10 天
+  > 量级,现在约几天)。有意权衡:全量记录、靠轮转兜底,不做截断。需要更久则先把数据
+  > 导出再继续。
 - **清空**:Tauri command `clear_request_log` 删除整个 `request_log/` 内文件(recorder
   下次写盘自动重建当前文件)。
 
@@ -235,7 +266,12 @@ jq -r 'select(.outcome=="ok") | .hash_full' requests.jsonl \
 - **drop 计数**:用一个人为慢速的 writer(或小容量 channel + 灌入多条)验证溢出丢弃被计数。
 - **轮转**:复用 `RollingFileWriter` 已有测试模式,验证 50 MiB × 5 的滚动与最旧文件丢弃。
 - **`outcome` 正确性**:成功(2xx)→ `"ok"`;透传 401 → `"error"` 且 status=401;
-  FallbackExhausted → `"error"` 且 status=null。
+  FallbackExhausted → `"error"` 且 status=null 且 response=null。
+- **响应体(2026-10 扩展)**:分类器单测(整 JSON → 对象;SSE → 事件数组;`[DONE]` 存
+  字符串;截断尾事件保留;非 JSON 非 SSE → lossy 字符串;空 → null);DeferredRecord 单测
+  (complete 填 response/最终 ms/幂等;drop 未 complete → truncated=true);集成测——非流式
+  记录含客户端所见 JSON(echo model 已改写);**流式记录在 body 排干前不得出现、排干后
+  含事件数组且 truncated=false**;客户端只读一帧即断开 → truncated=true 且保留已收部分。
 - **清空命令**:`clear_request_log` 后目录内文件被删、recorder 仍可继续写。
 
 ## 11. 风险与权衡
@@ -243,6 +279,10 @@ jq -r 'select(.outcome=="ok") | .hash_full' requests.jsonl \
 - **完整 prompt 落盘(首要风险)**:`body` 含用户代码与可能的密钥。缓解:默认关、轮转封顶、
   一键清空、永不上传、UI 明示警示。这是用"分析力"换来的有意权衡——仅存哈希会挡掉前缀
   重叠 / 字段波动性 / retroactive 重新分桶等优化分析(见 §1)。
+- **响应体同样敏感(2026-10 扩展)**:模型回复可能复述代码/密钥,隐私等级与请求体相同,
+  同一套缓解措施覆盖。体积上单条记录近似翻倍以上,轮转更频繁(见 §7)。
+- **流式断连的部分记录**:客户端断开时 `response` 只有已收部分、`truncated=true`——
+  分析输出分布时须先按 `truncated==false` 过滤,否则会把断连样本当成"模型输出短"。
 - **磁盘增长**:完整请求体使记录远大于纯哈希;250 MiB 轮转封顶 + 一键清空兜底。测量完成后
   建议关闭开关并清空。
 - **drop 丢记录 skew**:有界 channel 溢出会丢记录,理论上可能偏斜测量。本地磁盘几乎不会

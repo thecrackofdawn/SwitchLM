@@ -209,7 +209,8 @@ where
 }
 
 /// `data: <payload>` line of one SSE event (ignores comments/event: lines).
-fn sse_event_data(event: &[u8]) -> Option<String> {
+/// Shared with the request recorder (recording::classify_response).
+pub(crate) fn sse_event_data(event: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(event);
     text.lines()
         .map(str::trim)

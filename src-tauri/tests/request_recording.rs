@@ -87,6 +87,9 @@ async fn dispatch_records_a_line_when_recording_on() {
     assert_eq!(v["protocol"], "openai");
     assert!(v["hash_full"].as_str().unwrap().starts_with("sha256:"));
     assert_eq!(v["body"]["messages"][0]["content"], "hi"); // full inbound body stored
+    // 非流式:response = 客户端收到的整个 JSON;truncated 不适用(null)。
+    assert_eq!(v["response"]["choices"][0]["message"]["content"], "ok");
+    assert_eq!(v["truncated"], serde_json::Value::Null);
 }
 
 #[tokio::test]
@@ -141,4 +144,10 @@ async fn dispatch_records_stream_flag_for_streaming_request() {
     assert_eq!(v["outcome"], "ok");
     assert_eq!(v["stream"], true);   // <- the point of this test
     assert_eq!(v["protocol"], "openai");
+    // 流式:response = SSE 事件 data 载荷数组(透传 = 上游 chunk 原样);完整送达。
+    assert_eq!(v["truncated"], false);
+    let arr = v["response"].as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["choices"][0]["delta"]["content"], "Hel");
+    assert_eq!(arr[2], "[DONE]"); // 非 JSON 载荷存原字符串
 }

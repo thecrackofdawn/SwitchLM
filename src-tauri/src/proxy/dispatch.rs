@@ -25,6 +25,10 @@ use crate::usage::{usage_provider_for, UsageSnapshot};
 const MAX_FALLBACK_HOPS: usize = 8;
 /// Default cooldown (secs) when a model has no `cooldown_seconds` and no usage `reset_at`.
 const DEFAULT_COOLDOWN_SECS: u64 = 300;
+/// Non-stream response capture backstop. Non-stream bodies are always fully buffered
+/// upstream (`resp.bytes()`), so this never binds in practice — it only guards
+/// `to_bytes` against an unexpectedly streaming body.
+const MAX_RECORDED_RESPONSE: usize = 256 * 1024 * 1024;
 
 /// Which protocol the inbound client speaks (which edge called `dispatch`).
 #[derive(Clone, Copy)]
@@ -114,7 +118,7 @@ pub async fn dispatch(
 
     // FallbackExhausted 的 tried 列表对客户端可见(502 body)且会进日志:按 CLAUDE.md 约定
     // 显示 vendor/上游模型名(model_tag),绝不泄漏换台机器无法反查的内部主键 id。
-    let result = match result {
+    let mut result = match result {
         Err(ProxyError::FallbackExhausted { tried, last_error }) => {
             let mut tags = Vec::with_capacity(tried.len());
             for id in &tried {
@@ -162,7 +166,9 @@ pub async fn dispatch(
             *state.last_served_provider.lock().unwrap() = Some(pid);
         }
     }
-    // 请求记录(spec §4):在 dispatch 末端、结果已知后落一条 JSONL。仅当记录开启时有开销。
+    // 请求记录(spec §4 + 响应记录扩展):非流式在末端取出缓冲响应体、原字节重建后
+    // 即记;流式把记录挂进响应流包装层,**全部数据送完**后才落盘(客户端断开由
+    // DeferredRecord 的 Drop 兜底,标记 truncated)。仅当记录开启时有开销。
     {
         let recorder = state.recorder.read().unwrap().clone(); // Option<Arc<RequestRecorder>>
         if let Some(r) = recorder {
@@ -177,7 +183,7 @@ pub async fn dispatch(
                 }
                 Err(_) => ("error", None),
             };
-            r.record(crate::recording::RequestRecord {
+            let rec = crate::recording::RequestRecord {
                 ts: chrono::Local::now().to_rfc3339(),
                 req_id,
                 protocol: edge_str(protocol),
@@ -187,6 +193,8 @@ pub async fn dispatch(
                 stream: is_stream,
                 bytes: body.len(),
                 body: req.clone(),
+                response: None,  // filled below / at stream completion
+                truncated: None, // Some(_) only for streams, at completion
                 hash_full: crate::recording::hash_full(&req),
                 hash_messages: crate::recording::hash_messages(
                     &req,
@@ -196,7 +204,49 @@ pub async fn dispatch(
                 status,
                 ms,
                 hops: outcome.hops,
-            });
+            };
+            result = match result {
+                // 流式:记录延迟到流结束——包装响应体,逐帧透传并累积。
+                Ok(resp) if is_stream => {
+                    let (head, resp_body) = resp.into_parts();
+                    let mut deferred = crate::recording::DeferredRecord::new(r, rec, start);
+                    let wrapped = async_stream::stream! {
+                        let mut inner = resp_body.into_data_stream();
+                        let mut errored = false;
+                        while let Some(item) = inner.next().await {
+                            match item {
+                                Ok(b) => { deferred.push(&b); yield Ok(b); }
+                                Err(e) => { errored = true; yield Err(e); break; }
+                            }
+                        }
+                        deferred.complete(errored);
+                    };
+                    Ok(Response::from_parts(head, Body::from_stream(wrapped)))
+                }
+                // 非流式:body 已全量缓冲——取出、记录、用原字节重建(客户端所见不变)。
+                Ok(resp) => {
+                    let (head, resp_body) = resp.into_parts();
+                    match axum::body::to_bytes(resp_body, MAX_RECORDED_RESPONSE).await {
+                        Ok(bytes) => {
+                            let mut rec = rec;
+                            rec.response = crate::recording::classify_response(&bytes);
+                            r.record(rec);
+                            Ok(Response::from_parts(head, Body::from(bytes)))
+                        }
+                        Err(e) => {
+                            // 不可达(非流式 body 恒为缓冲字节);防御性降级为不记响应。
+                            tracing::warn!(target: "switchlm::proxy", error = %e, "response capture failed");
+                            r.record(rec);
+                            Ok(Response::from_parts(head, Body::empty()))
+                        }
+                    }
+                }
+                // 调度失败:无响应可记,落只有请求体的记录。
+                Err(e) => {
+                    r.record(rec);
+                    Err(e)
+                }
+            };
         }
     }
     result
@@ -2832,5 +2882,126 @@ mod tests {
         assert!(state.health.is_cooling("m_glm", 1000)); // GLM tripped, walked its own strategy -> m_b
         assert!(state.health.is_cooling("m_b", 1000));   // m_b tripped, walked its OWN strategy -> m_c
         assert!(!state.health.is_cooling("m_c", 1000));  // m_c served, healthy
+    }
+
+    // ---- 请求记录:响应体进同一条记录(非流式即取即记;流式排干后落盘) ----
+
+    /// 给 state 装一个活的记录器(通道直连,不写盘),返回接收端供断言。
+    fn install_recorder(state: &AppState) -> tokio::sync::mpsc::Receiver<crate::recording::Msg> {
+        let (rec, rx) = crate::recording::RequestRecorder::channel();
+        *state.recorder.write().unwrap() = Some(rec);
+        rx
+    }
+
+    fn next_request_record(
+        rx: &mut tokio::sync::mpsc::Receiver<crate::recording::Msg>,
+    ) -> crate::recording::RequestRecord {
+        match rx.try_recv() {
+            Ok(crate::recording::Msg::Record(r)) => r,
+            _ => panic!("expected a request record in the channel"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_stream_record_includes_response_body() {
+        let mock_a = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}],
+                                   "usage":{"prompt_tokens":15,"completion_tokens":30}}),
+            ))
+            .mount(&mock_a).await;
+        let state = chain_state(Arc::new(FakeClock::new(1000)), &mock_a.uri(), None, None, None).await;
+        let mut rx = install_recorder(&state);
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let client_body = body_str(resp).await;
+        let r = next_request_record(&mut rx);
+        // response = 客户端实际收到的 JSON(echo model = 请求的 profile 名)。
+        let v = r.response.clone().expect("response recorded");
+        assert_eq!(v["choices"][0]["message"]["content"], "ok");
+        assert_eq!(v["model"], "glm-5.2");
+        assert_eq!(r.truncated, None);
+        assert_eq!(r.outcome, "ok");
+        assert_eq!(r.status, Some(200));
+        assert!(client_body.contains("\"ok\""));
+    }
+
+    #[tokio::test]
+    async fn stream_record_fires_only_after_body_drained() {
+        // Anthropic 客户端 → OpenAI 上游(translate):记录必须等流全部送完才落盘。
+        let mock_a = MockServer::start().await;
+        let sse = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n\
+                   data: {\"choices\":[],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":50}}\n\n\
+                   data: [DONE]\n\n";
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(sse.as_bytes().to_vec()),
+            )
+            .mount(&mock_a).await;
+        let state = chain_state(Arc::new(FakeClock::new(1000)), &mock_a.uri(), None, None, None).await;
+        let mut rx = install_recorder(&state);
+        let app = build_router(state.clone());
+        let resp = app.oneshot(anthropic_stream_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // 未排干:不得落盘("等所有数据都返回后再记录")。
+        assert!(rx.try_recv().is_err());
+        let _ = body_str(resp).await; // drain the stream
+        let r = next_request_record(&mut rx);
+        assert!(r.stream);
+        assert_eq!(r.truncated, Some(false));
+        // 客户端视角:translate 产出的 Anthropic 事件数组。
+        let v = r.response.clone().expect("response recorded");
+        let arr = v.as_array().unwrap();
+        assert!(arr
+            .iter()
+            .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("message_start")));
+    }
+
+    #[tokio::test]
+    async fn stream_disconnect_records_truncated_partial() {
+        // 客户端只读了一帧就断开:已收部分照记,truncated=true。
+        let mock_a = MockServer::start().await;
+        let sse = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n\
+                   data: {\"choices\":[],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":50}}\n\n\
+                   data: [DONE]\n\n";
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(sse.as_bytes().to_vec()),
+            )
+            .mount(&mock_a).await;
+        let state = chain_state(Arc::new(FakeClock::new(1000)), &mock_a.uri(), None, None, None).await;
+        let mut rx = install_recorder(&state);
+        let app = build_router(state.clone());
+        let resp = app.oneshot(anthropic_stream_post()).await.unwrap();
+        let mut body = resp.into_body();
+        let _ = body.frame().await; // consume exactly one frame
+        drop(body);                 // client disconnects mid-stream
+        let r = next_request_record(&mut rx);
+        assert_eq!(r.truncated, Some(true));
+        assert!(r.response.is_some()); // partial events kept
+    }
+
+    #[tokio::test]
+    async fn failed_dispatch_record_has_no_response() {
+        // 全链限流 → FallbackExhausted:没有响应可记。
+        let mock_a = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":{"code":1302}})))
+            .mount(&mock_a).await;
+        let state = chain_state(Arc::new(FakeClock::new(1000)), &mock_a.uri(), None, None, None).await;
+        let mut rx = install_recorder(&state);
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let r = next_request_record(&mut rx);
+        assert_eq!(r.outcome, "error");
+        assert_eq!(r.status, None);
+        assert!(r.response.is_none());
     }
 }

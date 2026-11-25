@@ -224,7 +224,7 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
             :value="system.settings?.request_recording ?? false"
             @update:value="(v: boolean) => toggleRecording(v)"
           />
-          <span class="muted">记录每个请求的完整内容(含代码与可能的密钥)到本地，用于分析缓存优化</span>
+          <span class="muted">记录每个请求与响应的完整内容(含代码与可能的密钥)到本地，用于分析缓存优化</span>
         </NSpace>
         <NSpace align="center" :size="12">
           <NButton :disabled="!system.settings?.request_recording" @click="clearRequests">清空记录</NButton>
