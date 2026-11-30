@@ -134,6 +134,19 @@ pub struct Provider {
     pub anthropic_base_url: Option<String>,
     #[serde(default)]
     pub usage_creds: Option<UsageCreds>,
+    /// 5h 配额窗口保活开关（spec docs/superpowers/specs/2026-11-30-quota-window-keeper-design.md）。
+    /// `None` = 用户未触碰（旧配置/新建默认）→ 按 vendor 解析默认（`keeper_enabled`）；
+    /// `Some(true/false)` = 用户显式选择固化。序列化时 None 不落盘（vendor 默认将来可变）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_window_keeper: Option<bool>,
+}
+
+impl Provider {
+    /// 保活是否生效：显式值优先，否则 vendor 默认（当前仅 zhipu 开；接入新 vendor 时只改
+    /// 这一处，spec §5 vendor 扩展点）。
+    pub fn keeper_enabled(&self) -> bool {
+        self.quota_window_keeper.unwrap_or(self.vendor == "zhipu")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -315,6 +328,7 @@ mod tests {
                 openai_base_url: Some("https://open.bigmodel.cn/api/paas/v4".into()),
                 anthropic_base_url: None,
                 usage_creds: None,
+                quota_window_keeper: None,
             }],
             models: vec![Model {
                 id: "m_glm46".into(),
@@ -569,5 +583,41 @@ mod tests {
         let json = r#"{"port":6950,"autostart":false,"usage_refresh_interval_secs":60,"log_level":"info"}"#;
         let s: Settings = serde_json::from_str(json).unwrap();
         assert!(!s.sync_claude_context);
+    }
+
+    #[test]
+    fn keeper_enabled_resolves_vendor_default_and_explicit() {
+        // spec §7.2：None → vendor 默认（zhipu=开，其余=关）；显式值优先。
+        let mk = |vendor: &str, v: Option<bool>| Provider {
+            id: "p".into(),
+            vendor: vendor.into(),
+            display_name: "x".into(),
+            openai_base_url: None,
+            anthropic_base_url: None,
+            usage_creds: None,
+            quota_window_keeper: v,
+        };
+        assert!(mk("zhipu", None).keeper_enabled());
+        assert!(!mk("volcengine-coding", None).keeper_enabled());
+        assert!(!mk("deepseek", None).keeper_enabled());
+        assert!(!mk("zhipu", Some(false)).keeper_enabled());
+        assert!(mk("deepseek", Some(true)).keeper_enabled());
+    }
+
+    #[test]
+    fn quota_window_keeper_serde_roundtrip_and_legacy_default() {
+        // 旧配置无字段 → None（智谱账号自动默认开启，无迁移脚本，spec §7.2）。
+        let legacy: Provider =
+            serde_json::from_str(r#"{"id":"p","vendor":"zhipu","display_name":"智谱"}"#).unwrap();
+        assert_eq!(legacy.quota_window_keeper, None);
+        assert!(legacy.keeper_enabled());
+        // Some 序列化往返；None 不落盘（skip_serializing_if）。
+        let mut p = legacy.clone();
+        p.quota_window_keeper = Some(false);
+        let j = serde_json::to_string(&p).unwrap();
+        assert!(j.contains("\"quota_window_keeper\":false"));
+        let back: Provider = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.quota_window_keeper, Some(false));
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("quota_window_keeper"));
     }
 }

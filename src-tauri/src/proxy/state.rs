@@ -293,6 +293,7 @@ mod tests {
                 openai_base_url: Some("https://dashscope.aliyuncs.com".into()),
                 anthropic_base_url: None,
                 usage_creds: None,
+                quota_window_keeper: None,
             }],
             ..Default::default()
         };

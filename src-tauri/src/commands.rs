@@ -1734,6 +1734,7 @@ mod tests {
             openai_base_url: Some("https://example.com/v1".into()),
             anthropic_base_url: None,
             usage_creds: None,
+            quota_window_keeper: None,
         }
     }
 
@@ -1763,6 +1764,7 @@ mod tests {
         Provider {
             id: id.into(), vendor: vendor.into(), display_name: name.into(),
             openai_base_url: None, anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         }
     }
 
@@ -2278,6 +2280,7 @@ mod tests {
         cfg.providers.push(Provider {
             id: "p1".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
             openai_base_url: Some("https://x/v1".into()), anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.profiles.push(Profile {
             id: "p".into(), name: "glm-4.6".into(), aliases: vec![],
@@ -2344,6 +2347,7 @@ mod tests {
                 openai_base_url: Some("https://x/v1".into()),
                 anthropic_base_url: None,
                 usage_creds: None,
+                quota_window_keeper: None,
             });
             *state.config.write().await = cfg;
         }
@@ -2443,6 +2447,7 @@ mod tests {
             openai_base_url: Some("https://x/v1".into()),
             anthropic_base_url: None,
             usage_creds: None,
+            quota_window_keeper: None,
         });
         *state.config.write().await = cfg;
     }

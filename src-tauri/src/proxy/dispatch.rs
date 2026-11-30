@@ -1407,6 +1407,7 @@ mod tests {
         cfg.providers.push(Provider {
             id: "zhipu".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
             openai_base_url: Some(a.into()), anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.models.push(mk_model("m_a", "zhipu", b.map(|_| "m_b")));
         secrets.set_key("zhipu", "sk-test").unwrap();
@@ -1414,6 +1415,7 @@ mod tests {
             cfg.providers.push(Provider {
                 id: "pb".into(), vendor: "pb".into(), display_name: "pb".into(),
                 openai_base_url: Some(bu.into()), anthropic_base_url: None, usage_creds: None,
+                quota_window_keeper: None,
             });
             cfg.models.push(mk_model("m_b", "pb", c.map(|_| "m_c")));
             secrets.set_key("pb", "sk-test").unwrap();
@@ -1422,6 +1424,7 @@ mod tests {
             cfg.providers.push(Provider {
                 id: "pc".into(), vendor: "pc".into(), display_name: "pc".into(),
                 openai_base_url: Some(cu.into()), anthropic_base_url: None, usage_creds: None,
+                quota_window_keeper: None,
             });
             cfg.models.push(mk_model("m_c", "pc", None));
             secrets.set_key("pc", "sk-test").unwrap();
@@ -1457,6 +1460,7 @@ mod tests {
         cfg.providers.push(Provider {
             id: "prov_abc".into(), vendor: "zhipu".into(), display_name: "工作号".into(),
             openai_base_url: Some("https://x/v1".into()), anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.models.push(mk_model("m_a", "prov_abc", None));
         let state: AppState = Arc::new(AppStateInner {
@@ -1486,6 +1490,7 @@ mod tests {
         cfg.providers.push(Provider {
             id: "prov".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
             openai_base_url: Some("https://x/v1".into()), anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.models.push(mk_model("m_a", "prov", None));
         let state: AppState = Arc::new(AppStateInner {
@@ -1635,10 +1640,12 @@ mod tests {
         cfg.providers.push(Provider {
             id: "zhipu".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
             openai_base_url: Some(mock_a.uri()), anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.providers.push(Provider {
             id: "pb".into(), vendor: "zhipu".into(), display_name: "智谱2".into(),
             openai_base_url: Some(mock_b.uri()), anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         let mut m_a = mk_model("m_a", "zhipu", Some("m_b"));
         m_a.upstream_model_id = "glm-5.3".into();
@@ -1720,6 +1727,7 @@ mod tests {
             openai_base_url: Some(mock_a.uri()),
             anthropic_base_url: None,
             usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.providers.push(Provider {
             id: "pb".into(),
@@ -1728,6 +1736,7 @@ mod tests {
             openai_base_url: Some(mock_b.uri()),
             anthropic_base_url: None,
             usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.models.push(mk_model("m_a", "pa", Some("m_b")));
         cfg.models.push(mk_model("m_b", "pb", None));
@@ -1804,8 +1813,8 @@ mod tests {
 
         // m_a -> m_b -> m_a (cycle)
         let mut cfg = AppConfig::default();
-        cfg.providers.push(Provider { id: "pa".into(), vendor: "pa".into(), display_name: "pa".into(), openai_base_url: Some(mock_a.uri()), anthropic_base_url: None, usage_creds: None });
-        cfg.providers.push(Provider { id: "pb".into(), vendor: "pb".into(), display_name: "pb".into(), openai_base_url: Some(mock_b.uri()), anthropic_base_url: None, usage_creds: None });
+        cfg.providers.push(Provider { id: "pa".into(), vendor: "pa".into(), display_name: "pa".into(), openai_base_url: Some(mock_a.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
+        cfg.providers.push(Provider { id: "pb".into(), vendor: "pb".into(), display_name: "pb".into(), openai_base_url: Some(mock_b.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
         cfg.models.push(mk_model("m_a", "pa", Some("m_b")));
         cfg.models.push(mk_model("m_b", "pb", Some("m_a")));
         cfg.profiles.push(Profile { id: "p".into(), name: "glm-5.2".into(), aliases: vec![], backing_model_id: "m_a".into(), ..Default::default() });
@@ -1944,10 +1953,12 @@ mod tests {
         cfg.providers.push(Provider {
             id: "pa".into(), vendor: "volcengine-coding".into(), display_name: "火山".into(),
             openai_base_url: Some(mock_a.uri()), anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.providers.push(Provider {
             id: "pb".into(), vendor: "pb".into(), display_name: "pb".into(),
             openai_base_url: Some(mock_b.uri()), anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.models.push(mk_model("m_a", "pa", Some("m_b")));
         cfg.models.push(mk_model("m_b", "pb", None));
@@ -2174,6 +2185,7 @@ mod tests {
         cfg.providers.push(Provider {
             id: "zhipu".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
             openai_base_url: None, anthropic_base_url: Some(mock_a.uri()), usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.models.push(mk_model("m_a", "zhipu", None));
         cfg.profiles.push(Profile {
@@ -2223,6 +2235,7 @@ mod tests {
         cfg.providers.push(Provider {
             id: "zhipu".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
             openai_base_url: None, anthropic_base_url: Some(mock_a.uri()), usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.models.push(mk_model("m_a", "zhipu", None));
         cfg.profiles.push(Profile {
@@ -2674,8 +2687,8 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         let secrets = SecretStoreHandle::new(Arc::new(MemoryStore::default()), BackendKind::Keyring);
-        cfg.providers.push(Provider { id: "pa".into(), vendor: "zhipu".into(), display_name: "A".into(), openai_base_url: Some(mock_a.uri()), anthropic_base_url: None, usage_creds: None });
-        cfg.providers.push(Provider { id: "pb".into(), vendor: "pb".into(), display_name: "B".into(), openai_base_url: Some(mock_b.uri()), anthropic_base_url: None, usage_creds: None });
+        cfg.providers.push(Provider { id: "pa".into(), vendor: "zhipu".into(), display_name: "A".into(), openai_base_url: Some(mock_a.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
+        cfg.providers.push(Provider { id: "pb".into(), vendor: "pb".into(), display_name: "B".into(), openai_base_url: Some(mock_b.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
         cfg.models.push(mk_model("m_a", "pa", Some("m_b"))); // strategy model, falls back to m_b
         cfg.models.push(mk_model("m_b", "pb", None));
         secrets.set_key("pa", "sk-test").unwrap();
@@ -2763,9 +2776,9 @@ mod tests {
         ) -> String {
             let mut cfg = AppConfig::default();
             let secrets = SecretStoreHandle::new(Arc::new(MemoryStore::default()), BackendKind::Keyring);
-            cfg.providers.push(Provider { id: "pg".into(), vendor: "zhipu".into(), display_name: "GLM".into(), openai_base_url: Some(mock_glm.uri()), anthropic_base_url: None, usage_creds: None });
-            cfg.providers.push(Provider { id: "pq".into(), vendor: "pq".into(), display_name: "Qwen".into(), openai_base_url: Some(mock_qwen.uri()), anthropic_base_url: None, usage_creds: None });
-            cfg.providers.push(Provider { id: "pv".into(), vendor: "pv".into(), display_name: "Volcano".into(), openai_base_url: Some(mock_volcano.uri()), anthropic_base_url: None, usage_creds: None });
+            cfg.providers.push(Provider { id: "pg".into(), vendor: "zhipu".into(), display_name: "GLM".into(), openai_base_url: Some(mock_glm.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
+            cfg.providers.push(Provider { id: "pq".into(), vendor: "pq".into(), display_name: "Qwen".into(), openai_base_url: Some(mock_qwen.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
+            cfg.providers.push(Provider { id: "pv".into(), vendor: "pv".into(), display_name: "Volcano".into(), openai_base_url: Some(mock_volcano.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
             // GLM: default fallback m_volcano, plus a cross-midnight 22:00-06:00 strategy -> m_qwen.
             cfg.models.push(Model {
                 id: "m_glm".into(), provider_id: "pg".into(), source: ModelSource::Manual, upstream_model_id: "glm".into(),
@@ -2831,9 +2844,9 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         let secrets = SecretStoreHandle::new(Arc::new(MemoryStore::default()), BackendKind::Keyring);
-        cfg.providers.push(Provider { id: "pg".into(), vendor: "zhipu".into(), display_name: "GLM".into(), openai_base_url: Some(mock_glm.uri()), anthropic_base_url: None, usage_creds: None });
-        cfg.providers.push(Provider { id: "pb".into(), vendor: "pb".into(), display_name: "B".into(), openai_base_url: Some(mock_b.uri()), anthropic_base_url: None, usage_creds: None });
-        cfg.providers.push(Provider { id: "pc".into(), vendor: "pc".into(), display_name: "C".into(), openai_base_url: Some(mock_c.uri()), anthropic_base_url: None, usage_creds: None });
+        cfg.providers.push(Provider { id: "pg".into(), vendor: "zhipu".into(), display_name: "GLM".into(), openai_base_url: Some(mock_glm.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
+        cfg.providers.push(Provider { id: "pb".into(), vendor: "pb".into(), display_name: "B".into(), openai_base_url: Some(mock_b.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
+        cfg.providers.push(Provider { id: "pc".into(), vendor: "pc".into(), display_name: "C".into(), openai_base_url: Some(mock_c.uri()), anthropic_base_url: None, usage_creds: None, quota_window_keeper: None });
         // m_glm: NO default fallback_target — its all-day (Tue) strategy -> m_b is the only path.
         cfg.models.push(Model {
             id: "m_glm".into(), provider_id: "pg".into(), source: ModelSource::Manual, upstream_model_id: "glm".into(),

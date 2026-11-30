@@ -19,6 +19,7 @@ async fn state_with_recording(upstream: &str, recdir: &std::path::Path) -> (AppS
     cfg.providers.push(Provider {
         id: "zhipu".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
         openai_base_url: Some(upstream.into()), anthropic_base_url: None, usage_creds: None,
+        quota_window_keeper: None,
     });
     cfg.models.push(Model {
         id: "m".into(), provider_id: "zhipu".into(), source: ModelSource::Manual,

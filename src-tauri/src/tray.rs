@@ -404,6 +404,7 @@ mod tests {
             openai_base_url: Some("https://x/v1".into()),
             anthropic_base_url: None,
             usage_creds: None,
+            quota_window_keeper: None,
         }
     }
 

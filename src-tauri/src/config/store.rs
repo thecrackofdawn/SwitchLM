@@ -160,10 +160,12 @@ mod tests {
         cfg.providers.push(Provider {
             id: "zhipu".into(), vendor: String::new(), display_name: "智谱".into(),
             openai_base_url: None, anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.providers.push(Provider {
             id: "volcengine-coding".into(), vendor: "volcengine-coding".into(),
             display_name: "火山".into(), openai_base_url: None, anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         // First pass: fills the empty one -> changed.
         assert!(normalize_legacy_vendors(&mut cfg));
@@ -179,10 +181,12 @@ mod tests {
         cfg.providers.push(Provider {
             id: "p1".into(), vendor: "bailian-token".into(), display_name: "千问".into(),
             openai_base_url: None, anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         cfg.providers.push(Provider {
             id: "p2".into(), vendor: "qianwen-token".into(), display_name: "千问 2".into(),
             openai_base_url: None, anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
         });
         assert!(normalize_legacy_vendors(&mut cfg));
         assert_eq!(cfg.providers[0].vendor, "qianwen-token"); // legacy slug remapped
