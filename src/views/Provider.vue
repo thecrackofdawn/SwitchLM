@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import {
   NButton,
   NCard,
+  NCheckbox,
   NEmpty,
   NForm,
   NFormItem,
@@ -12,11 +13,12 @@ import {
   NSpace,
   NSwitch,
   NTag,
+  NTimePicker,
   useDialog,
   useMessage,
 } from "naive-ui";
 import { useConfigStore } from "../stores/config";
-import type { QianwenLoginStatus, Provider, UsageCreds } from "../lib/types";
+import type { KeeperSchedule, QianwenLoginStatus, Provider, UsageCreds } from "../lib/types";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ellipsisLabel, vendorLabel, vendorOptions, OTHER_VENDOR } from "../lib/selectLabel";
@@ -41,6 +43,9 @@ interface FormState {
   access_key_id: string;
   usageSk: string; // Volcengine usage SK; empty on edit = keep existing (stored in keyring)
   quotaKeeper: boolean; // 5h 窗口保活（后端 quota_window_keeper；null → vendor 默认，智谱=开）
+  keeperScheduleEnabled: boolean; // 「限制时段」勾选
+  keeperStartMin: number;          // 当日分钟数（0:00=0）
+  keeperEndMin: number;
 }
 const blank = (): FormState => ({
   id: "",
@@ -52,6 +57,9 @@ const blank = (): FormState => ({
   access_key_id: "",
   usageSk: "",
   quotaKeeper: false,
+  keeperScheduleEnabled: false,
+  keeperStartMin: 540,  // 09:00 —— 勾选时的 UI 参考初值（spec §5）
+  keeperEndMin: 1380,   // 23:00
 });
 const form = reactive<FormState>(blank());
 const showModal = ref(false);
@@ -66,6 +74,18 @@ const needsQianwenLogin = computed(() => form.vendor === "qianwen-token");
 // 5h 窗口保活是否随 vendor 默认开启（与后端 Provider::keeper_enabled 的 vendor 默认对齐）。
 function defaultKeeper(vendor: string): boolean {
   return vendor === "zhipu";
+}
+
+// NTimePicker value is a ms timestamp; we store minutes-of-day（StrategyEditor 同款换算）。
+function minToTs(min: number): number {
+  const d = new Date();
+  d.setHours(Math.floor(min / 60), min % 60, 0, 0);
+  return d.getTime();
+}
+function tsToMin(ts: number | null): number {
+  if (ts == null) return 0;
+  const d = new Date(ts);
+  return d.getHours() * 60 + d.getMinutes();
 }
 
 // Default protocol endpoints per known vendor (filled when the vendor is selected).
@@ -114,6 +134,7 @@ function onVendorChange(vendor: string | number) {
     form.anthropic_base_url = "";
     if (!editing.value) form.displayName = "";
     if (!editing.value) form.quotaKeeper = false; // 自定义 vendor 无保活概念
+    if (!editing.value) form.keeperScheduleEnabled = false; // 时段复位为不限
     return;
   }
   const d = vendorDefaults[form.vendor];
@@ -124,6 +145,7 @@ function onVendorChange(vendor: string | number) {
   if (!editing.value) {
     form.displayName = defaultDisplayName(form.vendor);
     form.quotaKeeper = defaultKeeper(form.vendor);
+    form.keeperScheduleEnabled = false; // 新建切 vendor：时段复位为不限（spec §5）
   }
 }
 
@@ -142,6 +164,9 @@ function openEdit(p: Provider) {
   form.access_key_id = p.usage_creds?.access_key_id ?? "";
   form.usageSk = ""; // never surface the stored SK (kept in keyring, like the api_key)
   form.quotaKeeper = p.quota_window_keeper ?? defaultKeeper(p.vendor ?? "");
+  form.keeperScheduleEnabled = p.keeper_schedule != null;
+  form.keeperStartMin = p.keeper_schedule?.start_minute ?? 540;
+  form.keeperEndMin = p.keeper_schedule?.end_minute ?? 1380;
   editing.value = true;
   showModal.value = true;
 }
@@ -163,6 +188,10 @@ async function save() {
     needsUsageCreds.value && form.access_key_id
       ? { access_key_id: form.access_key_id }
       : null;
+  // 勾选「限制时段」→ 提交 {start_minute, end_minute}；未勾 → null（显式 null，而非 undefined）。
+  const keeper_schedule: KeeperSchedule | null = form.keeperScheduleEnabled
+    ? { start_minute: form.keeperStartMin, end_minute: form.keeperEndMin }
+    : null;
   const provider: Provider = {
     id: editing.value ? form.id : genId("prov", config.providers.map((p) => p.id)),
     vendor: form.vendor.trim(),
@@ -171,6 +200,7 @@ async function save() {
     anthropic_base_url: form.anthropic_base_url.trim() || null,
     usage_creds,
     quota_window_keeper: form.quotaKeeper,
+    keeper_schedule,
   };
   try {
     // Same-account check - NEW providers only (edit keeps a fixed id).
@@ -430,6 +460,32 @@ onUnmounted(() => unlistenStatus?.());
           <NSpace vertical :size="8" style="width: 100%">
             <NSwitch v-model:value="form.quotaKeeper" />
             <span class="muted">检测到 5h 窗口未激活（上一个有效窗口已结束）时，自动发送一条最小请求开启新窗口，保证始终有活跃窗口；每账号至多 5 分钟一条，仅消耗极少量额度。</span>
+            <NSpace :size="8" align="center" style="width: 100%" :wrap="true">
+              <NCheckbox
+                :checked="form.keeperScheduleEnabled"
+                size="small"
+                @update:checked="(v: boolean) => (form.keeperScheduleEnabled = v)"
+              >限制时段</NCheckbox>
+              <template v-if="form.keeperScheduleEnabled">
+                <NTimePicker
+                  :value="minToTs(form.keeperStartMin)"
+                  format="HH:mm"
+                  size="small"
+                  style="width: 110px"
+                  @update:value="(v: number | null) => (form.keeperStartMin = tsToMin(v))"
+                />
+                <span class="muted">到</span>
+                <NTimePicker
+                  :value="minToTs(form.keeperEndMin)"
+                  format="HH:mm"
+                  size="small"
+                  style="width: 110px"
+                  @update:value="(v: number | null) => (form.keeperEndMin = tsToMin(v))"
+                />
+                <NTag v-if="form.keeperStartMin > form.keeperEndMin" type="warning" size="small" round>跨午夜</NTag>
+              </template>
+            </NSpace>
+            <span v-if="form.keeperScheduleEnabled" class="muted">时段外不检测、不触发，窗口自然过期；结束时间早于开始时间表示跨午夜（如 22:00 到 06:00）。</span>
           </NSpace>
         </NFormItem>
       </NForm>

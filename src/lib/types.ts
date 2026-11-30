@@ -1,6 +1,12 @@
 // TypeScript mirrors of the Rust structs (serde uses snake_case, no rename_all).
 // Keep field names in sync with src-tauri/src/config/types.rs + commands.rs.
 
+/** 5h 窗口保活的每日生效时段（当日分钟数）；两端含端点，start > end 表示跨午夜。 */
+export interface KeeperSchedule {
+  start_minute: number;
+  end_minute: number;
+}
+
 export interface UsageCreds {
   access_key_id?: string | null;
 }
@@ -14,6 +20,8 @@ export interface Provider {
   usage_creds?: UsageCreds | null;
   /** 5h 配额窗口保活开关；null = 未触碰（后端按 vendor 解析默认，智谱=开）。 */
   quota_window_keeper?: boolean | null;
+  /** 5h 窗口保活每日时段；null = 不限（全天）。 */
+  keeper_schedule?: KeeperSchedule | null;
 }
 
 export type ModelSource = "discovered" | "manual";
