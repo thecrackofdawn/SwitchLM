@@ -405,6 +405,7 @@ mod tests {
             anthropic_base_url: None,
             usage_creds: None,
             quota_window_keeper: None,
+            keeper_schedule: None,
         }
     }
 

@@ -991,10 +991,10 @@ mod tests {
             providers: vec![
                 Provider { id: "p1".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
                            openai_base_url: None, anthropic_base_url: None, usage_creds: None,
-                           quota_window_keeper: None },
+                           quota_window_keeper: None, keeper_schedule: None },
                 Provider { id: "p2".into(), vendor: "volcengine-coding".into(), display_name: "火山".into(),
                            openai_base_url: None, anthropic_base_url: None, usage_creds: None,
-                           quota_window_keeper: None },
+                           quota_window_keeper: None, keeper_schedule: None },
             ],
             models: vec![
                 Model { id: "m_small".into(), provider_id: "p1".into(),

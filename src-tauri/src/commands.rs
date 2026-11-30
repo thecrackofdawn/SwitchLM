@@ -1735,6 +1735,7 @@ mod tests {
             anthropic_base_url: None,
             usage_creds: None,
             quota_window_keeper: None,
+            keeper_schedule: None,
         }
     }
 
@@ -1765,6 +1766,7 @@ mod tests {
             id: id.into(), vendor: vendor.into(), display_name: name.into(),
             openai_base_url: None, anthropic_base_url: None, usage_creds: None,
             quota_window_keeper: None,
+            keeper_schedule: None,
         }
     }
 
@@ -2281,6 +2283,7 @@ mod tests {
             id: "p1".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
             openai_base_url: Some("https://x/v1".into()), anthropic_base_url: None, usage_creds: None,
             quota_window_keeper: None,
+            keeper_schedule: None,
         });
         cfg.profiles.push(Profile {
             id: "p".into(), name: "glm-4.6".into(), aliases: vec![],
@@ -2349,6 +2352,7 @@ mod tests {
                 anthropic_base_url: None,
                 usage_creds: None,
                 quota_window_keeper: None,
+                keeper_schedule: None,
             });
             *state.config.write().await = cfg;
         }
@@ -2449,6 +2453,7 @@ mod tests {
             anthropic_base_url: None,
             usage_creds: None,
             quota_window_keeper: None,
+            keeper_schedule: None,
         });
         *state.config.write().await = cfg;
     }

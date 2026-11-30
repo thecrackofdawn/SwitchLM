@@ -139,6 +139,10 @@ pub struct Provider {
     /// `Some(true/false)` = 用户显式选择固化。序列化时 None 不落盘（vendor 默认将来可变）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_window_keeper: Option<bool>,
+    /// 5h 窗口保活的每日生效时段（本地时间）。None = 不限时段（默认，全天保活）。
+    /// start > end 表示跨午夜区间（如 22:00-06:00）。见 spec 2026-12-01 §3。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeper_schedule: Option<KeeperSchedule>,
 }
 
 impl Provider {
@@ -147,6 +151,15 @@ impl Provider {
     pub fn keeper_enabled(&self) -> bool {
         self.quota_window_keeper.unwrap_or(self.vendor == "zhipu")
     }
+}
+
+/// 保活时段，两端为当日分钟数（0:00=0 … 23:59=1439）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KeeperSchedule {
+    /// 起始分钟（含）。
+    pub start_minute: u16,
+    /// 结束分钟（含）；时间点本身生效（end=1439 时 23:59 仍在时段内）。
+    pub end_minute: u16,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -329,6 +342,7 @@ mod tests {
                 anthropic_base_url: None,
                 usage_creds: None,
                 quota_window_keeper: None,
+                keeper_schedule: None,
             }],
             models: vec![Model {
                 id: "m_glm46".into(),
@@ -596,6 +610,7 @@ mod tests {
             anthropic_base_url: None,
             usage_creds: None,
             quota_window_keeper: v,
+            keeper_schedule: None,
         };
         assert!(mk("zhipu", None).keeper_enabled());
         assert!(!mk("volcengine-coding", None).keeper_enabled());
@@ -619,5 +634,21 @@ mod tests {
         let back: Provider = serde_json::from_str(&j).unwrap();
         assert_eq!(back.quota_window_keeper, Some(false));
         assert!(!serde_json::to_string(&legacy).unwrap().contains("quota_window_keeper"));
+    }
+
+    #[test]
+    fn keeper_schedule_serde_roundtrip_and_legacy_default() {
+        // 旧配置无字段 → None（不限时段，行为与主 spec 落地时一致，spec 2026-12-01 §3）。
+        let legacy: Provider =
+            serde_json::from_str(r#"{"id":"p","vendor":"zhipu","display_name":"智谱"}"#).unwrap();
+        assert_eq!(legacy.keeper_schedule, None);
+        // Some 往返（跨午夜形态 22:00-06:00 = 1320/360）；None 不落盘。
+        let mut p = legacy.clone();
+        p.keeper_schedule = Some(KeeperSchedule { start_minute: 1320, end_minute: 360 });
+        let j = serde_json::to_string(&p).unwrap();
+        assert!(j.contains("\"keeper_schedule\":"));
+        let back: Provider = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.keeper_schedule, Some(KeeperSchedule { start_minute: 1320, end_minute: 360 }));
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("keeper_schedule"));
     }
 }

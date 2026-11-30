@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::config::{Provider, SecretStore};
-use crate::proxy::AppState;
+use crate::config::{KeeperSchedule, Provider, SecretStore};
+use crate::proxy::{AppState, LocalNow};
 
 /// 检查间隔（秒）。缓存友好——`query_usage` 走 60s TTL 缓存，托盘 15s 循环把缓存捂热时
 /// 零额外查询，托盘循环停摆时 keeper 自己兜底查（spec §6.2）。
@@ -30,6 +30,18 @@ pub struct KeeperState {
     next_allowed: HashMap<String, i64>,
 }
 
+/// 时段判定（spec 2026-12-01 §4）：None → 全天；否则 now 落在 [start, end]
+/// （跨午夜 start > end 时：now >= start || now <= end）。分钟粒度，两端含端点。
+fn schedule_allows(now: &LocalNow, schedule: &Option<KeeperSchedule>) -> bool {
+    let Some(s) = schedule else { return true; };
+    let m = now.minute;
+    if s.start_minute <= s.end_minute {
+        s.start_minute <= m && m <= s.end_minute
+    } else {
+        m >= s.start_minute || m <= s.end_minute
+    }
+}
+
 /// 一轮检查 + 触发。`verify_delay`：触发成功后到回查之间的等待（生产 3s / 测试 0s，
 /// spec §6.4——刚激活时 usage 统计可能有延迟，回查前留缓冲）。
 pub async fn keeper_round(state: &AppState, ks: &mut KeeperState, verify_delay: Duration) {
@@ -37,6 +49,11 @@ pub async fn keeper_round(state: &AppState, ks: &mut KeeperState, verify_delay: 
     for p in providers {
         if !p.keeper_enabled() {
             continue; // 开关关（显式 false 或非默认 vendor，spec §6.1）
+        }
+        // 时段门控（spec 2026-12-01 §4）：时段外完全静止——连检测用的用量查询都不发。
+        // 托盘/前端的展示查询不经过这里，不受影响。
+        if !schedule_allows(&state.clock.now_local(), &p.keeper_schedule) {
+            continue;
         }
         // 查询失败（网络/鉴权/解析/未订阅）→ 无快照 → 本轮不触发，下一轮自然重试（spec §8）。
         let Ok(snap) = crate::commands::query_usage(state, &p.id).await else { continue };
@@ -162,6 +179,7 @@ mod tests {
     use super::*;
     use crate::config::*;
     use crate::proxy::health::FakeClock;
+    use crate::proxy::health::LocalNow;
     use crate::proxy::{AppState, AppStateInner, Clock};
     use std::sync::Arc;
     use std::time::Duration;
@@ -185,7 +203,7 @@ mod tests {
         })
     }
 
-    fn zhipu_provider(id: &str, base: &str, keeper: Option<bool>) -> Provider {
+    fn zhipu_provider(id: &str, base: &str, keeper: Option<bool>, schedule: Option<KeeperSchedule>) -> Provider {
         Provider {
             id: id.into(),
             vendor: "zhipu".into(),
@@ -194,6 +212,7 @@ mod tests {
             anthropic_base_url: None,
             usage_creds: None,
             quota_window_keeper: keeper,
+            keeper_schedule: schedule,
         }
     }
 
@@ -205,6 +224,21 @@ mod tests {
             .iter()
             .filter(|r| r.url.path() == "/chat/completions")
             .count()
+    }
+
+    /// 统计打到额度端点的请求数（keeper 检测/回查查询计数）。
+    async fn quota_hits(mock: &wiremock::MockServer) -> usize {
+        mock.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/api/monitor/usage/quota/limit")
+            .count()
+    }
+
+    /// 本地时间构造 helper（weekday 固定周一；时段判定只看 minute）。
+    fn at(minute: u16) -> LocalNow {
+        LocalNow { weekday: 1, minute }
     }
 
     /// 挂额度端点：`n` 条响应依次消耗（first-mounted-wins + up_to_n_times + 兜底，
@@ -254,7 +288,7 @@ mod tests {
 
         let clock = Arc::new(FakeClock::new(1000));
         let mut cfg = AppConfig::default();
-        cfg.providers.push(zhipu_provider("p1", &mock.uri(), None)); // None → zhipu 默认开
+        cfg.providers.push(zhipu_provider("p1", &mock.uri(), None, None)); // None → zhipu 默认开
         cfg.models.push(Model {
             id: "m1".into(),
             provider_id: "p1".into(),
@@ -287,7 +321,7 @@ mod tests {
 
         let clock = Arc::new(FakeClock::new(1000));
         let mut cfg = AppConfig::default();
-        cfg.providers.push(zhipu_provider("p1", &mock.uri(), Some(false)));
+        cfg.providers.push(zhipu_provider("p1", &mock.uri(), Some(false), None));
         cfg.models.push(Model {
             id: "m1".into(),
             provider_id: "p1".into(),
@@ -314,7 +348,7 @@ mod tests {
 
         let clock = Arc::new(FakeClock::new(1000));
         let mut cfg = AppConfig::default();
-        cfg.providers.push(zhipu_provider("p1", &mock.uri(), None));
+        cfg.providers.push(zhipu_provider("p1", &mock.uri(), None, None));
         cfg.models.push(Model {
             id: "m1".into(),
             provider_id: "p1".into(),
@@ -350,7 +384,7 @@ mod tests {
 
         let clock = Arc::new(FakeClock::new(1000));
         let mut cfg = AppConfig::default();
-        cfg.providers.push(zhipu_provider("p1", &mock.uri(), None));
+        cfg.providers.push(zhipu_provider("p1", &mock.uri(), None, None));
         cfg.models.push(Model {
             id: "m1".into(),
             provider_id: "p1".into(),
@@ -375,12 +409,84 @@ mod tests {
 
         let clock = Arc::new(FakeClock::new(1000));
         let mut cfg = AppConfig::default();
-        cfg.providers.push(zhipu_provider("p1", &mock.uri(), None)); // 无任何模型
+        cfg.providers.push(zhipu_provider("p1", &mock.uri(), None, None)); // 无任何模型
         let state = mk_state(clock, cfg);
         state.secrets.set_key("p1", "sk").unwrap();
 
         let mut ks = KeeperState::default();
         keeper_round(&state, &mut ks, Duration::ZERO).await;
         assert_eq!(chat_hits(&mock).await, 0); // 无模型可构造 → 跳过（spec §8）
+    }
+
+    #[test]
+    fn keeper_schedule_allows_table() {
+        // None → 全天（spec §4）。
+        assert!(schedule_allows(&at(0), &None));
+        assert!(schedule_allows(&at(720), &None));
+        // 常规段 09:00-23:00 = (540, 1380)，两端含端点。
+        let day = Some(KeeperSchedule { start_minute: 540, end_minute: 1380 });
+        assert!(schedule_allows(&at(720), &day));
+        assert!(schedule_allows(&at(540), &day));
+        assert!(schedule_allows(&at(1380), &day));
+        assert!(!schedule_allows(&at(0), &day));
+        assert!(!schedule_allows(&at(539), &day));
+        // 跨午夜 22:00-06:00 = (1320, 360)。
+        let night = Some(KeeperSchedule { start_minute: 1320, end_minute: 360 });
+        assert!(schedule_allows(&at(30), &night));   // 00:30 ✓
+        assert!(schedule_allows(&at(1380), &night)); // 23:00 ✓
+        assert!(schedule_allows(&at(360), &night));  // 06:00 端点 ✓
+        assert!(!schedule_allows(&at(720), &night)); // 12:00 ✗
+        // 边界：单点 (1439,1439)、全天 (0,1439)、单分钟 (720,720)。
+        let pt = Some(KeeperSchedule { start_minute: 1439, end_minute: 1439 });
+        assert!(schedule_allows(&at(1439), &pt));
+        assert!(!schedule_allows(&at(1438), &pt));
+        let all = Some(KeeperSchedule { start_minute: 0, end_minute: 1439 });
+        assert!(schedule_allows(&at(0), &all));
+        assert!(schedule_allows(&at(1439), &all));
+        let noon = Some(KeeperSchedule { start_minute: 720, end_minute: 720 });
+        assert!(schedule_allows(&at(720), &noon));
+        assert!(!schedule_allows(&at(721), &noon));
+    }
+
+    #[tokio::test]
+    async fn keeper_respects_schedule_window() {
+        // 时段外（00:00，不在 09:00-23:00）完全静止：无检测查询、无激活请求
+        // （spec 2026-12-01 §4——门控在 query_usage 之前）。进入时段后正常触发。
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/monitor/usage/quota/limit"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":0}]}}),
+            ))
+            .mount(&mock)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","choices":[]}),
+            ))
+            .mount(&mock)
+            .await;
+
+        let clock = Arc::new(FakeClock::new(1000));
+        clock.set_local(1, 0); // 周一 00:00 —— 时段外
+        let mut cfg = AppConfig::default();
+        cfg.providers.push(zhipu_provider(
+            "p1", &mock.uri(), None,
+            Some(KeeperSchedule { start_minute: 540, end_minute: 1380 }),
+        ));
+        cfg.models.push(Model { id: "m1".into(), provider_id: "p1".into(), upstream_model_id: "glm-4.6".into(), ..Default::default() });
+        let state = mk_state(clock.clone(), cfg);
+        state.secrets.set_key("p1", "sk").unwrap();
+
+        let mut ks = KeeperState::default();
+        keeper_round(&state, &mut ks, Duration::ZERO).await;
+        assert_eq!(quota_hits(&mock).await, 0); // 连检测查询都没发
+        assert_eq!(chat_hits(&mock).await, 0);
+
+        clock.set_local(1, 720); // 12:00 —— 时段内 → 正常触发（回查仍 inactive 只影响日志分支）
+        keeper_round(&state, &mut ks, Duration::ZERO).await;
+        assert_eq!(chat_hits(&mock).await, 1);
+        assert!(quota_hits(&mock).await >= 1);
     }
 }
