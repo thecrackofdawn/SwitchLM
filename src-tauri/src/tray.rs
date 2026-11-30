@@ -426,6 +426,7 @@ mod tests {
             tiers: vec![],
             billing_model: "consumption".into(),
             plan_info: None,
+            window_inactive: None,
         };
         assert_eq!(account_label("DS工作号", None, &u).unwrap(), "DS工作号 CNY 48.77");
     }
@@ -451,6 +452,7 @@ mod tests {
             tiers: vec![],
             billing_model: "plan".into(),
             plan_info: None,
+            window_inactive: None,
         };
         assert!(account_label("自定义", None, &none).is_none());
     }
@@ -474,6 +476,7 @@ mod tests {
                 tiers: vec![],
                 billing_model: "consumption".into(),
                 plan_info: None,
+                window_inactive: None,
             },
         );
 
@@ -514,6 +517,7 @@ mod tests {
             tiers: vec![],
             billing_model: "plan".into(),
             plan_info: None,
+            window_inactive: None,
         };
         let mut usage = HashMap::new();
         usage.insert("zhipu".into(), snap_tiers(Some(80.0), Some(40.0), Some(10.0)));
@@ -598,6 +602,7 @@ mod tests {
                 total: Some(100.0), remaining: Some(48.77),
                 reset_at: None, unit: "CNY".into(), raw_summary: None, plan: None,
                 tiers: vec![], billing_model: "consumption".into(), plan_info: None,
+                window_inactive: None,
             },
         );
         (cfg, usage)
@@ -662,6 +667,7 @@ mod tests {
             tiers,
             billing_model: "plan".into(),
             plan_info: None,
+            window_inactive: None,
         }
     }
 
@@ -698,6 +704,7 @@ mod tests {
             total: Some(100.0), remaining: Some(48.77),
             reset_at: None, unit: "CNY".into(), raw_summary: None, plan: None,
             tiers: vec![], billing_model: "consumption".into(), plan_info: None,
+            window_inactive: None,
         };
         assert_eq!(tooltip_value(&u).as_deref(), Some("CNY 48.77"));
     }

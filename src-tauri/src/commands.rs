@@ -2305,6 +2305,7 @@ mod tests {
             total: None, remaining: None, reset_at: None, unit: "%".into(),
             raw_summary: None, plan: None, billing_model: "plan".into(), plan_info: None,
             tiers: vec![UsageTier { window: "five_hour".into(), used_pct: Some(10.0), reset_at: Some(5000) }],
+            window_inactive: None,
         };
         state.notify_usage_snapshot("p1", &snapshot);
         for _ in 0..200 {

@@ -2373,6 +2373,7 @@ mod tests {
             tiers: vec![],
             billing_model: "plan".into(),
             plan_info: None,
+            window_inactive: None,
         }
     }
 
@@ -2387,6 +2388,7 @@ mod tests {
             tiers: vec![],
             billing_model: "consumption".into(),
             plan_info: None,
+            window_inactive: None,
         }
     }
 
@@ -2404,6 +2406,7 @@ mod tests {
                 .collect(),
             billing_model: "plan".into(),
             plan_info: None,
+            window_inactive: None,
         }
     }
 

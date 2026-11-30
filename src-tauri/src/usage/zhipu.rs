@@ -102,6 +102,18 @@ fn parse_zhipu_token_tiers(data: &Value) -> Vec<QuotaTier> {
     tiers
 }
 
+/// 5h 档窗口是否未激活（spec 2026-11-30 §5）。锚定落入 five_hour 槽位的 TOKENS_LIMIT
+/// 条目（`classify_zhipu_window` 显式 unit=3，或兜底启发式落入的条目）：
+/// `percentage==0 且无 nextResetTime` → Some(true)（不在窗口期，quota_refresher.py
+/// check_quota 的判定同源）；条目存在且激活中（percentage>0 或有 reset）→ Some(false)；
+/// 无 five_hour 档条目 → None（保守不判定，keeper 跳过）。
+fn five_hour_inactive(tiers: &[QuotaTier]) -> Option<bool> {
+    tiers
+        .iter()
+        .find(|t| t.name == TIER_FIVE_HOUR)
+        .map(|t| t.utilization <= 0.0 && t.resets_at.is_none())
+}
+
 /// 智谱 BigModel quota adapter. Queries the Coding-plan quota endpoint using the inference
 /// `api_key` (Bearer). Reference: zai_refresh/quota_refresher.py `check_quota`.
 ///
@@ -308,11 +320,13 @@ impl UsageProvider for ZhipuUsageProvider {
                 tiers: vec![],
                 billing_model: "plan".into(),
                 plan_info: None,
+                window_inactive: None,
             });
         }
         // 套餐等级（如 "max"）作为卡片头的 plan 标签。
         let level = data.get("level").and_then(|v| v.as_str()).map(String::from);
         let mut snap = super::snapshot_from_tiers(&tiers, &level);
+        snap.window_inactive = five_hour_inactive(&tiers);
         // Best-effort：用订阅列表接口补充套餐有效期 + 自动续费（plan_info）。任何失败都保持
         // plan_info = None，不影响用量展示——与千问/火山的 best-effort 订阅查询一致。
         enrich_plan_info(&client, base_url, key, &mut snap).await;
@@ -448,6 +462,7 @@ mod tests {
         assert_eq!(snap.reset_at, Some(1_700_000_000));
         assert_eq!(snap.unit, "%");
         assert_eq!(snap.raw_summary, None); // raw only when the response couldn't be parsed
+        assert_eq!(snap.window_inactive, Some(false));
     }
 
     #[tokio::test]
@@ -480,6 +495,7 @@ mod tests {
             .await;
         let snap = ZhipuUsageProvider.query(Some("sk"), None, &mock.uri()).await.unwrap();
         assert!(snap.raw_summary.is_some());
+        assert_eq!(snap.window_inactive, None);
     }
 
     #[tokio::test]
@@ -623,5 +639,39 @@ mod tests {
         let snap = ZhipuUsageProvider.query(Some("sk-test"), None, &mock.uri()).await.unwrap();
         assert_eq!(snap.tiers[0].used_pct, Some(42.0)); // usage tiers intact
         assert_eq!(snap.plan_info, None); // subscription failed -> no plan_info
+    }
+
+    #[tokio::test]
+    async fn zhipu_inactive_window_signals_some_true() {
+        // percentage=0 且无 nextResetTime → 5h 窗口未激活（quota_refresher.py 的判定同源，
+        // spec §5）。keeper 据此触发激活。
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/monitor/usage/quota/limit"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":0}]}}),
+            ))
+            .mount(&mock)
+            .await;
+        let snap = ZhipuUsageProvider.query(Some("sk"), None, &mock.uri()).await.unwrap();
+        assert_eq!(snap.window_inactive, Some(true));
+        assert_eq!(snap.tiers[0].used_pct, Some(0.0)); // tier 解析保持现状（spec §5）
+        assert_eq!(snap.tiers[0].reset_at, None);
+    }
+
+    #[tokio::test]
+    async fn zhipu_just_activated_zero_pct_with_reset_is_active() {
+        // 刚激活：统计延迟使 percentage 仍为 0，但 nextResetTime 已出现 → 激活中
+        // （quota_refresher.py verify_window_activated 的判定，spec §5）。
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/monitor/usage/quota/limit"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":0,"nextResetTime":"2026-11-30T12:00:00Z"}]}}),
+            ))
+            .mount(&mock)
+            .await;
+        let snap = ZhipuUsageProvider.query(Some("sk"), None, &mock.uri()).await.unwrap();
+        assert_eq!(snap.window_inactive, Some(false));
     }
 }

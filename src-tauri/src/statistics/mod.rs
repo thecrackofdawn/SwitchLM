@@ -277,6 +277,7 @@ mod service_tests {
             total: None, remaining: None, reset_at: None, unit: "%".into(),
             raw_summary: None, plan: None, billing_model: "plan".into(), plan_info: None,
             tiers: vec![UsageTier { window: "five_hour".into(), used_pct: Some(50.0), reset_at: Some(reset_at) }],
+            window_inactive: None,
         }
     }
 

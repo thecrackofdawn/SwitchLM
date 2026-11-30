@@ -93,6 +93,7 @@ impl UsageProvider for DeepseekUsageProvider {
             tiers: vec![],
             billing_model: "consumption".into(),
             plan_info: None,
+            window_inactive: None,
         })
     }
 }

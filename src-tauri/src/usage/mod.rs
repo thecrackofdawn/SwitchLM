@@ -49,6 +49,12 @@ pub struct UsageSnapshot {
     /// (`/api/biz/subscription/list`) all populate it on a best-effort basis.
     #[serde(default)]
     pub plan_info: Option<PlanInfo>,
+    /// 5h 滚动窗口是否未激活（上一个有效窗口已结束、新窗口未开始）。`Some(true)` 时窗口
+    /// 保活任务（usage/keeper.rs）会触发激活；`Some(false)` = 激活中；`None` = 不适用/
+    /// 未知（无此概念的 vendor / 查询失败 / 无法判定）。目前仅智谱适配器设置，其余
+    /// vendor 恒 None —— 即 keeper 的 vendor 扩展点（spec §5）。
+    #[serde(default)]
+    pub window_inactive: Option<bool>,
 }
 
 /// Plan subscription metadata shown as a tooltip on the plan-type tag. Populated (best-effort)
@@ -125,6 +131,7 @@ pub(crate) fn snapshot_from_tiers(tiers: &[QuotaTier], plan: &Option<String>) ->
         tiers: snap_tiers,
         billing_model: "plan".into(),
         plan_info: None,
+        window_inactive: None,
     }
 }
 
@@ -387,6 +394,7 @@ mod tests {
             tiers: vec![],
             billing_model: "plan".into(),
             plan_info: None,
+            window_inactive: None,
         }
     }
 }

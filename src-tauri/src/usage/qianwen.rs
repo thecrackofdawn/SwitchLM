@@ -89,6 +89,7 @@ fn map_usage(payload: &serde_json::Value) -> Result<UsageSnapshot, UsageError> {
         tiers,
         billing_model: "plan".to_string(),
         plan_info: None,
+        window_inactive: None,
     })
 }
 

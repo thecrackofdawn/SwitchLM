@@ -361,6 +361,7 @@ mod tests {
             tiers: tiers.into_iter()
                 .map(|(window, reset_at)| UsageTier { window: window.into(), used_pct: Some(50.0), reset_at })
                 .collect(),
+            window_inactive: None,
         }
     }
 
