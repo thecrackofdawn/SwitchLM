@@ -10,6 +10,7 @@ import {
   NModal,
   NSelect,
   NSpace,
+  NSwitch,
   NTag,
   useDialog,
   useMessage,
@@ -39,6 +40,7 @@ interface FormState {
   apiKey: string; // inference key; empty on edit = keep existing
   access_key_id: string;
   usageSk: string; // Volcengine usage SK; empty on edit = keep existing (stored in keyring)
+  quotaKeeper: boolean; // 5h 窗口保活（后端 quota_window_keeper；null → vendor 默认，智谱=开）
 }
 const blank = (): FormState => ({
   id: "",
@@ -49,6 +51,7 @@ const blank = (): FormState => ({
   apiKey: "",
   access_key_id: "",
   usageSk: "",
+  quotaKeeper: false,
 });
 const form = reactive<FormState>(blank());
 const showModal = ref(false);
@@ -59,6 +62,11 @@ const editing = ref(false);
 const needsUsageCreds = computed(() => form.vendor.startsWith("volcengine"));
 // 千问（qianwen-token）用量查询走控制台 Cookie（HttpOnly），需在应用内弹窗登录后由后端抓取。
 const needsQianwenLogin = computed(() => form.vendor === "qianwen-token");
+
+// 5h 窗口保活是否随 vendor 默认开启（与后端 Provider::keeper_enabled 的 vendor 默认对齐）。
+function defaultKeeper(vendor: string): boolean {
+  return vendor === "zhipu";
+}
 
 // Default protocol endpoints per known vendor (filled when the vendor is selected).
 const vendorDefaults: Record<string, { openai_base_url: string; anthropic_base_url: string }> = {
@@ -105,6 +113,7 @@ function onVendorChange(vendor: string | number) {
     form.openai_base_url = "";
     form.anthropic_base_url = "";
     if (!editing.value) form.displayName = "";
+    if (!editing.value) form.quotaKeeper = false; // 自定义 vendor 无保活概念
     return;
   }
   const d = vendorDefaults[form.vendor];
@@ -112,7 +121,10 @@ function onVendorChange(vendor: string | number) {
     form.openai_base_url = d.openai_base_url;
     form.anthropic_base_url = d.anthropic_base_url;
   }
-  if (!editing.value) form.displayName = defaultDisplayName(form.vendor);
+  if (!editing.value) {
+    form.displayName = defaultDisplayName(form.vendor);
+    form.quotaKeeper = defaultKeeper(form.vendor);
+  }
 }
 
 function openNew() {
@@ -129,6 +141,7 @@ function openEdit(p: Provider) {
   form.apiKey = ""; // never surface the stored key
   form.access_key_id = p.usage_creds?.access_key_id ?? "";
   form.usageSk = ""; // never surface the stored SK (kept in keyring, like the api_key)
+  form.quotaKeeper = p.quota_window_keeper ?? defaultKeeper(p.vendor ?? "");
   editing.value = true;
   showModal.value = true;
 }
@@ -157,6 +170,7 @@ async function save() {
     openai_base_url: form.openai_base_url.trim() || null,
     anthropic_base_url: form.anthropic_base_url.trim() || null,
     usage_creds,
+    quota_window_keeper: form.quotaKeeper,
   };
   try {
     // Same-account check - NEW providers only (edit keeps a fixed id).
@@ -412,6 +426,12 @@ onUnmounted(() => unlistenStatus?.());
           </NFormItem>
           <span class="muted docs-hint">AK/SK 仅用于查询火山套餐用量，在火山引擎控制台创建访问密钥获取。<a class="link" @click="openVolcDocs">申请指引 ↗</a></span>
         </template>
+        <NFormItem v-if="form.vendor === 'zhipu'" label="5h 窗口保活">
+          <NSpace vertical :size="8" style="width: 100%">
+            <NSwitch v-model:value="form.quotaKeeper" />
+            <span class="muted">检测到 5h 窗口未激活（上一个有效窗口已结束）时，自动发送一条最小请求开启新窗口，保证始终有活跃窗口；每账号至多 5 分钟一条，仅消耗极少量额度。</span>
+          </NSpace>
+        </NFormItem>
       </NForm>
       <template #footer>
         <NSpace justify="end">

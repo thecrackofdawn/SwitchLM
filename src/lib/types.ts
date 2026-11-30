@@ -12,6 +12,8 @@ export interface Provider {
   openai_base_url?: string | null;
   anthropic_base_url?: string | null;
   usage_creds?: UsageCreds | null;
+  /** 5h 配额窗口保活开关；null = 未触碰（后端按 vendor 解析默认，智谱=开）。 */
+  quota_window_keeper?: boolean | null;
 }
 
 export type ModelSource = "discovered" | "manual";
@@ -93,6 +95,8 @@ export interface UsageSnapshot {
   billing_model?: string;
   /** 套餐订阅元信息，作为套餐类型 tag 的 tooltip（火山 GetPersonalPlan）。 */
   plan_info?: PlanInfo | null;
+  /** 5h 窗口是否未激活（仅智谱设置）；null = 不适用/未知。 */
+  window_inactive?: boolean | null;
 }
 
 export interface UsageTier {
