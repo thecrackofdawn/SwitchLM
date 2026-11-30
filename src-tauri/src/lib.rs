@@ -207,11 +207,16 @@ pub fn run() {
                 start_proxy_with_retry(state_for_server, preferred).await;
             });
             let state_for_sync = state.clone();
+            // 5h 窗口保活任务的 state 句柄（`state` 随即移入 manage，须先克隆；spawn 在下方）。
+            let state_for_keeper = state.clone();
             app.manage(crate::idle_destroy::IdleDestroyHandle::default());
             app.manage(state);
             // Claude Code 上下文声明自动同步（默认关）：后台 30s 轮询，开关在每轮内检查。
             let sync_status = std::sync::Arc::new(crate::agent_sync::SyncBookkeeping::default());
             crate::agent_sync::spawn_sync_task(state_for_sync, sync_status.clone());
+            // 5h 配额窗口保活（默认仅智谱）：启动即跑一轮 + 每 60s 一轮，检测到窗口
+            // 未激活即触发（spec 2026-11-30）。
+            crate::usage::keeper::spawn_keeper_task(state_for_keeper);
             app.manage(sync_status);
             // 自启以隐藏态启动：armed 销毁计时（5 分钟后若无唤起则释放 webview）。
             // IdleDestroyHandle 与 AppState 均已 manage，spawn 的任务可安全读取状态。

@@ -3,6 +3,7 @@ pub mod tiers;
 pub mod deepseek;
 pub mod volcengine;
 pub mod zhipu;
+pub mod keeper;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
