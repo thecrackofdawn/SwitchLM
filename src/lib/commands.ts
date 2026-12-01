@@ -112,6 +112,11 @@ export const setProviderUsageSk = (providerId: string, secretAccessKey: string |
   invoke<void>("set_provider_usage_sk", { providerId, secretAccessKey });
 export const providerHasUsageSk = (providerId: string) =>
   invoke<boolean>("provider_has_usage_sk", { providerId });
+// 编辑表单眼睛图标按需回显已存密钥（本地 IPC 读取 keyring；仅显式点击触发）。
+export const revealProviderKey = (providerId: string) =>
+  invoke<string | null>("reveal_provider_key", { providerId });
+export const revealProviderUsageSk = (providerId: string) =>
+  invoke<string | null>("reveal_provider_usage_sk", { providerId });
 // 千问 (Qianwen / qianwenai) console-cookie login. An in-app WebView window captures the HttpOnly
 // session cookie for usage queries; the cookie is stored backend-side (keyring-first). The
 // frontend only observes presence + a status event (the cookie value never crosses IPC).

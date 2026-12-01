@@ -444,6 +444,24 @@ pub async fn provider_has_key(state: State<'_, AppState>, provider_id: String) -
     Ok(state.secrets.get_key(&provider_id).map_err(|e| e.to_string())?.is_some())
 }
 
+/// Reveal the stored inference api_key (edit-form 眼睛图标, explicit user action).
+/// Returns None when no key is stored. 空字段=保留现有密钥的语义不受影响：回显只是填充表单值。
+#[tauri::command]
+pub async fn reveal_provider_key(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<Option<String>, String> {
+    reveal_provider_key_impl(&state, &provider_id)
+}
+
+pub(crate) fn reveal_provider_key_impl(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<Option<String>, String> {
+    tracing::info!("reveal_provider_key: provider={provider_id}");
+    state.secrets.get_key(provider_id).map_err(|e| e.to_string())
+}
+
 /// Set (or clear) a provider's Volcengine usage-query Secret Access Key in the OS keyring.
 /// `secret_access_key = None` clears it. Distinct from the inference `api_key`.
 #[tauri::command]
@@ -476,6 +494,23 @@ pub async fn provider_has_usage_sk(
     provider_id: String,
 ) -> Result<bool, String> {
     Ok(state.secrets.get_usage_sk(&provider_id).map_err(|e| e.to_string())?.is_some())
+}
+
+/// Reveal the stored Volcengine usage SK (edit-form 眼睛图标, explicit user action).
+#[tauri::command]
+pub async fn reveal_provider_usage_sk(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<Option<String>, String> {
+    reveal_provider_usage_sk_impl(&state, &provider_id)
+}
+
+pub(crate) fn reveal_provider_usage_sk_impl(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<Option<String>, String> {
+    tracing::info!("reveal_provider_usage_sk: provider={provider_id}");
+    state.secrets.get_usage_sk(provider_id).map_err(|e| e.to_string())
 }
 
 /// 用量查询失败的结构化错误：kind 驱动前端文案/样式映射，detail 是原始细节
@@ -2521,6 +2556,34 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "{not json",
             "no-op 不覆盖 malformed 文件"
+        );
+    }
+
+    // ---- 眼睛回显：编辑表单按需读回 keyring 密钥 ----
+
+    #[test]
+    fn reveal_provider_key_roundtrip() {
+        use crate::proxy::state::AppStateInner;
+        let dir = tempfile::tempdir().unwrap();
+        let state: AppState =
+            Arc::new(AppStateInner::load(dir.path(), Arc::new(MemoryStore::default())).unwrap());
+        // 未存密钥 → None（眼睛点击只是无内容可显示，不报错）
+        assert_eq!(reveal_provider_key_impl(&state, "p1").unwrap(), None);
+        state.secrets.set_key("p1", "sk-live").unwrap();
+        assert_eq!(reveal_provider_key_impl(&state, "p1").unwrap(), Some("sk-live".into()));
+    }
+
+    #[test]
+    fn reveal_provider_usage_sk_roundtrip() {
+        use crate::proxy::state::AppStateInner;
+        let dir = tempfile::tempdir().unwrap();
+        let state: AppState =
+            Arc::new(AppStateInner::load(dir.path(), Arc::new(MemoryStore::default())).unwrap());
+        assert_eq!(reveal_provider_usage_sk_impl(&state, "p1").unwrap(), None);
+        state.secrets.set_usage_sk("p1", "sk-volc").unwrap();
+        assert_eq!(
+            reveal_provider_usage_sk_impl(&state, "p1").unwrap(),
+            Some("sk-volc".into())
         );
     }
 }

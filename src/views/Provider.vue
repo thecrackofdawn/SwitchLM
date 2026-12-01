@@ -39,9 +39,9 @@ interface FormState {
   displayName: string;   // account name (list title)
   openai_base_url: string;
   anthropic_base_url: string;
-  apiKey: string; // inference key; empty on edit = keep existing
+  apiKey: string; // inference key; empty on edit = keep existing（点眼睛按需从 keyring 回显）
   access_key_id: string;
-  usageSk: string; // Volcengine usage SK; empty on edit = keep existing (stored in keyring)
+  usageSk: string; // Volcengine usage SK; empty on edit = keep existing（keyring 存储，眼睛回显同 apiKey）
   quotaKeeper: boolean; // 5h 窗口保活（后端 quota_window_keeper；null → vendor 默认，智谱=开）
   keeperScheduleEnabled: boolean; // 「限制时段」勾选
   keeperStartMin: number;          // 当日分钟数（0:00=0）
@@ -64,6 +64,38 @@ const blank = (): FormState => ({
 const form = reactive<FormState>(blank());
 const showModal = ref(false);
 const editing = ref(false);
+// 眼睛可见性（自定义 suffix 切换，不用 naive 内置 eye：编辑态空字段时需要先从 keyring 拉回密钥）
+const apiKeyVisible = ref(false);
+const usageSkVisible = ref(false);
+
+// 编辑态 + 字段为空 → 点眼睛时按需从 keyring 读回已存密钥填充；再次点击仅切换遮蔽（不清空，
+// 用户可能已修改；保存时 setKey 重写同值幂等，留空=保留语义不受影响）。
+async function toggleApiKeyVisible() {
+  apiKeyVisible.value = !apiKeyVisible.value;
+  if (apiKeyVisible.value && editing.value && !form.apiKey) {
+    try {
+      const k = await api.revealProviderKey(form.id);
+      if (k) form.apiKey = k;
+      else apiKeyVisible.value = false; // 本就无已存密钥：空字段停在明文态无意义
+    } catch (e) {
+      msg.error(`读取已存密钥失败：${String(e)}`);
+      apiKeyVisible.value = false; // 空字段显示明文无意义，回退遮蔽态
+    }
+  }
+}
+async function toggleUsageSkVisible() {
+  usageSkVisible.value = !usageSkVisible.value;
+  if (usageSkVisible.value && editing.value && !form.usageSk) {
+    try {
+      const k = await api.revealProviderUsageSk(form.id);
+      if (k) form.usageSk = k;
+      else usageSkVisible.value = false;
+    } catch (e) {
+      msg.error(`读取已存 SK 失败：${String(e)}`);
+      usageSkVisible.value = false;
+    }
+  }
+}
 
 // 火山用量查询走控制面 OpenAPI（AK/SK 签名），需要 usage_creds；智谱等用推理 api_key 即可，
 // 不展示这两项以免误填。
@@ -152,6 +184,8 @@ function onVendorChange(vendor: string | number) {
 function openNew() {
   Object.assign(form, blank());
   editing.value = false;
+  apiKeyVisible.value = false;
+  usageSkVisible.value = false;
   showModal.value = true;
 }
 function openEdit(p: Provider) {
@@ -160,14 +194,16 @@ function openEdit(p: Provider) {
   form.displayName = p.display_name;
   form.openai_base_url = p.openai_base_url ?? "";
   form.anthropic_base_url = p.anthropic_base_url ?? "";
-  form.apiKey = ""; // never surface the stored key
+  form.apiKey = ""; // 不自动回显密钥；编辑态点眼睛按需从 keyring 读回（reveal_provider_key）
   form.access_key_id = p.usage_creds?.access_key_id ?? "";
-  form.usageSk = ""; // never surface the stored SK (kept in keyring, like the api_key)
+  form.usageSk = ""; // 不自动回显 SK（keyring 存储，同 api_key；眼睛按需读回）
   form.quotaKeeper = p.quota_window_keeper ?? defaultKeeper(p.vendor ?? "");
   form.keeperScheduleEnabled = p.keeper_schedule != null;
   form.keeperStartMin = p.keeper_schedule?.start_minute ?? 540;
   form.keeperEndMin = p.keeper_schedule?.end_minute ?? 1380;
   editing.value = true;
+  apiKeyVisible.value = false;
+  usageSkVisible.value = false;
   showModal.value = true;
 }
 
@@ -423,10 +459,47 @@ onUnmounted(() => unlistenStatus?.());
         <NFormItem label="推理 api_key">
           <NInput
             v-model:value="form.apiKey"
-            type="password"
-            show-password-on="click"
-            :placeholder="editing ? '留空保留现有密钥' : 'sk-...'"
-          />
+            :type="apiKeyVisible ? 'text' : 'password'"
+            :placeholder="editing ? '留空保留现有密钥；点眼睛查看已存密钥' : 'sk-...'"
+          >
+            <template #suffix>
+              <span
+                class="eye"
+                role="button"
+                :title="apiKeyVisible ? '隐藏' : '显示'"
+                @click="toggleApiKeyVisible"
+              >
+                <svg
+                  v-if="apiKeyVisible"
+                  viewBox="0 0 24 24"
+                  width="15"
+                  height="15"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+                <svg
+                  v-else
+                  viewBox="0 0 24 24"
+                  width="15"
+                  height="15"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+                  <line x1="1" y1="1" x2="23" y2="23" />
+                </svg>
+              </span>
+            </template>
+          </NInput>
         </NFormItem>
         <template v-if="editing && needsQianwenLogin">
           <NFormItem label="用量查询（千问 · Cookie 登录）">
@@ -449,10 +522,47 @@ onUnmounted(() => unlistenStatus?.());
           <NFormItem label="usage_creds · secret_access_key（火山用量查询用）">
             <NInput
               v-model:value="form.usageSk"
-              type="password"
-              show-password-on="click"
-              :placeholder="editing ? '留空保留现有密钥' : '火山 SK'"
-            />
+              :type="usageSkVisible ? 'text' : 'password'"
+              :placeholder="editing ? '留空保留现有密钥；点眼睛查看已存密钥' : '火山 SK'"
+            >
+              <template #suffix>
+                <span
+                  class="eye"
+                  role="button"
+                  :title="usageSkVisible ? '隐藏' : '显示'"
+                  @click="toggleUsageSkVisible"
+                >
+                  <svg
+                    v-if="usageSkVisible"
+                    viewBox="0 0 24 24"
+                    width="15"
+                    height="15"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <svg
+                    v-else
+                    viewBox="0 0 24 24"
+                    width="15"
+                    height="15"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+                    <line x1="1" y1="1" x2="23" y2="23" />
+                  </svg>
+                </span>
+              </template>
+            </NInput>
           </NFormItem>
           <span class="muted docs-hint">AK/SK 仅用于查询火山套餐用量，在火山引擎控制台创建访问密钥获取。<a class="link" @click="openVolcDocs">申请指引 ↗</a></span>
         </template>
@@ -518,6 +628,16 @@ onUnmounted(() => unlistenStatus?.());
 .muted {
   color: var(--sl-text-2);
   font-size: 13px;
+}
+.eye {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  color: var(--sl-text-2);
+  padding: 2px;
+}
+.eye:hover {
+  color: var(--sl-text-1);
 }
 .docs-hint {
   display: block;
