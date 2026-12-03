@@ -190,11 +190,14 @@ impl AppStateInner {
     }
 
     /// Usage 查询的统一旁路钩子(spec §Reset):任何来源(前端轮询/托盘/断路器
-    /// 实时查询)拿到新快照后都调用本方法,由统计服务判定窗口重置。
-    pub fn notify_usage_snapshot(&self, provider_id: &str, snapshot: &crate::usage::UsageSnapshot) {
+    /// 实时查询/keeper)拿到**新鲜**快照后都调用本方法(缓存命中不调),依次:
+    /// ① 统计服务判定窗口重置;② 断路器额度恢复对账(spec §4.5)——快照显示额度
+    /// 已恢复时,提前解除该账号下因额度耗尽而熔断的模型。
+    pub async fn notify_usage_snapshot(&self, provider_id: &str, snapshot: &crate::usage::UsageSnapshot) {
         if let Some(s) = &self.statistics {
             s.notify_usage_snapshot(provider_id, snapshot);
         }
+        crate::proxy::dispatch::reconcile_breakers(self, provider_id, snapshot).await;
     }
 }
 

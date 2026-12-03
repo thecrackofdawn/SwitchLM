@@ -1581,7 +1581,7 @@ pub(crate) async fn query_usage(state: &AppState, provider_id: &str) -> Result<U
         .await
         .map_err(|e: UsageError| UsageErrorInfo { kind: e.kind().into(), detail: e.to_string() })?;
     state.usage_cache.set(provider_id, snap.clone(), now);
-    state.notify_usage_snapshot(provider_id, &snap);
+    state.notify_usage_snapshot(provider_id, &snap).await;
     Ok(snap)
 }
 
@@ -2638,7 +2638,7 @@ mod tests {
             tiers: vec![UsageTier { window: "five_hour".into(), used_pct: Some(10.0), reset_at: Some(5000) }],
             window_inactive: None,
         };
-        state.notify_usage_snapshot("p1", &snapshot);
+        state.notify_usage_snapshot("p1", &snapshot).await;
         for _ in 0..200 {
             let all = futures::executor::block_on(stats.get_all_stats()).unwrap_or_default();
             if let Some(s) = all.into_iter().find(|s| s.provider_id == "p1") {

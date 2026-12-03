@@ -5,8 +5,9 @@
 //! 向 provider 的 coding 通道（`{openai_base_url}/chat/completions`）发一条最小请求激活
 //! 新窗口，回查确认并刷新用量缓存。行为复刻 zai_refresh/quota_refresher.py。
 //!
-//! 与断路器正交（不碰 `HealthRegistry`，spec §6 边界语义）；与统计/请求记录正交（不经
-//! dispatch，管理面动作与 usage 查询同级）。
+//! 与断路器正交（keeper 自身不碰 `HealthRegistry`，spec §6 边界语义）；与统计/请求记录正交
+//! （不经 dispatch，管理面动作与 usage 查询同级）。其用量查询产生的新鲜快照会经统一钩子
+//! `notify_usage_snapshot` 参与断路器的额度恢复对账（主设计 §4.5），与托盘/前端轮询同路。
 
 use std::collections::HashMap;
 use std::time::Duration;

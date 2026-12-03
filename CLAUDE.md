@@ -68,6 +68,8 @@ The **streaming path** peeks the *first SSE event*: if it's a rate-limit error b
 
 **Breaker recovery** (`compute_recover_at`): on trip, the provider's quota is queried *in real time* (bypassing the usage cache). If a window is actually exhausted (≥100%), `recover_at` = the package reset time; otherwise it's a transient throttle and the model retries after `cooldown_seconds` (default 300s).
 
+**Quota-restored reconcile** (spec §4.5): recovery is not only time-based — a remote plan reset would otherwise stay frozen until the original `recover_at` (hours) and need an app restart. Every *fresh* usage snapshot funnels through `AppStateInner::notify_usage_snapshot`, which runs `reconcile_breakers`: if the snapshot **positively** shows no exhausted window (`quota_restored`, the mirror of `exhausted_reset_at`), every `Exhausted`-tripped model of that provider is released early. `Transient` trips are untouched, and an uninformative snapshot (no readable percentage / balance) never releases. A wrong release just re-trips on the next request.
+
 ### Protocol translation (translate/)
 
 Internal canonical format is **OpenAI Chat Completions** (both target backends are OpenAI-compatible, so outbound translation is near-free). Complexity is at the Anthropic edge: `anthropic_to_openai` (request), `openai_to_anthropic` (response), and `StreamTranslator` (incremental SSE). The echoed `model` field is the *requested* name (spec §3.4).

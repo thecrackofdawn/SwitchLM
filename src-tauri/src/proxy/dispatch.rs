@@ -12,7 +12,7 @@ use crate::proxy::error_adapter::{is_rate_limit_error, sse_event_is_rate_limit};
 use crate::proxy::health::{LocalNow, TripReason};
 use crate::proxy::resolve::resolve_model;
 use crate::proxy::strategies::model_fallback_target;
-use crate::proxy::{AppState, ProxyError};
+use crate::proxy::{AppState, AppStateInner, ProxyError};
 use crate::statistics::{
     extract::{extract_tokens_from_json, inject_stream_options, SseTap, StreamingTokenCollector},
     ProviderType, RecordOnce, StatEvent, TokenUsage,
@@ -1328,10 +1328,59 @@ async fn usage_snapshot_realtime(state: &AppState, snap: &ModelSnapshot, now: i6
     match provider.query(key.as_deref(), usage_creds.as_ref(), &base_url).await {
         Ok(usage) => {
             state.usage_cache.set(&snap.provider_id, usage.clone(), now);
-            state.notify_usage_snapshot(&snap.provider_id, &usage);
+            state.notify_usage_snapshot(&snap.provider_id, &usage).await;
             Some(usage)
         }
         Err(_) => None,
+    }
+}
+
+/// 对账判定:新鲜快照是否**明确显示**额度已恢复(spec §4.5)。与 `exhausted_reset_at` 的耗尽
+/// 口径对称——任一窗口 ≥ `EXHAUSTED_PCT` 即视为仍未恢复。要求正面证据:一个窗口的百分比
+/// 都读不出来(或快照根本没有额度数据)时返回 `false`,断路器维持按时间恢复——"不知道"不等于
+/// "已恢复",否则适配器的 raw 兜底快照会把熔断器冲掉。
+fn quota_restored(usage: &UsageSnapshot) -> bool {
+    if !usage.tiers.is_empty() {
+        let mut readable = false;
+        for t in &usage.tiers {
+            if let Some(pct) = t.used_pct {
+                readable = true;
+                if pct >= EXHAUSTED_PCT {
+                    return false;
+                }
+            }
+        }
+        return readable;
+    }
+    // 无 tier 明细 -> consumption(余额)型,与 `exhausted_reset_at` 对称:余额 > 0 即已恢复。
+    usage.remaining.is_some_and(|r| r > 0.0)
+}
+
+/// 额度恢复对账(spec §4.5):一份新鲜用量快照显示账号额度已恢复时,提前解除该账号下因额度
+/// 耗尽(Exhausted)而熔断的模型——不必等到熔断时记下的窗口重置时间(用户可能在远端手动重置
+/// 套餐,熔断器单看时间发现不了)。额度是账号级的,故按 provider 解封该账号的全部 Exhausted
+/// 模型;Transient(瞬时限流)按时间恢复,不受影响。解封若判断错了(额度其实没有),下一个
+/// 请求会再次 429 并照常重新熔断,代价仅一次失败请求(spec §4.4)。
+///
+/// 由 `AppStateInner::notify_usage_snapshot` 统一驱动:任何来源(托盘/前端轮询、keeper、断路器
+/// 实时查询)拿到新鲜快照都会走到这里;缓存命中不触发。
+pub(crate) async fn reconcile_breakers(state: &AppStateInner, provider_id: &str, usage: &UsageSnapshot) {
+    if !quota_restored(usage) {
+        return;
+    }
+    let cfg = state.config.read().await;
+    // 日志约定:vendor + 上游模型名,不记内部 id(空值填 "-",与 `model_tag` 一致)。
+    let vendor = cfg.providers.iter().find(|p| p.id == provider_id).map(|p| p.vendor.as_str()).unwrap_or("");
+    let vendor = if vendor.is_empty() { "-" } else { vendor };
+    for m in cfg.models.iter().filter(|m| m.provider_id == provider_id) {
+        if state.health.release_exhausted(&m.id) {
+            let model = if m.upstream_model_id.is_empty() { "-" } else { m.upstream_model_id.as_str() };
+            tracing::info!(
+                target: "switchlm::proxy",
+                model = %format!("{vendor}/{model}"),
+                "breaker released (quota restored upstream before the window reset)"
+            );
+        }
     }
 }
 
@@ -1455,6 +1504,8 @@ mod tests {
     use crate::proxy::{AppState, AppStateInner, Clock};
     use crate::usage::{UsageSnapshot, UsageTier};
     use super::exhausted_reset_at;
+    use super::quota_restored;
+    use super::reconcile_breakers;
     use super::snapshot_model;
     use super::{body_excerpt, fmt_req_id, human_dur, cooling_reason_detail, ratelimit_reason_detail, model_tag};
     use axum::body::Body;
@@ -1623,6 +1674,33 @@ mod tests {
 
     async fn body_str(resp: axum::http::Response<Body>) -> String {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Run `body` inside a scoped (thread-local) INFO subscriber and return everything it logs.
+    /// Scoped rather than process-wide (qianwen.rs's capture) so the buffer holds only this
+    /// thread's events — but see the note in `release_is_logged_with_vendor_and_upstream_model`
+    /// for the process-wide callsite-interest cache this interacts with.
+    fn capture_logs(body: impl FnOnce()) -> String {
+        struct BufWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || BufWriter(writer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, body);
+        let bytes = buf.lock().unwrap().clone();
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
@@ -2567,6 +2645,53 @@ mod tests {
         );
     }
 
+    // ---- quota_restored: 额度恢复对账的判定(spec §4.5) ----
+
+    #[test]
+    fn quota_restored_when_every_window_below_limit() {
+        // 远端重置后:5h 20%、周 40% -> 额度已恢复。
+        let usage = snap_tiers(vec![(Some(20.0), Some(1_700_000_000)), (Some(40.0), Some(1_800_000_000))]);
+        assert!(quota_restored(&usage));
+    }
+
+    #[test]
+    fn quota_not_restored_while_any_window_at_limit() {
+        // 5h 已重置,但周窗仍 100% -> 仍被周窗卡住,不得解封(与 exhausted_reset_at 同口径)。
+        let usage = snap_tiers(vec![(Some(20.0), Some(1_700_000_000)), (Some(100.0), Some(1_800_000_000))]);
+        assert!(!quota_restored(&usage));
+    }
+
+    #[test]
+    fn quota_not_restored_when_exhausted_window_has_no_reset_time() {
+        // 窗口 100% 但没有 reset_at:exhausted_reset_at 会回落成 None(-> 当瞬时限流),
+        // 但对账只看"是否仍耗尽" -- 必须不解封。
+        let usage = snap_tiers(vec![(Some(100.0), None)]);
+        assert!(!quota_restored(&usage));
+    }
+
+    #[test]
+    fn quota_not_restored_when_no_window_percentage_is_readable() {
+        // 窗口都在但没有一个能读出百分比 -> 不知道额度状态 -> 保守不解封(维持按时间恢复)。
+        let usage = snap_tiers(vec![(None, Some(1_700_000_000)), (None, None)]);
+        assert!(!quota_restored(&usage));
+    }
+
+    #[test]
+    fn quota_not_restored_when_snapshot_has_no_quota_data() {
+        // 既无窗口明细也无 remaining(适配器的 raw 兜底快照)-> 不解封。
+        let usage = snap_used(None, None);
+        assert!(!quota_restored(&usage));
+    }
+
+    #[test]
+    fn quota_restored_consumption_follows_balance() {
+        // 无 tier 明细 -> consumption(余额)型,与 exhausted_reset_at 的口径对称:余额 > 0 即已恢复。
+        assert!(quota_restored(&snap_consumption(Some(48.77), None)));
+        assert!(!quota_restored(&snap_consumption(Some(0.0), None)));
+        // 余额读不出来 -> 不解封。
+        assert!(!quota_restored(&snap_consumption(None, None)));
+    }
+
     #[tokio::test]
     async fn rate_limit_with_exhausted_quota_uses_reset_at() {
         let mock_a = MockServer::start().await;
@@ -2613,6 +2738,300 @@ mod tests {
         // Available quota -> transient throttle -> recover_at = now + cooldown (1300).
         assert_eq!(state.health.get("m_a").recover_at, Some(1300));
         assert_eq!(state.health.get("m_a").trip_reason, TripReason::Transient);
+    }
+
+    /// 远端额度提前恢复的回归(spec §4.5):熔断时额度 100% → Exhausted(等待窗口重置),之后
+    /// 厂商额度接口已显示额度恢复(用户在远端手动重置了套餐)。托盘 15s 循环拿到的新鲜用量
+    /// 快照应提前解封该模型——不必等到 `recover_at`,更不必重启软件。
+    #[tokio::test]
+    async fn fresh_usage_snapshot_releases_exhausted_breaker() {
+        let mock_a = MockServer::start().await;
+        // chat:第一次 429(触发熔断),之后 200(远端额度已恢复)。
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":{"code":1302}})))
+            .up_to_n_times(1)
+            .mount(&mock_a).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","choices":[{"message":{"role":"assistant","content":"from-a"}}]}),
+            ))
+            .mount(&mock_a).await;
+        // 额度:熔断时 100%(→ Exhausted,等待窗口重置),之后 20%(远端已重置)。
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":100,"nextResetTime":"2023-11-14T22:13:20Z"}]}
+            })))
+            .up_to_n_times(1)
+            .mount(&mock_a).await;
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":20,"nextResetTime":"2023-11-14T22:13:20Z"}]}
+            })))
+            .mount(&mock_a).await;
+
+        let clock = Arc::new(FakeClock::new(1000));
+        let state = chain_state(clock.clone(), &mock_a.uri(), None, None, None).await;
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY); // no fallback -> FallbackExhausted
+        assert_eq!(state.health.get("m_a").recover_at, Some(1_700_000_000)); // 冻结到窗口重置
+        assert_eq!(state.health.get("m_a").trip_reason, TripReason::Exhausted);
+
+        // 60s 用量缓存过期后,托盘循环(`commands::query_usage` 路径)拿到远端已恢复的新鲜快照。
+        clock.advance(61);
+        let snap = crate::commands::query_usage(&state, "zhipu").await.unwrap();
+        assert_eq!(snap.tiers[0].used_pct, Some(20.0));
+
+        // 远端已有额度:下一个请求应重新路由给该模型并被服务,而不是 "cooling down"。
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_str(resp).await.contains("from-a"));
+        assert!(!state.health.is_cooling("m_a", clock.now_secs()));
+    }
+
+    /// 对账的负例(spec §4.5):新鲜快照仍显示窗口 100% → 额度确实还没恢复,断路器必须
+    /// 继续旁路(否则每分钟的用量轮询都会把熔断器冲掉,退化成每次请求都去戳 429)。
+    #[tokio::test]
+    async fn still_exhausted_snapshot_keeps_breaker() {
+        let mock_a = MockServer::start().await;
+        // chat:第一次 429(触发熔断),之后 200——若断路器被错误放行,第二个请求会拿到 200。
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":{"code":1302}})))
+            .up_to_n_times(1)
+            .mount(&mock_a).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","choices":[{"message":{"role":"assistant","content":"from-a"}}]}),
+            ))
+            .mount(&mock_a).await;
+        // 额度:始终 100%(熔断时的实时查询 + 之后的轮询都一样)。
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":100,"nextResetTime":"2023-11-14T22:13:20Z"}]}
+            })))
+            .mount(&mock_a).await;
+
+        let clock = Arc::new(FakeClock::new(1000));
+        let state = chain_state(clock.clone(), &mock_a.uri(), None, None, None).await;
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(state.health.get("m_a").trip_reason, TripReason::Exhausted);
+
+        clock.advance(61);
+        let snap = crate::commands::query_usage(&state, "zhipu").await.unwrap();
+        assert_eq!(snap.tiers[0].used_pct, Some(100.0));
+
+        // 额度未恢复:不发探测请求,继续旁路。
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(state.health.is_cooling("m_a", clock.now_secs()));
+    }
+
+    /// 对账只针对额度耗尽(spec §4.5):瞬时限流(Transient)熔断时额度本就可查且未耗尽,
+    /// 其短冷却按时间恢复——一份"额度可用"的新鲜快照不是提前解除它的依据。
+    #[tokio::test]
+    async fn restored_snapshot_does_not_release_transient_trip() {
+        let mock_a = MockServer::start().await;
+        // chat:第一次 429(触发熔断),之后 200——若 Transient 被错误放行,第二个请求会拿到 200。
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":{"code":1302}})))
+            .up_to_n_times(1)
+            .mount(&mock_a).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","choices":[{"message":{"role":"assistant","content":"from-a"}}]}),
+            ))
+            .mount(&mock_a).await;
+        // 额度:始终 85%(可用)——429 是瞬时限流,不是额度耗尽。
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":85,"nextResetTime":"2023-11-14T22:13:20Z"}]}
+            })))
+            .mount(&mock_a).await;
+
+        let clock = Arc::new(FakeClock::new(1000));
+        let state = chain_state(clock.clone(), &mock_a.uri(), None, None, None).await;
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(state.health.get("m_a").trip_reason, TripReason::Transient);
+        assert_eq!(state.health.get("m_a").recover_at, Some(1300)); // now + cooldown(300)
+
+        // 冷却期内(t=1061 < 1300)来了一份"额度可用"的新鲜快照。
+        clock.advance(61);
+        crate::commands::query_usage(&state, "zhipu").await.unwrap();
+
+        // Transient 不受对账影响:仍按时间冷却,不发探测请求。
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(state.health.is_cooling("m_a", clock.now_secs()));
+    }
+
+    /// 对账要求正面证据(spec §4.5):新鲜快照里读不出任何额度(如智谱返回没有 TOKENS_LIMIT
+    /// 的空 data,适配器回落成 raw 兜底快照)不等于"额度已恢复"——不得解封。
+    #[tokio::test]
+    async fn uninformative_snapshot_does_not_release_breaker() {
+        let mock_a = MockServer::start().await;
+        // chat:第一次 429(触发熔断),之后 200——若断路器被错误放行,第二个请求会拿到 200。
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":{"code":1302}})))
+            .up_to_n_times(1)
+            .mount(&mock_a).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","choices":[{"message":{"role":"assistant","content":"from-a"}}]}),
+            ))
+            .mount(&mock_a).await;
+        // 额度:熔断时 100%;之后的轮询拿到不含 TOKENS_LIMIT 的空 data。
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":100,"nextResetTime":"2023-11-14T22:13:20Z"}]}
+            })))
+            .up_to_n_times(1)
+            .mount(&mock_a).await;
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":{}})))
+            .mount(&mock_a).await;
+
+        let clock = Arc::new(FakeClock::new(1000));
+        let state = chain_state(clock.clone(), &mock_a.uri(), None, None, None).await;
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(state.health.get("m_a").trip_reason, TripReason::Exhausted);
+
+        clock.advance(61);
+        let snap = crate::commands::query_usage(&state, "zhipu").await.unwrap();
+        assert!(snap.tiers.is_empty()); // 新鲜,但读不出额度
+
+        // 没有正面证据:不解封,继续旁路。
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(state.health.is_cooling("m_a", clock.now_secs()));
+    }
+
+    /// 解封要留痕,且遵循日志约定(vendor + 上游模型名,不记内部 id):否则事后看到模型突然
+    /// 不再走 fallback,无从解释。直接驱动对账函数(无网络往返),只验证日志内容;
+    /// "新鲜快照 -> 对账"的接线由上面的集成测试覆盖。
+    #[test]
+    fn release_is_logged_with_vendor_and_upstream_model() {
+        let mut cfg = AppConfig::default();
+        cfg.providers.push(Provider {
+            id: "zhipu".into(), vendor: "zhipu".into(), display_name: "智谱".into(),
+            openai_base_url: None, anthropic_base_url: None, usage_creds: None,
+            quota_window_keeper: None,
+            keeper_schedule: None,
+        });
+        // 内部 id(m_a)与上游模型名不同,才能验证日志记的是后者。
+        let mut model = mk_model("m_a", "zhipu", None);
+        model.upstream_model_id = "glm-5.3".into();
+        cfg.models.push(model);
+        let state: AppState = Arc::new(AppStateInner {
+            config: tokio::sync::RwLock::new(cfg),
+            catalog: Default::default(),
+            secrets: SecretStoreHandle::new(Arc::new(MemoryStore::default()), BackendKind::Keyring),
+            health: Default::default(),
+            clock: Arc::new(FakeClock::new(1000)),
+            usage_cache: Default::default(),
+            bound_port: std::sync::Mutex::new(None),
+            server_handle: std::sync::Mutex::new(None),
+            bind_error: std::sync::Mutex::new(None),
+            polling_handle: std::sync::Mutex::new(None),
+            last_served_provider: std::sync::Mutex::new(None),
+            recorder: std::sync::RwLock::new(None),
+            statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
+        });
+        let restored = snap_tiers(vec![(Some(20.0), Some(1_700_000_000))]);
+
+        // tracing 对每条日志调用点的"是否启用"是**进程级**缓存(tracing-core callsite.rs):调用点
+        // 在进程里第一次被命中时,按命中线程当时的 subscriber 计算并缓存下来;作用域 subscriber
+        // 本身不会触发重算。本测试的作用域一打开就会把全局最大级别抬起来,并行的兄弟测试此刻
+        // 的命中可能抢先把这条日志注册成"禁用",吞掉本测试的事件。注册只发生一次:没捕获到就
+        // 重新熔断再试(第二次起,作用域打开时的重算必然把它救回来);始终没捕获到 -> 日志确实
+        // 没发。body 不走网络,让"作用域打开 -> 命中"之间的窗口只有微秒级。
+        let mut logs = String::new();
+        for _ in 0..3 {
+            state.health.trip("m_a", Some(4_000_000_000), 1000, TripReason::Exhausted);
+            let captured = capture_logs(|| {
+                futures::executor::block_on(reconcile_breakers(&state, "zhipu", &restored));
+            });
+            if !captured.is_empty() {
+                logs = captured;
+                break;
+            }
+        }
+
+        assert!(logs.contains("breaker released"), "logs: {logs}");
+        assert!(logs.contains("zhipu/glm-5.3"), "logs: {logs}");
+        assert!(!logs.contains("m_a"), "internal id leaked into logs: {logs}");
+    }
+
+    /// 额度是账号级的:某账号的恢复快照只解封该账号下的 Exhausted 模型,其它账号的断路器
+    /// 不受影响(直接走统一钩子,不经 wiremock)。
+    #[tokio::test]
+    async fn reconcile_releases_only_that_providers_exhausted_models() {
+        fn provider(id: &str) -> Provider {
+            Provider {
+                id: id.into(), vendor: "zhipu".into(), display_name: id.into(),
+                openai_base_url: Some("https://x/v1".into()), anthropic_base_url: None, usage_creds: None,
+                quota_window_keeper: None,
+                keeper_schedule: None,
+            }
+        }
+        let mut cfg = AppConfig::default();
+        cfg.providers.push(provider("p1"));
+        cfg.providers.push(provider("p2"));
+        for (id, pid) in [("m1", "p1"), ("m2", "p1"), ("m3", "p2")] {
+            cfg.models.push(mk_model(id, pid, None));
+        }
+        let state: AppState = Arc::new(AppStateInner {
+            config: tokio::sync::RwLock::new(cfg),
+            catalog: Default::default(),
+            secrets: SecretStoreHandle::new(Arc::new(MemoryStore::default()), BackendKind::Keyring),
+            health: Default::default(),
+            clock: Arc::new(FakeClock::new(1000)),
+            usage_cache: Default::default(),
+            bound_port: std::sync::Mutex::new(None),
+            server_handle: std::sync::Mutex::new(None),
+            bind_error: std::sync::Mutex::new(None),
+            polling_handle: std::sync::Mutex::new(None),
+            last_served_provider: std::sync::Mutex::new(None),
+            recorder: std::sync::RwLock::new(None),
+            statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
+        });
+        for (id, reset) in [("m1", 4000), ("m2", 5000), ("m3", 6000)] {
+            state.health.trip(id, Some(reset), 1000, TripReason::Exhausted);
+        }
+
+        // p1 的额度已恢复;p2 没有新快照。
+        state
+            .notify_usage_snapshot("p1", &snap_tiers(vec![(Some(20.0), Some(1_700_000_000))]))
+            .await;
+
+        assert!(!state.health.is_cooling("m1", 1000));
+        assert!(!state.health.is_cooling("m2", 1000));
+        assert!(state.health.is_cooling("m3", 1000)); // 另一个账号:不受 p1 的快照影响
     }
 
     // ---- Task 2: pure log-string helpers ----

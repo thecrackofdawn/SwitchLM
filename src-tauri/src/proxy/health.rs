@@ -141,6 +141,22 @@ impl HealthRegistry {
         self.inner.lock().unwrap().remove(model_id);
     }
 
+    /// Clear `model_id`'s state iff it is cooling from an **exhausted** trip (quota), regardless
+    /// of `recover_at` — the usage-reconcile path (spec §4.5): a fresh usage snapshot showed the
+    /// quota is back before the window reset the trip was waiting for (remote plan reset).
+    /// Transient trips are left alone (their short cooldown is time-based). Returns whether
+    /// anything was released.
+    pub fn release_exhausted(&self, model_id: &str) -> bool {
+        let mut map = self.inner.lock().unwrap();
+        let due = map
+            .get(model_id)
+            .is_some_and(|h| h.cooling_down && h.trip_reason == TripReason::Exhausted);
+        if due {
+            map.remove(model_id);
+        }
+        due
+    }
+
     /// Snapshot all state (for the `get_model_health` management command / UI).
     pub fn snapshot(&self) -> HashMap<String, ModelHealth> {
         self.inner.lock().unwrap().clone()
@@ -261,6 +277,31 @@ mod tests {
         reg.trip("m1", Some(2000), 1000, TripReason::Exhausted);
         assert!(reg.recover_if_due("m1", 2000));
         assert_eq!(reg.get("m1").trip_reason, TripReason::Transient); // cleared back to default
+    }
+
+    #[test]
+    fn release_exhausted_clears_exhausted_trip() {
+        let reg = HealthRegistry::default();
+        reg.trip("m1", Some(4000), 1000, TripReason::Exhausted);
+        assert!(reg.release_exhausted("m1")); // 远端额度已恢复 -> 提前解封
+        assert!(!reg.is_cooling("m1", 1000)); // 即便 recover_at(4000) 还没到
+        assert_eq!(reg.get("m1"), ModelHealth::default());
+    }
+
+    #[test]
+    fn release_exhausted_leaves_transient_trip() {
+        let reg = HealthRegistry::default();
+        reg.trip("m1", Some(1300), 1000, TripReason::Transient);
+        assert!(!reg.release_exhausted("m1")); // 瞬时限流不归对账管
+        assert!(reg.is_cooling("m1", 1000));
+        assert_eq!(reg.get("m1").recover_at, Some(1300));
+    }
+
+    #[test]
+    fn release_exhausted_on_healthy_model_is_noop() {
+        let reg = HealthRegistry::default();
+        assert!(!reg.release_exhausted("m1"));
+        assert!(!reg.is_cooling("m1", 1000));
     }
 
     #[test]
