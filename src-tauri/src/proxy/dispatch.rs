@@ -1677,6 +1677,21 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// 只数打到 `/chat/completions` 的上游请求(一次对话尝试)。
+    ///
+    /// 不要用 `received_requests().len()` 数对话次数:熔断器在首次限流时会向**同一台** mock
+    /// 发一次额度查询,而 `start_paused` 测试里这次查询是否被记下取决于竞态——暂停的时钟在
+    /// 运行时空闲时直接跳到它的 15s 超时,通常在请求写出前就取消了它;并行负载下真实 I/O
+    /// 偶尔跑赢,请求被记下,总数就多 1(2026-12-03 干净 HEAD 上背靠背重跑约 4% 的轮次复现)。
+    async fn chat_hits(mock: &MockServer) -> usize {
+        mock.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/chat/completions")
+            .count()
+    }
+
     /// Run `body` inside a scoped (thread-local) INFO subscriber and return everything it logs.
     /// Scoped rather than process-wide (qianwen.rs's capture) so the buffer holds only this
     /// thread's events — but see the note in `release_is_logged_with_vendor_and_upstream_model`
@@ -1702,6 +1717,32 @@ mod tests {
         tracing::subscriber::with_default(subscriber, body);
         let bytes = buf.lock().unwrap().clone();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// `chat_hits` 只数 `/chat/completions`:同一台 mock 上还可能有熔断器的额度查询
+    /// (首次限流时发出),它不能被算成一次对话尝试。
+    #[tokio::test]
+    async fn chat_hits_counts_only_chat_completions_requests() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"x","choices":[]})))
+            .mount(&mock).await;
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":{}})))
+            .mount(&mock).await;
+        // 2 次对话 + 1 次额度查询。不暂停时钟,全部确定地被记下。
+        let client = reqwest::Client::new();
+        for _ in 0..2 {
+            client.post(format!("{}/chat/completions", mock.uri()))
+                .json(&serde_json::json!({"model":"m","messages":[]}))
+                .send().await.unwrap();
+        }
+        client.get(format!("{}/api/monitor/usage/quota/limit", mock.uri())).send().await.unwrap();
+
+        assert_eq!(mock.received_requests().await.unwrap().len(), 3); // 前提:mock 确实记了 3 个
+        assert_eq!(chat_hits(&mock).await, 2);
     }
 
     #[tokio::test]
@@ -3111,7 +3152,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(body_str(resp).await.contains("from-a"));          // served by A after retries
         assert!(!state.health.is_cooling("m_a", 1000));            // recovered → NOT tripped
-        assert_eq!(mock_a.received_requests().await.unwrap().len(), 3); // 2 rate-limited + 1 success
+        assert_eq!(chat_hits(&mock_a).await, 3); // 2 rate-limited + 1 success
     }
 
     /// Transient + retries exhausted → trip (Transient, recover_at = now+cooldown) + fallback B.
@@ -3141,7 +3182,7 @@ mod tests {
         assert!(state.health.is_cooling("m_a", 1000));        // tripped after retries exhausted
         assert_eq!(state.health.get("m_a").trip_reason, TripReason::Transient);
         assert_eq!(state.health.get("m_a").recover_at, Some(1300)); // now(1000)+cooldown(300); sleeps don't move FakeClock
-        assert_eq!(mock_a.received_requests().await.unwrap().len(), 3); // 1 + 2 retries
+        assert_eq!(chat_hits(&mock_a).await, 3); // 1 + 2 retries
     }
 
     /// A non-rate-limit error arriving on a retry is passed through (not retried further, not
@@ -3170,7 +3211,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);  // 401 passed through
         assert!(body_str(resp).await.contains("unauthorized"));
         assert!(!state.health.is_cooling("m_a", 1000));        // not tripped (non-rate-limit)
-        assert_eq!(mock_a.received_requests().await.unwrap().len(), 2); // 429 then 401
+        assert_eq!(chat_hits(&mock_a).await, 2); // 429 then 401
     }
 
     /// Stream/translate path: first SSE event is a rate-limit → retry → normal stream served, not
@@ -3203,7 +3244,7 @@ mod tests {
         let body = body_str(resp).await;
         assert!(body.contains("\"text\":\"Hel\"") && body.contains("\"text\":\"lo\"")); // translated stream served
         assert!(!state.health.is_cooling("m_a", 1000));  // recovered → not tripped
-        assert_eq!(mock_a.received_requests().await.unwrap().len(), 2); // rate-limit event then real stream
+        assert_eq!(chat_hits(&mock_a).await, 2); // rate-limit event then real stream
     }
 
     #[tokio::test]
