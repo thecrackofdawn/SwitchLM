@@ -54,7 +54,8 @@ function effectiveFallbackOf(p: Profile | undefined) {
 function failoverLabelOf(p: Profile | undefined): string {
   const id = effectiveFallbackOf(p)?.effective_fallback_model_id;
   if (!id) return "";
-  return modelLabelOf(config.models.find((m) => m.id === id));
+  const m = config.models.find((x) => x.id === id);
+  return m ? modelLabelOf(m) : "";
 }
 /** Provider → route-node quota (remaining % / balance), or null when no usable number. */
 function nodeQuotaForProvider(providerId: string): NodeQuota | null {

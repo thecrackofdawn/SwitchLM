@@ -19,7 +19,7 @@ import { useConfigStore } from "../stores/config";
 import type { Profile } from "../lib/types";
 import StrategyEditor, { type StrategyForm } from "../components/StrategyEditor.vue";
 import { genId } from "../lib/id";
-import { ellipsisLabel, providerLabel } from "../lib/selectLabel";
+import { ellipsisLabel, MISSING_MODEL_LABEL, missingModelOption, providerLabel } from "../lib/selectLabel";
 import draggable from "vuedraggable";
 import { usePolling } from "../lib/usePolling";
 
@@ -109,6 +109,14 @@ async function save() {
     msg.warning("名称 / 接入模型 不能为空");
     return;
   }
+  if (!config.models.some((m) => m.id === form.backing_model_id)) {
+    msg.warning("默认模型已删除，请重新选择");
+    return;
+  }
+  if (form.strategies.some((s) => !s.model_id || !config.models.some((m) => m.id === s.model_id))) {
+    msg.warning("存在未选择或已删除的策略目标模型，请重新选择");
+    return;
+  }
   const profile: Profile = {
     id: form.id.trim(),
     name: form.name.trim(),
@@ -148,7 +156,7 @@ function remove(p: Profile) {
 
 function backingName(id: string) {
   const m = config.models.find((m) => m.id === id);
-  if (!m) return id;
+  if (!m) return MISSING_MODEL_LABEL;
   const provider = config.providers.find((p) => p.id === m.provider_id);
   return provider ? `${m.upstream_model_id} (${providerLabel(provider)})` : m.upstream_model_id;
 }
@@ -156,10 +164,15 @@ function backingName(id: string) {
 function effectiveOf(p: Profile) {
   return config.routeEffective.find((e) => e.profile_id === p.id);
 }
+function effectiveModelId(p: Profile): string {
+  return effectiveOf(p)?.effective_model_id ?? p.backing_model_id;
+}
+function isDanglingModel(p: Profile): boolean {
+  const id = effectiveModelId(p);
+  return !!id && !config.models.some((m) => m.id === id);
+}
 function effectiveLabel(p: Profile): string {
-  const eff = effectiveOf(p);
-  const id = eff?.effective_model_id ?? p.backing_model_id;
-  return backingName(id);
+  return backingName(effectiveModelId(p));
 }
 async function toggleMaster(p: Profile, enabled: boolean) {
   try { await config.setStrategiesEnabled(p.id, enabled); }
@@ -186,7 +199,8 @@ onMounted(() => config.loadAll());
               <span class="drag-handle" title="拖动排序">⠿</span>
               <span class="name">{{ p.name }}</span>
               <span class="arrow">当前生效</span>
-              <span class="backing">{{ effectiveLabel(p) }}<span v-if="effectiveOf(p)?.via_strategy_id">⏰</span></span>
+              <NTag v-if="isDanglingModel(p)" size="small" type="warning">{{ MISSING_MODEL_LABEL }}</NTag>
+              <span v-else class="backing">{{ effectiveLabel(p) }}<span v-if="effectiveOf(p)?.via_strategy_id">⏰</span></span>
               <NTag v-if="(p.strategies?.length ?? 0) > 0" size="small" round :bordered="false"
                 :type="p.strategies_enabled ? 'info' : 'default'">
                 ⏰ 策略 {{ p.strategies!.length }} 条
@@ -216,7 +230,14 @@ onMounted(() => config.loadAll());
           <NInput v-model:value="form.name" placeholder="glm-5.2" />
         </NFormItem>
         <NFormItem label="默认模型">
-          <NSelect v-model:value="form.backing_model_id" :options="modelOptions" :render-label="ellipsisLabel" placeholder="选择 Model" />
+          <NSelect
+            :value="form.backing_model_id || null"
+            :options="modelOptions"
+            :render-label="ellipsisLabel"
+            :fallback-option="missingModelOption"
+            placeholder="选择 Model"
+            @update:value="(v: string | null) => (form.backing_model_id = v ?? '')"
+          />
         </NFormItem>
 
         <StrategyEditor

@@ -103,6 +103,11 @@ const judgeModelDangling = computed(() => {
     !config.models.some((m) => m.id === id)
   );
 });
+/** 仅当模型列表已加载且包含该 id 时才传给 NSelect，避免加载期或悬空时透出裸 m_xxxxxx。 */
+const selectedJudgeModelId = computed(() => {
+  const id = system.settings?.safeguards_judge_model_id;
+  return id && config.models.some((m) => m.id === id) ? id : null;
+});
 
 async function saveRefresh() {
   if (refreshInput.value == null) return;
@@ -454,7 +459,7 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
         >
           <span class="muted">判定模型</span>
           <NSelect
-            :value="judgeModelDangling ? null : (system.settings?.safeguards_judge_model_id ?? null)"
+            :value="selectedJudgeModelId"
             :options="judgeModelOptions"
             :render-label="ellipsisLabel"
             placeholder="选择判定模型"

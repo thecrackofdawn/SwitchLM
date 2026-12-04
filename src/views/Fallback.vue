@@ -20,7 +20,7 @@ import type { Model, Strategy } from "../lib/types";
 import StrategyEditor, { type StrategyForm } from "../components/StrategyEditor.vue";
 import { validateFallbackContext } from "../lib/commands";
 import { fmtTokens } from "../lib/format";
-import { ellipsisLabel, providerLabel } from "../lib/selectLabel";
+import { ellipsisLabel, MISSING_MODEL_LABEL, missingModelOption, providerLabel } from "../lib/selectLabel";
 import draggable from "vuedraggable";
 import { useOrdered } from "../lib/useOrdered";
 import { usePolling } from "../lib/usePolling";
@@ -50,13 +50,20 @@ function modelDisplayName(m: Model) {
 function effectiveFallbackOf(m: Model) {
   return config.modelEffectiveFallbacks.find((e) => e.model_id === m.id);
 }
+function effectiveFallbackId(m: Model): string | null {
+  const eff = effectiveFallbackOf(m);
+  return eff ? eff.effective_fallback_model_id : m.fallback_target_model_id ?? null;
+}
+function isDanglingFallback(m: Model): boolean {
+  const id = effectiveFallbackId(m);
+  return !!id && !config.models.some((x) => x.id === id);
+}
 /** 当前生效转移目标 label; falls back to the static default target until the next refresh. */
 function fbLabel(m: Model): string {
-  const eff = effectiveFallbackOf(m);
-  const id = eff ? eff.effective_fallback_model_id : m.fallback_target_model_id ?? null;
+  const id = effectiveFallbackId(m);
   if (!id) return "无";
   const t = config.models.find((x) => x.id === id);
-  return t ? modelDisplayName(t) : id;
+  return t ? modelDisplayName(t) : MISSING_MODEL_LABEL;
 }
 
 async function onToggle(m: Model, enabled: boolean) {
@@ -132,6 +139,20 @@ function openEdit(m: Model) {
   showModal.value = true;
 }
 
+function onPrimaryModelChange(v: string | null) {
+  const nextId = v ?? "";
+  form.model_id = nextId;
+  if (!nextId) return;
+  // targetOptions / strategyModelOptions exclude form.model_id; clear any self-reference so
+  // NSelect never drops to a fallback label (previously rendered raw `m_xxxxxx` id).
+  if (form.fallback_target_model_id === nextId) {
+    form.fallback_target_model_id = "";
+  }
+  if (form.strategies.some((s) => s.model_id === nextId)) {
+    form.strategies = form.strategies.map((s) => (s.model_id === nextId ? { ...s, model_id: "" } : s));
+  }
+}
+
 function buildStrategies(): Strategy[] {
   return form.strategies.map((s) => ({
     id: s.id, priority: s.priority, enabled: s.enabled,
@@ -163,6 +184,14 @@ async function save() {
     msg.warning("转移目标不能是模型自身");
     return;
   }
+  if (target && !config.models.some((m) => m.id === target)) {
+    msg.warning("默认转移目标模型已删除，请重新选择");
+    return;
+  }
+  if (strategies.some((s) => !s.kind.model_id || !config.models.some((m) => m.id === s.kind.model_id))) {
+    msg.warning("存在未选择或已删除的策略目标模型，请重新选择");
+    return;
+  }
   const targets = [...new Set(
     [target, ...strategies.map((s) => s.kind.model_id)].filter((x): x is string => !!x),
   )];
@@ -180,7 +209,7 @@ async function save() {
   if (smaller.length) {
     const label = (id: string) => {
       const t = config.models.find((m) => m.id === id);
-      return t ? modelDisplayName(t) : id;
+      return t ? modelDisplayName(t) : MISSING_MODEL_LABEL;
     };
     dialog.warning({
       title: "转移目标上下文较小",
@@ -238,7 +267,8 @@ onMounted(() => config.loadAll());
               <span class="drag-handle" title="拖动排序">⠿</span>
               <span class="name">{{ modelDisplayName(m) }}</span>
               <span class="arrow">当前生效</span>
-              <span class="backing">{{ fbLabel(m) }}<span v-if="effectiveFallbackOf(m)?.via_fallback_strategy_id">⏰</span></span>
+              <NTag v-if="isDanglingFallback(m)" size="small" type="warning">{{ MISSING_MODEL_LABEL }}</NTag>
+              <span v-else class="backing">{{ fbLabel(m) }}<span v-if="effectiveFallbackOf(m)?.via_fallback_strategy_id">⏰</span></span>
               <NTag v-if="(m.fallback_strategies?.length ?? 0) > 0" size="small" round :bordered="false"
                 :type="m.fallback_strategies_enabled ? 'info' : 'default'">
                 ⏰ 策略 {{ m.fallback_strategies!.length }} 条
@@ -265,10 +295,23 @@ onMounted(() => config.loadAll());
     >
       <NForm label-placement="top">
         <NFormItem v-if="!editing" label="模型">
-          <NSelect v-model:value="form.model_id" :options="unconfiguredOptions" :render-label="ellipsisLabel" placeholder="选择要配置转移的 Model" />
+          <NSelect
+            :value="form.model_id || null"
+            :options="unconfiguredOptions"
+            :render-label="ellipsisLabel"
+            :fallback-option="missingModelOption"
+            placeholder="选择要配置转移的 Model"
+            @update:value="onPrimaryModelChange"
+          />
         </NFormItem>
         <NFormItem label="默认转移目标">
-          <NSelect v-model:value="form.fallback_target_model_id" :options="targetOptions" :render-label="ellipsisLabel" placeholder="限流 / 欠费 / 额度耗尽时转移到" />
+          <NSelect
+            v-model:value="form.fallback_target_model_id"
+            :options="targetOptions"
+            :render-label="ellipsisLabel"
+            :fallback-option="missingModelOption"
+            placeholder="限流 / 欠费 / 额度耗尽时转移到"
+          />
         </NFormItem>
         <NFormItem label="熔断冷却（秒）">
           <NInputNumber v-model:value="form.cooldown_seconds" :min="0" :show-button="false" placeholder="300（默认）" clearable style="width: 180px" />

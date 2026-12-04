@@ -20,6 +20,18 @@ export function ellipsisLabel(option: { label?: unknown }): VNodeChild {
   });
 }
 
+/** Placeholder text shown when a persisted model reference points to a deleted model. */
+export const MISSING_MODEL_LABEL = "已删除模型";
+
+/**
+ * NSelect `fallback-option` for model-id selectors: when a bound value is absent from
+ * `options` (e.g. a legacy dangling `m_xxxxxx` in app_config.json), render a clear warning
+ * instead of Naive UI's default `String(value)` which leaks the opaque internal id.
+ */
+export function missingModelOption(value: string | number) {
+  return { label: value === "" ? "" : `${MISSING_MODEL_LABEL}（请重新选择）`, value };
+}
+
 // The provider vendor dropdown presets (label/value), shared by Provider.vue and the label
 // helpers. This list is a UI concern — which vendors appear as selectable presets — and is
 // intentionally independent of usage eligibility (see USAGE_SUPPORTED_VENDORS): the "其他"

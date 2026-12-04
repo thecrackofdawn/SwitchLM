@@ -95,7 +95,12 @@ export const useConfigStore = defineStore("config", () => {
   }
   async function removeModel(id: string) {
     await api.deleteModel(id);
-    models.value = await api.getModels();
+    // delete_model may cascade-clean profile strategies and other models' failover targets/strategies.
+    [models.value, profiles.value, fallback.value] = await Promise.all([
+      api.getModels(),
+      api.getProfiles(),
+      api.getFallbackMap(),
+    ]);
     await refreshEffective();
   }
   async function setFallback(modelId: string, target: string | null) {

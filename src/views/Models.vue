@@ -192,9 +192,34 @@ async function save() {
 }
 
 function remove(m: Model) {
+  const backingRoutes = config.profiles.filter((p) => p.backing_model_id === m.id);
+  if (backingRoutes.length) {
+    const names = backingRoutes.map((p) => `「${p.name}」`).join("、");
+    msg.warning(`无法删除「${m.upstream_model_id}」：正被路由 ${names} 用作默认模型，请先修改路由的默认模型`);
+    return;
+  }
+  const refs: string[] = [];
+  const strategyRoutes = config.profiles.filter((p) =>
+    (p.strategies ?? []).some((s) => s.kind.model_id === m.id),
+  );
+  if (strategyRoutes.length) {
+    refs.push(`路由 ${strategyRoutes.map((p) => `「${p.name}」`).join("、")} 的时段策略`);
+  }
+  const failoverModels = config.models.filter(
+    (x) =>
+      x.id !== m.id &&
+      (x.fallback_target_model_id === m.id ||
+        (x.fallback_strategies ?? []).some((s) => s.kind.model_id === m.id)),
+  );
+  if (failoverModels.length) {
+    refs.push(`模型 ${failoverModels.map((x) => `「${x.upstream_model_id}」`).join("、")} 的故障转移配置`);
+  }
+  const content = refs.length
+    ? `确认删除「${m.upstream_model_id}」？同时将自动清理以下引用：${refs.join("；")}。`
+    : `确认删除「${m.upstream_model_id}」？`;
   dialog.warning({
     title: "删除模型",
-    content: `确认删除「${m.upstream_model_id}」？`,
+    content,
     positiveText: "删除",
     negativeText: "取消",
     onPositiveClick: async () => {

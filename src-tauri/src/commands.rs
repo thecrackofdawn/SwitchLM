@@ -177,7 +177,40 @@ pub async fn upsert_model(
     Ok(())
 }
 
-/// Delete a model by id.
+/// Pure core of `delete_model`: refuse when any profile uses `model_id` as its required
+/// `backing_model_id` (leaving a route without a backing model leaks raw `m_xxx` in the UI and
+/// 500s on dispatch); otherwise remove the model and cascade-clean all optional references
+/// (profile time strategies, other models' failover default targets & strategies, safeguards judge).
+pub fn delete_model_core(cfg: &mut AppConfig, model_id: &str) -> Result<(), String> {
+    let blocking: Vec<&str> = cfg
+        .profiles
+        .iter()
+        .filter(|p| p.backing_model_id == model_id)
+        .map(|p| p.name.as_str())
+        .collect();
+    if !blocking.is_empty() {
+        let names = blocking.iter().map(|n| format!("「{n}」")).collect::<Vec<_>>().join("、");
+        return Err(format!("无法删除：该模型正被路由 {names} 用作默认模型，请先修改路由的默认模型"));
+    }
+    delete_by_id(&mut cfg.models, model_id);
+    for p in &mut cfg.profiles {
+        p.strategies.retain(|s| s.kind.as_time().map(|t| t.model_id.as_str()) != Some(model_id));
+    }
+    for m in &mut cfg.models {
+        if m.fallback_target_model_id.as_deref() == Some(model_id) {
+            m.fallback_target_model_id = None;
+        }
+        m.fallback_strategies
+            .retain(|s| s.kind.as_time().map(|t| t.model_id.as_str()) != Some(model_id));
+    }
+    if cfg.settings.safeguards_judge_model_id.as_deref() == Some(model_id) {
+        cfg.settings.safeguards_judge_model_id = None;
+    }
+    Ok(())
+}
+
+/// Delete a model by id (blocks when referenced as a route's default backing model; cascades
+/// optional references in strategies/failover/safeguards so no dangling `m_xxx` remains).
 #[tauri::command]
 pub async fn delete_model(
     state: State<'_, AppState>,
@@ -186,9 +219,21 @@ pub async fn delete_model(
 ) -> Result<(), String> {
     {
         let mut cfg = state.config.write().await;
-        delete_by_id(&mut cfg.models, &model_id);
+        delete_model_core(&mut cfg, &model_id)?;
         persist(&app, &cfg)?;
     }
+    state.health.reset(&model_id);
+    Ok(())
+}
+
+/// Pure core of `upsert_profile`: validate `backing_model_id` exists and all time strategies are
+/// well-formed & point to existing models before writing.
+pub fn apply_upsert_profile(cfg: &mut AppConfig, mut profile: Profile) -> Result<(), String> {
+    if !cfg.models.iter().any(|m| m.id == profile.backing_model_id) {
+        return Err(format!("默认模型「{}」不存在，请重新选择", profile.backing_model_id));
+    }
+    normalize_and_validate_strategies(cfg, &mut profile.strategies)?;
+    upsert(&mut cfg.profiles, profile);
     Ok(())
 }
 
@@ -196,13 +241,12 @@ pub async fn delete_model(
 #[tauri::command]
 pub async fn upsert_profile(
     state: State<'_, AppState>,
-    mut profile: Profile,
+    profile: Profile,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     {
         let mut cfg = state.config.write().await;
-        normalize_and_validate_strategies(&cfg, &mut profile.strategies)?;
-        upsert(&mut cfg.profiles, profile);
+        apply_upsert_profile(&mut cfg, profile)?;
         persist(&app, &cfg)?;
     }
     crate::tray::refresh_tray_menu(&app).await;
@@ -580,6 +624,34 @@ pub async fn get_fallback_map(
     Ok(fallback_map(&cfg))
 }
 
+/// Validate a model's optional default failover target: not self, and must exist in `cfg.models`.
+fn validate_failover_target(cfg: &AppConfig, model_id: &str, target: Option<&str>) -> Result<(), String> {
+    let Some(t) = target else { return Ok(()); };
+    if t == model_id {
+        return Err("转移目标不能是模型自身".into());
+    }
+    if !cfg.models.iter().any(|m| m.id == t) {
+        return Err(format!("默认转移目标模型「{t}」不存在，请重新选择"));
+    }
+    Ok(())
+}
+
+/// Pure core of `set_model_fallback`: validate target (not self, exists) then write.
+pub fn apply_model_fallback(
+    cfg: &mut AppConfig,
+    model_id: &str,
+    target: Option<String>,
+) -> Result<(), String> {
+    validate_failover_target(cfg, model_id, target.as_deref())?;
+    let m = cfg
+        .models
+        .iter_mut()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| format!("model {model_id} not found"))?;
+    m.fallback_target_model_id = target;
+    Ok(())
+}
+
 /// Set a model's fallback target (persist) and reset its breaker state (§4.1: edit resets health).
 #[tauri::command]
 pub async fn set_model_fallback(
@@ -590,12 +662,7 @@ pub async fn set_model_fallback(
 ) -> Result<(), String> {
     {
         let mut cfg = state.config.write().await;
-        let m = cfg
-            .models
-            .iter_mut()
-            .find(|m| m.id == model_id)
-            .ok_or_else(|| format!("model {model_id} not found"))?;
-        m.fallback_target_model_id = target;
+        apply_model_fallback(&mut cfg, &model_id, target)?;
         persist(&app, &cfg)?;
     }
     state.health.reset(&model_id);
@@ -603,7 +670,8 @@ pub async fn set_model_fallback(
 }
 
 /// Pure core: validate + write a model's failover config (default target + strategies + switch +
-/// cooldown + retry) into `cfg`. Mutates `strategies` (dedup/sort) during validation. Err on bad strategy.
+/// cooldown + retry) into `cfg`. Mutates `strategies` (dedup/sort) during validation. Err on bad
+/// target or strategy.
 pub fn apply_model_failover(
     cfg: &mut AppConfig,
     model_id: &str,
@@ -614,7 +682,11 @@ pub fn apply_model_failover(
     retry_count: u32,
     retry_delay_secs: u64,
 ) -> Result<(), String> {
+    validate_failover_target(cfg, model_id, fallback_target_model_id.as_deref())?;
     normalize_and_validate_strategies(cfg, &mut fallback_strategies)?;
+    if fallback_strategies.iter().any(|s| s.kind.as_time().map(|t| t.model_id.as_str()) == Some(model_id)) {
+        return Err("转移目标不能是模型自身".into());
+    }
     let m = cfg
         .models
         .iter_mut()
@@ -2806,6 +2878,141 @@ mod tests {
             reveal_provider_usage_sk_impl(&state, "p1").unwrap(),
             Some("sk-volc".into())
         );
+    }
+
+    // ---- 模型引用完整性与写校验（防悬空 model_id / 裸 id 暴露） ----
+
+    fn time_strat(id: &str, model_id: &str) -> Strategy {
+        Strategy {
+            id: id.into(),
+            priority: 1,
+            enabled: true,
+            kind: StrategyKind::Time(TimeStrategy {
+                days_of_week: vec![1, 2, 3, 4, 5],
+                time_start: 540,
+                time_end: 1080,
+                model_id: model_id.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn delete_model_core_rejects_when_used_as_profile_backing() {
+        let mut cfg = AppConfig::default();
+        cfg.models.push(mk_model("m_a"));
+        cfg.models.push(Model {
+            id: "m_b".into(),
+            fallback_target_model_id: Some("m_a".into()),
+            ..mk_model("m_b")
+        });
+        cfg.profiles.push(Profile {
+            id: "p1".into(),
+            name: "主路由".into(),
+            backing_model_id: "m_a".into(),
+            strategies: vec![time_strat("s1", "m_a")],
+            ..Default::default()
+        });
+        let snapshot = cfg.clone();
+
+        let err = delete_model_core(&mut cfg, "m_a").unwrap_err();
+        assert!(err.contains("主路由"), "报错须点名受影响路由: {err}");
+        assert_eq!(cfg, snapshot, "拒绝删除时不得做任何部分清理");
+    }
+
+    #[test]
+    fn delete_model_core_cascades_optional_references() {
+        let mut cfg = AppConfig::default();
+        cfg.models.push(mk_model("m_del"));
+        cfg.models.push(Model {
+            id: "m_keep".into(),
+            fallback_target_model_id: Some("m_del".into()),
+            fallback_strategies: vec![time_strat("fs_del", "m_del"), time_strat("fs_ok", "m_other")],
+            ..mk_model("m_keep")
+        });
+        cfg.models.push(mk_model("m_other"));
+        cfg.profiles.push(Profile {
+            id: "p1".into(),
+            name: "r1".into(),
+            backing_model_id: "m_keep".into(),
+            strategies: vec![time_strat("ps_del", "m_del"), time_strat("ps_ok", "m_other")],
+            ..Default::default()
+        });
+        cfg.settings.safeguards_judge_model_id = Some("m_del".into());
+
+        delete_model_core(&mut cfg, "m_del").unwrap();
+
+        assert!(!cfg.models.iter().any(|m| m.id == "m_del"));
+        assert_eq!(cfg.profiles[0].strategies.len(), 1);
+        assert_eq!(cfg.profiles[0].strategies[0].id, "ps_ok");
+        let keep = cfg.models.iter().find(|m| m.id == "m_keep").unwrap();
+        assert_eq!(keep.fallback_target_model_id, None);
+        assert_eq!(keep.fallback_strategies.len(), 1);
+        assert_eq!(keep.fallback_strategies[0].id, "fs_ok");
+        assert_eq!(cfg.settings.safeguards_judge_model_id, None);
+    }
+
+    #[test]
+    fn apply_upsert_profile_rejects_missing_backing_model() {
+        let mut cfg = AppConfig::default();
+        cfg.models.push(mk_model("m_a"));
+
+        let bad = Profile {
+            id: "p1".into(),
+            name: "r1".into(),
+            backing_model_id: "m_missing".into(),
+            ..Default::default()
+        };
+        let err = apply_upsert_profile(&mut cfg, bad).unwrap_err();
+        assert!(err.contains("不存在"), "缺失默认模型须报错: {err}");
+        assert!(cfg.profiles.is_empty());
+
+        let ok = Profile {
+            id: "p1".into(),
+            name: "r1".into(),
+            backing_model_id: "m_a".into(),
+            ..Default::default()
+        };
+        apply_upsert_profile(&mut cfg, ok).unwrap();
+        assert_eq!(cfg.profiles.len(), 1);
+    }
+
+    #[test]
+    fn apply_model_failover_rejects_missing_or_self_targets() {
+        let mut cfg = AppConfig::default();
+        cfg.models.push(mk_model("m_a"));
+        cfg.models.push(mk_model("m_b"));
+
+        // 悬空默认转移目标 → 拒绝
+        let err = apply_model_failover(&mut cfg, "m_a", Some("m_missing".into()), vec![], true, None, 2, 5)
+            .unwrap_err();
+        assert!(err.contains("不存在"), "缺失默认目标须报错: {err}");
+        assert_eq!(cfg.models[0].fallback_target_model_id, None);
+
+        // 默认转移目标指向自身 → 拒绝
+        assert!(apply_model_failover(&mut cfg, "m_a", Some("m_a".into()), vec![], true, None, 2, 5).is_err());
+        // 时段策略目标指向自身 → 拒绝
+        assert!(apply_model_failover(
+            &mut cfg, "m_a", None, vec![time_strat("s1", "m_a")], true, None, 2, 5
+        ).is_err());
+
+        // 清空转移配置（None + 空策略）→ 正常允许
+        apply_model_failover(&mut cfg, "m_a", Some("m_b".into()), vec![], true, None, 2, 5).unwrap();
+        apply_model_failover(&mut cfg, "m_a", None, vec![], true, None, 2, 5).unwrap();
+        assert_eq!(cfg.models[0].fallback_target_model_id, None);
+    }
+
+    #[test]
+    fn apply_model_fallback_rejects_missing_or_self_target() {
+        let mut cfg = AppConfig::default();
+        cfg.models.push(mk_model("m_a"));
+        cfg.models.push(mk_model("m_b"));
+
+        assert!(apply_model_fallback(&mut cfg, "m_a", Some("m_missing".into())).is_err());
+        assert!(apply_model_fallback(&mut cfg, "m_a", Some("m_a".into())).is_err());
+        apply_model_fallback(&mut cfg, "m_a", Some("m_b".into())).unwrap();
+        assert_eq!(cfg.models[0].fallback_target_model_id.as_deref(), Some("m_b"));
+        apply_model_fallback(&mut cfg, "m_a", None).unwrap();
+        assert_eq!(cfg.models[0].fallback_target_model_id, None);
     }
 
     #[test]

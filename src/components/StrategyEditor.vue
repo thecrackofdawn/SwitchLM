@@ -20,7 +20,7 @@ export interface StrategyForm {
 import { computed } from "vue";
 import { NButton, NSelect, NSpace, NSwitch, NTag, NTimePicker, NTooltip } from "naive-ui";
 import { genId } from "../lib/id";
-import { ellipsisLabel } from "../lib/selectLabel";
+import { ellipsisLabel, missingModelOption } from "../lib/selectLabel";
 
 const props = withDefaults(
   defineProps<{
@@ -189,12 +189,13 @@ function tsToMin(ts: number | null): number {
       <div class="row">
         <span class="muted">调用模型</span>
         <NSelect
-          :value="s.model_id"
+          :value="s.model_id || null"
           :options="modelOptions"
           :render-label="ellipsisLabel"
+          :fallback-option="missingModelOption"
           size="small"
           placeholder="选择 Model"
-          @update:value="(v: string) => patch(s.id, { model_id: v })"
+          @update:value="(v: string | null) => patch(s.id, { model_id: v ?? '' })"
         />
       </div>
     </div>
