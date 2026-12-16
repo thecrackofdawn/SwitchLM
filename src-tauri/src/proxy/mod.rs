@@ -5,6 +5,7 @@ pub mod error_adapter;
 pub mod health;
 pub mod openai_edge;
 pub mod resolve;
+pub(crate) mod safeguards;
 pub mod server;
 pub mod state;
 pub mod strategies;

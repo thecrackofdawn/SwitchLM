@@ -5,6 +5,7 @@ pub mod config;
 mod idle_destroy;
 pub mod proxy;
 pub mod recording;
+pub mod safeguards_rules;
 pub mod statistics;
 pub mod translate;
 pub mod tray;
@@ -200,6 +201,7 @@ pub fn run() {
                 )
                 .inspect_err(|e| tracing::warn!("statistics DB unavailable, usage stats disabled: {e}"))
                 .ok(),
+                safeguards_rules: crate::safeguards_rules::RuleStore::new(Some(dir.clone())),
             });
 
             let state_for_server = state.clone();
@@ -314,6 +316,13 @@ pub fn run() {
             commands::set_port,
             commands::set_usage_refresh_interval,
             commands::set_log_level,
+            commands::set_auto_mode_safeguards,
+            commands::get_judge_debug_server,
+            commands::start_judge_debug_server,
+            commands::stop_judge_debug_server,
+            commands::get_safeguards_rules_status,
+            commands::reload_safeguards_rules,
+            commands::open_custom_safeguards_rules,
             commands::open_log_dir,
             commands::open_request_log_dir,
             commands::set_request_recording,

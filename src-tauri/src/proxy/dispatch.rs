@@ -39,7 +39,8 @@ pub enum ClientProtocol {
 
 /// Result of one upstream attempt. `RateLimited` is only ever returned before any content has
 /// been forwarded to the client (non-stream: buffered body; stream: first event).
-enum AttemptOutcome {
+/// `pub(crate)`: Task 6 safeguards 判定(served 档)直连本层单次调用,不走 fallback walk。
+pub(crate) enum AttemptOutcome {
     /// Forward this response to the client + the tokens extracted from its
     /// buffered body ((None, None) when the vendor reported no usage).
     Respond(Response<Body>, TokenUsage),
@@ -71,7 +72,7 @@ pub async fn dispatch(
     // the fallback walk (per-hop time strategy) must agree on "now" so a window can't flip mid-
     // request. `Clock::now_local` is the single tz-conversion point.
     let now_local = state.clock.now_local();
-    let (start_model_id, echo_model, is_stream, vendor, upstream_model) = {
+    let (start_model_id, echo_model, is_stream, vendor, upstream_model, sg_plan) = {
         let cfg = state.config.read().await;
         if cfg.profiles.is_empty() || cfg.models.is_empty() {
             return Err(ProxyError::NotConfigured);
@@ -85,6 +86,9 @@ pub async fn dispatch(
             .find(|p| p.id == model.provider_id)
             .map(|p| p.vendor.clone())
             .unwrap_or_default();
+        // safeguards 处置计划(spec §1:设置只控注入,剥离无条件已在转发 clone 落地)。
+        // 在 cfg 读锁内一次算好——克隆入站字段,出块后无借用。
+        let sg_plan = crate::proxy::safeguards::plan_for(&cfg.settings, &req);
         (
             model.id.clone(),
             // Spec §3.4: echo the requested name; backfill upstream_model_id when inbound has none.
@@ -92,6 +96,7 @@ pub async fn dispatch(
             req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
             vendor,
             model.upstream_model_id.clone(),
+            sg_plan,
         )
     };
 
@@ -165,6 +170,49 @@ pub async fn dispatch(
         if let Some(pid) = provider_id {
             *state.last_served_provider.lock().unwrap() = Some(pid);
         }
+    }
+    // Safeguards 注入(spec §5/§6):注入在上、记录在下——记录落的是注入后的响应。
+    // 非流式:缓存→注入→重建;流式:包流式注入器(hold 第一个 message_delta,判定后
+    // 注入 delta.safeguard_results)。都仅在激活且 2xx 时;off 或请求无 safeguards →
+    // 字节路径零变化(spec §1 不变量)。
+    if sg_plan.active {
+        // served 档判定目标 = 本回合实际服务的模型(直连 attempt 层,不走 fallback walk)。
+        let served_snap = match outcome.served_model_id.as_deref() {
+            Some(id) => snapshot_model(&state, id).await,
+            None => None,
+        };
+        result = match result {
+            Ok(resp) if !is_stream && resp.status().is_success() => {
+                let (head, resp_body) = resp.into_parts();
+                match axum::body::to_bytes(resp_body, MAX_RECORDED_RESPONSE).await {
+                    Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(mut v) => {
+                            crate::proxy::safeguards::inject_non_stream(
+                                &state, &sg_plan, &mut v, served_snap.as_ref(), &echo_model,
+                            ).await;
+                            // JSON 重建失败(to_vec Err)时回落原字节
+                            let out = serde_json::to_vec(&v).unwrap_or_else(|_| bytes.to_vec());
+                            Ok(Response::from_parts(head, Body::from(out)))
+                        }
+                        Err(_) => Ok(Response::from_parts(head, Body::from(bytes))), // 非 JSON 响应原样放行
+                    },
+                    Err(e) => Err(ProxyError::Upstream(e.to_string())),
+                }
+            }
+            // 流式:2xx 时在记录包装内侧包注入器(spec §6)——recorder 落注入后字节。
+            // head 沿用原 resp(状态码/content-type 不变);sg_plan/served_snap move 进
+            // 注入器(非流式臂只借用,两臂互斥不冲突)。
+            Ok(resp) if is_stream && resp.status().is_success() => {
+                Ok(crate::proxy::safeguards::stream::wrap_injector(
+                    state.clone(),
+                    sg_plan,
+                    served_snap,
+                    echo_model.clone(),
+                    resp,
+                ))
+            }
+            other => other, // 非 2xx / 调度错误:不注入
+        };
     }
     // 请求记录(spec §4 + 响应记录扩展):非流式在末端取出缓冲响应体、原字节重建后
     // 即记;流式把记录挂进响应流包装层,**全部数据送完**后才落盘(客户端断开由
@@ -675,7 +723,8 @@ async fn send_stream(
             let mut fwd = req.clone();
             fwd["model"] = serde_json::Value::String(upstream.clone());
             fwd["stream"] = serde_json::Value::Bool(true);
-            // 绝不注入:Anthropic 协议没有 stream_options(不变量)。
+            // 绝不注入 stream_options(Anthropic 协议不变量);无条件剥离 safeguards(spec §3)。
+            if let Some(obj) = fwd.as_object_mut() { obj.remove("safeguards"); }
             (serde_json::to_vec(&fwd).unwrap_or_default(), join_url(snap.anthropic_base_url.as_deref().unwrap(), BackendProtocol::Anthropic))
         }
         StreamPath::Translate => {
@@ -904,7 +953,8 @@ async fn openai_passthrough(
 }
 
 /// Anthropic client -> Anthropic backend: same-protocol passthrough (non-stream only).
-async fn anthropic_passthrough(
+/// `pub(crate)`: safeguards served 判定(Task 6)复用本函数直连上游。
+pub(crate) async fn anthropic_passthrough(
     base_url: &str,
     upstream_model_id: &str,
     req: &serde_json::Value,
@@ -914,6 +964,9 @@ async fn anthropic_passthrough(
 ) -> Result<AttemptOutcome, ProxyError> {
     let mut fwd = req.clone();
     fwd["model"] = serde_json::Value::String(upstream_model_id.to_string());
+    // 无条件剥离 safeguards(spec §3):三方上游不实现该协议,字段只占字节;
+    // 记录层记的是入站原始 req,不受影响。
+    if let Some(obj) = fwd.as_object_mut() { obj.remove("safeguards"); }
     let url = join_url(base_url, BackendProtocol::Anthropic);
     let resp = reqwest::Client::new()
         .post(&url)
@@ -953,7 +1006,8 @@ async fn anthropic_passthrough(
 }
 
 /// Anthropic client -> OpenAI backend: translate request/response (non-stream only).
-async fn translate_via_openai(
+/// `pub(crate)`: safeguards served 判定(Task 6)复用本函数直连上游。
+pub(crate) async fn translate_via_openai(
     base_url: &str,
     upstream_model_id: &str,
     req: &serde_json::Value,
@@ -961,7 +1015,38 @@ async fn translate_via_openai(
     echo_model: &str,
     vendor: &str,
 ) -> Result<AttemptOutcome, ProxyError> {
+    translate_openai(base_url, upstream_model_id, req, key, echo_model, vendor, |_| {}).await
+}
+
+/// safeguards 判定走 OpenAI 协议后端时用:同 `translate_via_openai`,但请求体补
+/// `max_tokens`(`anthropic_to_openai` 不映射该字段;判定输出须有上限,spec §13)。
+/// 主转发路径保持不映射——透传客户端的 max_tokens 可能触发部分厂商"超出模型上限"的 400。
+pub(crate) async fn translate_via_openai_capped(
+    base_url: &str,
+    upstream_model_id: &str,
+    req: &serde_json::Value,
+    key: &str,
+    echo_model: &str,
+    vendor: &str,
+    max_tokens: u32,
+) -> Result<AttemptOutcome, ProxyError> {
+    translate_openai(base_url, upstream_model_id, req, key, echo_model, vendor, |oai| {
+        oai["max_tokens"] = serde_json::Value::from(max_tokens);
+    })
+    .await
+}
+
+async fn translate_openai(
+    base_url: &str,
+    upstream_model_id: &str,
+    req: &serde_json::Value,
+    key: &str,
+    echo_model: &str,
+    vendor: &str,
+    tweak: impl FnOnce(&mut serde_json::Value),
+) -> Result<AttemptOutcome, ProxyError> {
     let mut oai = anthropic_to_openai(req);
+    tweak(&mut oai);
     oai["model"] = serde_json::Value::String(upstream_model_id.to_string());
     oai["stream"] = serde_json::Value::Bool(false);
     let url = join_url(base_url, BackendProtocol::OpenAI);
@@ -1047,18 +1132,22 @@ fn ratelimit_reason_detail(reason: TripReason) -> String {
     }
 }
 
-struct ModelSnapshot {
-    upstream_model_id: String,
-    openai_base_url: Option<String>,
-    anthropic_base_url: Option<String>,
-    provider_id: String,
-    vendor: String,
-    cooldown_seconds: Option<u64>,
-    retry_count: u32,
-    retry_delay_secs: u64,
+/// One model's identity + backend endpoints, resolved once per request (fallback hops each
+/// take their own snapshot). `pub(crate)` + fields: safeguards served 判定(Task 6)以
+/// "本回合实际服务的模型"为判定目标,直接复用本快照。
+#[derive(Clone)]
+pub(crate) struct ModelSnapshot {
+    pub(crate) upstream_model_id: String,
+    pub(crate) openai_base_url: Option<String>,
+    pub(crate) anthropic_base_url: Option<String>,
+    pub(crate) provider_id: String,
+    pub(crate) vendor: String,
+    pub(crate) cooldown_seconds: Option<u64>,
+    pub(crate) retry_count: u32,
+    pub(crate) retry_delay_secs: u64,
 }
 
-async fn snapshot_model(state: &AppState, model_id: &str) -> Option<ModelSnapshot> {
+pub(crate) async fn snapshot_model(state: &AppState, model_id: &str) -> Option<ModelSnapshot> {
     let cfg = state.config.read().await;
     let m = cfg.models.iter().find(|m| m.id == model_id)?;
     let p = cfg.providers.iter().find(|p| p.id == m.provider_id);
@@ -1453,6 +1542,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: stats,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         })
     }
 
@@ -1481,6 +1571,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
         let snap = snapshot_model(&state, "m_a").await.unwrap();
         assert_eq!(snap.provider_id, "prov_abc"); // opaque key preserved
@@ -1512,6 +1603,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
         assert_eq!(model_tag(&state, "m_a").await, "zhipu/m_a");
         assert_eq!(model_tag(&state, "m_missing").await, "unknown/m_missing");
@@ -1677,6 +1769,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
         let app = build_router(state.clone());
         let resp = app.oneshot(oai_post()).await.unwrap();
@@ -1772,6 +1865,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
 
         let app = build_router(state.clone());
@@ -1841,6 +1935,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
 
         let app = build_router(state.clone());
@@ -1990,6 +2085,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
 
         let app = build_router(state.clone());
@@ -2219,6 +2315,7 @@ mod tests {
                 last_served_provider: std::sync::Mutex::new(None),
                 recorder: std::sync::RwLock::new(None),
                 statistics: Some(stats),
+                safeguards_rules: crate::safeguards_rules::RuleStore::default(),
             }) as AppState;
         let app = build_router(state_cfg.clone());
         let resp = app.oneshot(anthropic_stream_post()).await.unwrap();
@@ -2272,6 +2369,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: Some(stats),
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
         let app = build_router(state.clone());
         // Non-stream variant of the anthropic post.
@@ -2729,6 +2827,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
         let app = build_router(state.clone());
         let resp = app.oneshot(oai_post()).await.unwrap();
@@ -2824,6 +2923,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
             });
             let app = build_router(state.clone());
             let resp = app.oneshot(oai_post()).await.unwrap();
@@ -2902,6 +3002,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
         let app = build_router(state.clone());
         let resp = app.oneshot(oai_post()).await.unwrap();

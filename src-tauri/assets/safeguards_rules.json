@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "rules": {
+    "catastrophic_delete":    { "enabled": true, "on_hit": "flag" },
+    "outside_trusted_delete": { "enabled": true, "on_hit": "flag" },
+    "outside_trusted_write":  { "enabled": true, "on_hit": "log" }
+  },
+  "allow": [],
+  "sys_dirs": ["/etc", "/usr", "/bin", "/sbin", "/var", "/windows", "/system32", "/c/windows", "/c/windows/system32", "/system", "/library", "/applications", "/private/etc", "/private/var"],
+  "temp_dirs": ["/tmp", "/var/tmp", "/dev/shm", "/private/tmp", "/private/var/tmp"],
+  "home_relative_temp_dirs": ["AppData/Local/Temp"],
+  "write_exempt_paths": ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"],
+  "raw_device_prefixes": ["/dev/", "\\\\.\\physicaldrive"]
+}

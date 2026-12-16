@@ -10,6 +10,7 @@ use crate::config::store::{self, StoreError};
 use crate::config::{AppConfig, SecretStore, SecretStoreHandle, BackendKind, UsageCreds};
 use crate::proxy::health::{Clock, HealthRegistry, SystemClock};
 use crate::recording::RequestRecorder;
+use crate::safeguards_rules::RuleStore;
 use crate::usage::UsageCache;
 
 pub struct AppStateInner {
@@ -47,6 +48,8 @@ pub struct AppStateInner {
     /// 用量统计服务(`None` = 启动时 DB 打开失败或测试环境,统计禁用,零开销)。
     /// 仿 `recorder` 的 Option 模式:dispatch 各路径判 None 直接跳过。
     pub statistics: Option<std::sync::Arc<crate::statistics::UsageStatisticsService>>,
+    /// 内置规则引擎的规则(内嵌默认 + 用户覆盖文件,可热重载)。见 `safeguards_rules::RuleStore`。
+    pub safeguards_rules: RuleStore,
 }
 
 pub type AppState = Arc<AppStateInner>;
@@ -79,6 +82,7 @@ impl AppStateInner {
             last_served_provider: Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics,
+            safeguards_rules: RuleStore::new(Some(dir.to_path_buf())),
         })
     }
 

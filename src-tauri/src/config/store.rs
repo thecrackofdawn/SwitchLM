@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::config::{AppConfig, SecretStore};
+use crate::config::{AppConfig, SafeguardsJudge, SecretStore, SAFEGUARDS_MODEL_JUDGE_ENABLED};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -17,11 +17,12 @@ pub fn config_path(dir: &Path) -> PathBuf {
 
 pub fn load(dir: &Path) -> Result<AppConfig, StoreError> {
     let path = config_path(dir);
-    if !path.exists() {
-        return Ok(AppConfig::default());
-    }
-    let text = std::fs::read_to_string(path)?;
-    let cfg: AppConfig = serde_json::from_str(&text)?;
+    let mut cfg = if !path.exists() {
+        AppConfig::default()
+    } else {
+        serde_json::from_str(&std::fs::read_to_string(path)?)?
+    };
+    normalize_disabled_safeguards_judge(&mut cfg, SAFEGUARDS_MODEL_JUDGE_ENABLED);
     Ok(cfg)
 }
 
@@ -100,17 +101,32 @@ pub fn normalize_legacy_vendors(cfg: &mut crate::config::AppConfig) -> bool {
     changed
 }
 
+/// 模型判定暂时禁用期间(`SAFEGUARDS_MODEL_JUDGE_ENABLED == false`),把 served / specified 归一为
+/// builtin:存量配置与新装默认值都只会落到内置规则。只改内存,不回写磁盘(下次任意保存自然落盘)。
+/// 开关打开时原样保留。返回是否有改动。原因与替代方案见 `SAFEGUARDS_MODEL_JUDGE_ENABLED`。
+pub fn normalize_disabled_safeguards_judge(
+    cfg: &mut crate::config::AppConfig,
+    model_judge_enabled: bool,
+) -> bool {
+    if model_judge_enabled || cfg.settings.safeguards_judge == SafeguardsJudge::Builtin {
+        return false;
+    }
+    cfg.settings.safeguards_judge = SafeguardsJudge::Builtin;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{MemoryStore, Provider, SecretStore, Settings};
+    use crate::config::{MemoryStore, Provider, SafeguardsJudge, SafeguardsMode, SecretStore, Settings};
     use tempfile::tempdir;
 
     #[test]
     fn save_then_load_roundtrips() {
         let dir = tempdir().unwrap();
+        // 往返保真用 builtin 验证:served 会被 load 归一成 builtin(模型判定暂时停用,spec §15)。
         let cfg = AppConfig {
-            settings: Settings { port: 7000, autostart: true, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: false, sync_claude_context: false },
+            settings: Settings { port: 7000, autostart: true, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: false, sync_claude_context: false, auto_mode_safeguards: SafeguardsMode::Off, safeguards_judge: SafeguardsJudge::Builtin, safeguards_judge_model_id: None },
             ..AppConfig::default()
         };
         save(dir.path(), &cfg).unwrap();
@@ -122,7 +138,10 @@ mod tests {
     fn load_missing_returns_default() {
         let dir = tempdir().unwrap();
         let back = load(dir.path()).unwrap();
-        assert_eq!(back, AppConfig::default()); // default port 6950
+        // 默认值里的 served 判定器被 load 归一成 builtin(模型判定暂时停用,spec §15),其余为默认。
+        let mut expected = AppConfig::default();
+        expected.settings.safeguards_judge = SafeguardsJudge::Builtin;
+        assert_eq!(back, expected); // default port 6950
     }
 
     #[test]
@@ -196,5 +215,37 @@ mod tests {
         assert_eq!(cfg.providers[0].vendor, "qianwen-token"); // legacy slug remapped
         assert_eq!(cfg.providers[1].vendor, "qianwen-token"); // already new slug, untouched
         assert!(!normalize_legacy_vendors(&mut cfg)); // idempotent
+    }
+
+    #[test]
+    fn load_folds_disabled_model_judges_into_builtin() {
+        // 模型判定暂时停用(spec §15):存量配置里的 served / specified 读入即按内置规则处理,
+        // 其余设置不动;无配置文件时的默认值(served)同样归一。
+        let dir = tempdir().unwrap();
+        for stored in [SafeguardsJudge::Served, SafeguardsJudge::Specified] {
+            let mut cfg = AppConfig::default();
+            cfg.settings.auto_mode_safeguards = SafeguardsMode::On;
+            cfg.settings.safeguards_judge = stored;
+            cfg.settings.safeguards_judge_model_id = Some("m_judge".into());
+            save(dir.path(), &cfg).unwrap();
+            let loaded = load(dir.path()).unwrap();
+            assert_eq!(loaded.settings.safeguards_judge, SafeguardsJudge::Builtin, "stored {stored:?}");
+            assert_eq!(loaded.settings.auto_mode_safeguards, SafeguardsMode::On);
+            assert_eq!(loaded.settings.safeguards_judge_model_id.as_deref(), Some("m_judge"));
+        }
+        let empty = tempdir().unwrap();
+        assert_eq!(load(empty.path()).unwrap().settings.safeguards_judge, SafeguardsJudge::Builtin);
+    }
+
+    #[test]
+    fn judge_normalization_follows_the_switch() {
+        // 开关打开:原样保留(重新启用后存量与新写入的 served / specified 不受影响);关闭:归一,且幂等。
+        let mut cfg = AppConfig::default();
+        cfg.settings.safeguards_judge = SafeguardsJudge::Specified;
+        assert!(!normalize_disabled_safeguards_judge(&mut cfg, true));
+        assert_eq!(cfg.settings.safeguards_judge, SafeguardsJudge::Specified);
+        assert!(normalize_disabled_safeguards_judge(&mut cfg, false));
+        assert_eq!(cfg.settings.safeguards_judge, SafeguardsJudge::Builtin);
+        assert!(!normalize_disabled_safeguards_judge(&mut cfg, false));
     }
 }

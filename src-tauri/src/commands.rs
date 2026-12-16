@@ -9,7 +9,8 @@ use crate::agent_sync;
 use crate::config::{
     clamp_usage_refresh_secs, normalize_log_level, AppConfig, BackendKind, ContextCheckResult,
     ContextCheckStatus, FileSecretStore, MAX_USAGE_REFRESH_SECS, MIN_USAGE_REFRESH_SECS, Model,
-    ProviderCatalog, Profile, Provider, SecretStore, Strategy, StrategyKind,
+    ProviderCatalog, Profile, Provider, SafeguardsJudge, SafeguardsMode, SecretStore, Strategy,
+    StrategyKind, SAFEGUARDS_MODEL_JUDGE_ENABLED,
 };
 use crate::logging::LogHandle;
 use crate::proxy::{server, AppState, ModelHealth};
@@ -1023,7 +1024,8 @@ pub async fn toggle_autostart_core(
 }
 
 /// Read-only view of app settings (port + autostart + usage refresh interval + log level
-/// + request recording + background webview destroy + Claude Code 上下文同步开关).
+/// + request recording + background webview destroy + Claude Code 上下文同步开关
+/// + auto mode safeguards 模式/判定器/指定判定模型).
 #[derive(Serialize)]
 pub struct SettingsView {
     pub port: u16,
@@ -1033,6 +1035,13 @@ pub struct SettingsView {
     pub request_recording: bool,
     pub background_destroy: bool,
     pub sync_claude_context: bool,
+    pub auto_mode_safeguards: SafeguardsMode,
+    pub safeguards_judge: SafeguardsJudge,
+    /// 指定判定模型(Model 内部 id);None=未选。见 2026-12-01 spec §13。
+    pub safeguards_judge_model_id: Option<String>,
+    /// 模型判定(served / specified)是否开放;false 时设置页只显示内置规则引擎。
+    /// 见 `SAFEGUARDS_MODEL_JUDGE_ENABLED`。
+    pub safeguards_model_judge_enabled: bool,
 }
 
 #[tauri::command]
@@ -1046,6 +1055,10 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, St
         request_recording: cfg.settings.request_recording,
         background_destroy: cfg.settings.background_destroy,
         sync_claude_context: cfg.settings.sync_claude_context,
+        auto_mode_safeguards: cfg.settings.auto_mode_safeguards,
+        safeguards_judge: cfg.settings.safeguards_judge,
+        safeguards_judge_model_id: cfg.settings.safeguards_judge_model_id.clone(),
+        safeguards_model_judge_enabled: SAFEGUARDS_MODEL_JUDGE_ENABLED,
     })
 }
 
@@ -1190,6 +1203,138 @@ pub async fn set_log_level(
     }
     crate::logging::set_level(&log, crate::logging::level_filter_for(&normalized));
     Ok(())
+}
+
+/// 更新 auto mode safeguards 处理模式与判定器。枚举值由 serde 反序列化校验,
+/// 非法值直接报错;落盘走标准配置保存(spec §2)。
+#[tauri::command]
+pub async fn set_auto_mode_safeguards(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    mode: SafeguardsMode,
+    judge: SafeguardsJudge,
+    judge_model_id: Option<String>,
+) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    set_auto_mode_safeguards_core(&dir, &state, mode, judge, judge_model_id).await
+}
+
+/// Core of `set_auto_mode_safeguards` (command + tests): persist mode + judge + specified
+/// judge model in memory and on disk. 模型判定是否开放取自 `SAFEGUARDS_MODEL_JUDGE_ENABLED`。
+pub async fn set_auto_mode_safeguards_core(
+    dir: &std::path::Path,
+    state: &AppState,
+    mode: SafeguardsMode,
+    judge: SafeguardsJudge,
+    judge_model_id: Option<String>,
+) -> Result<(), String> {
+    set_auto_mode_safeguards_with(dir, state, mode, judge, judge_model_id, SAFEGUARDS_MODEL_JUDGE_ENABLED).await
+}
+
+/// 同上,但模型判定开关由调用方给出(测试两条路径都要能走)。开关关闭时拒绝 served /
+/// specified——否则一份还带着旧选项的前端(或直接调用)就能把停用的判定器写回配置。报错里给出
+/// 替代方案;原因见 `SAFEGUARDS_MODEL_JUDGE_ENABLED`。
+pub async fn set_auto_mode_safeguards_with(
+    dir: &std::path::Path,
+    state: &AppState,
+    mode: SafeguardsMode,
+    judge: SafeguardsJudge,
+    judge_model_id: Option<String>,
+    model_judge_enabled: bool,
+) -> Result<(), String> {
+    if !model_judge_enabled && judge != SafeguardsJudge::Builtin {
+        return Err("模型判定已暂时停用，当前只支持内置规则引擎。如需完整审查，建议在 Claude Code 的 settings.json 的 env 中设置 \"CLAUDE_CODE_AUTO_MODE_SERVER\": \"0\"，改用 CC 自带的安全审查。".into());
+    }
+    {
+        let mut config = state.config.write().await;
+        config.settings.auto_mode_safeguards = mode;
+        config.settings.safeguards_judge = judge;
+        config.settings.safeguards_judge_model_id = judge_model_id;
+        crate::config::store::save(dir, &config).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// ---- 决策器调试服务(内置规则引擎;手动启停,不持久化)。逻辑见 proxy::safeguards::debug ----
+
+/// 调试服务端口;None = 未启动。设置页据此恢复按钮状态(界面重载 / 后台释放后重建)。
+#[tauri::command]
+pub async fn get_judge_debug_server() -> Result<Option<u16>, String> {
+    Ok(crate::proxy::safeguards::debug::running_port().await)
+}
+
+/// 启动调试服务(已在运行 → 返回现有端口),返回端口。调试服务与线上共用 AppState 上的规则库。
+#[tauri::command]
+pub async fn start_judge_debug_server(state: State<'_, AppState>) -> Result<u16, String> {
+    crate::proxy::safeguards::debug::start(state.safeguards_rules.clone())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 停止调试服务(未运行 → 无操作)。
+#[tauri::command]
+pub async fn stop_judge_debug_server() -> Result<(), String> {
+    crate::proxy::safeguards::debug::stop().await;
+    Ok(())
+}
+
+// ---- 内置规则引擎的自定义策略。逻辑见 safeguards_rules::RuleStore ----
+
+/// 规则状态视图(设置页展示):启用中的内置规则数 / 放行例外数 / 用户文件是否存在 / 最近一次加载错误。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SafeguardsRulesStatus {
+    pub rules: usize,
+    pub allow_rules: usize,
+    /// 用户规则文件(`custom_safeguards_rules.json`)是否存在。只改词表、只关内置规则的文件没有
+    /// 改规则与放行例外,设置页靠它区分"未自定义"与"有自定义文件"。
+    pub custom_file: bool,
+    /// 最近一次加载 / 重载用户规则文件的错误;None = 无。有错误时当前仍按上一份合法规则判定。
+    pub last_error: Option<String>,
+}
+
+fn rules_status(store: &crate::safeguards_rules::RuleStore) -> SafeguardsRulesStatus {
+    let (rules, allow_rules, custom_file, last_error) = store.status();
+    SafeguardsRulesStatus { rules, allow_rules, custom_file, last_error }
+}
+
+#[tauri::command]
+pub async fn get_safeguards_rules_status(
+    state: State<'_, AppState>,
+) -> Result<SafeguardsRulesStatus, String> {
+    Ok(rules_status(&state.safeguards_rules))
+}
+
+/// Core of `reload_safeguards_rules`(command + tests):重载并返回最新状态;失败时规则不变,
+/// 错误随 `Err` 返回(同时记在状态的 `last_error` 里)。
+pub fn reload_safeguards_rules_core(
+    store: &crate::safeguards_rules::RuleStore,
+) -> Result<SafeguardsRulesStatus, String> {
+    store.reload()?;
+    Ok(rules_status(store))
+}
+
+#[tauri::command]
+pub async fn reload_safeguards_rules(
+    state: State<'_, AppState>,
+) -> Result<SafeguardsRulesStatus, String> {
+    reload_safeguards_rules_core(&state.safeguards_rules)
+}
+
+/// 打开自定义规则文件所在目录;文件不存在时先写入最小模板。
+#[tauri::command]
+pub async fn open_custom_safeguards_rules(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    // 与 open_log_dir / open_request_log_dir 一致:目录可能被用户删掉,写模板前先补上
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(crate::safeguards_rules::CUSTOM_RULES_FILE);
+    if !path.exists() {
+        std::fs::write(&path, crate::safeguards_rules::RULES_TEMPLATE)
+            .map_err(|e| format!("写入规则模板失败：{e}"))?;
+    }
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 /// Open the logs folder in the OS file manager (creates it first as a safety net).
@@ -2296,8 +2441,83 @@ mod tests {
             request_recording: cfg.settings.request_recording,
             background_destroy: cfg.settings.background_destroy,
             sync_claude_context: cfg.settings.sync_claude_context,
+            auto_mode_safeguards: cfg.settings.auto_mode_safeguards,
+            safeguards_judge: cfg.settings.safeguards_judge,
+            safeguards_judge_model_id: cfg.settings.safeguards_judge_model_id.clone(),
+            safeguards_model_judge_enabled: SAFEGUARDS_MODEL_JUDGE_ENABLED,
         };
         assert!(v.sync_claude_context);
+    }
+
+    /// 最小可用的 AppState(默认配置、内存密钥库,无统计/记录服务),供 settings 类命令测试用。
+    fn state_with_default_config() -> AppState {
+        use crate::config::{AppConfig, BackendKind, MemoryStore, SecretStoreHandle};
+        use crate::proxy::state::AppStateInner;
+        std::sync::Arc::new(AppStateInner {
+            config: tokio::sync::RwLock::new(AppConfig::default()),
+            catalog: Default::default(),
+            secrets: SecretStoreHandle::new(std::sync::Arc::new(MemoryStore::default()), BackendKind::Keyring),
+            health: Default::default(),
+            clock: std::sync::Arc::new(crate::proxy::SystemClock),
+            usage_cache: Default::default(),
+            bound_port: std::sync::Mutex::new(None),
+            server_handle: std::sync::Mutex::new(None),
+            bind_error: std::sync::Mutex::new(None),
+            polling_handle: std::sync::Mutex::new(None),
+            last_served_provider: std::sync::Mutex::new(None),
+            recorder: std::sync::RwLock::new(None),
+            statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
+        })
+    }
+
+    /// 不经 `store::load` 归一的原始读回(验证磁盘上实际写了什么)。
+    fn load_raw_config(dir: &std::path::Path) -> AppConfig {
+        serde_json::from_str(
+            &std::fs::read_to_string(crate::config::store::config_path(dir)).unwrap(),
+        ).unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_auto_mode_safeguards_persists_specified_judge_when_enabled() {
+        // 指定判定模型须同时落到内存配置与磁盘;切到别的判定器并传 None 时旧模型 id 不残留。
+        // 模型判定暂时停用期间(spec §15),这条路径只能经"开关打开"的入口验证;读回磁盘用原始
+        // 反序列化——`store::load` 会把 served / specified 归一成 builtin。
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_default_config();
+        set_auto_mode_safeguards_with(dir.path(), &state, SafeguardsMode::On,
+            SafeguardsJudge::Specified, Some("m_judge".into()), true).await.unwrap();
+        let cfg = state.config.read().await;
+        assert_eq!(cfg.settings.safeguards_judge, SafeguardsJudge::Specified);
+        assert_eq!(cfg.settings.safeguards_judge_model_id.as_deref(), Some("m_judge"));
+        drop(cfg);
+        let on_disk = load_raw_config(dir.path());
+        assert_eq!(on_disk.settings.safeguards_judge, SafeguardsJudge::Specified);
+        assert_eq!(on_disk.settings.safeguards_judge_model_id.as_deref(), Some("m_judge"));
+        // 切回内置规则并显式传 None → 旧模型 id 不残留(内存与磁盘一致)
+        set_auto_mode_safeguards_with(dir.path(), &state, SafeguardsMode::On,
+            SafeguardsJudge::Builtin, None, true).await.unwrap();
+        assert_eq!(state.config.read().await.settings.safeguards_judge_model_id, None);
+        assert_eq!(load_raw_config(dir.path()).settings.safeguards_judge_model_id, None);
+    }
+
+    #[tokio::test]
+    async fn set_auto_mode_safeguards_rejects_model_judges_while_disabled() {
+        // 模型判定暂时停用期间(spec §15):served / specified 被拒绝并在报错里给出替代方案,
+        // 内存与磁盘都不动;builtin 照常可写。
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_default_config();
+        let before = state.config.read().await.settings.safeguards_judge;
+        for judge in [SafeguardsJudge::Served, SafeguardsJudge::Specified] {
+            let err = set_auto_mode_safeguards_with(dir.path(), &state, SafeguardsMode::On,
+                judge, Some("m_judge".into()), false).await.unwrap_err();
+            assert!(err.contains("CLAUDE_CODE_AUTO_MODE_SERVER"), "拒绝时须给出替代方案: {err}");
+        }
+        assert_eq!(state.config.read().await.settings.safeguards_judge, before);
+        assert!(!crate::config::store::config_path(dir.path()).exists(), "被拒绝的写入不落盘");
+        set_auto_mode_safeguards_with(dir.path(), &state, SafeguardsMode::On,
+            SafeguardsJudge::Builtin, None, false).await.unwrap();
+        assert_eq!(load_raw_config(dir.path()).settings.safeguards_judge, SafeguardsJudge::Builtin);
     }
 
     #[tokio::test]
@@ -2338,6 +2558,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: Some(stats.clone()),
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         });
         let snapshot = UsageSnapshot {
             total: None, remaining: None, reset_at: None, unit: "%".into(),
@@ -2585,5 +2806,34 @@ mod tests {
             reveal_provider_usage_sk_impl(&state, "p1").unwrap(),
             Some("sk-volc".into())
         );
+    }
+
+    #[test]
+    fn reload_safeguards_rules_reports_error_then_recovers() {
+        use crate::safeguards_rules::{CUSTOM_RULES_FILE, RuleStore};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CUSTOM_RULES_FILE);
+        // 规则 1 禁用 + 两条放行例外：启用中的内置规则 2 条、放行例外 2 条
+        let good = r#"{ "rules": { "catastrophic_delete": { "enabled": false } },
+                        "allow": [ { "op": "delete", "paths": ["/var/cache/myapp"] },
+                                   { "op": "write", "paths": ["/data/out"] } ] }"#;
+        std::fs::write(&path, good).unwrap();
+        let store = RuleStore::new(Some(dir.path().to_path_buf()));
+        assert_eq!(rules_status(&store),
+            SafeguardsRulesStatus { rules: 2, allow_rules: 2, custom_file: true, last_error: None });
+        // 改坏后重载：Err 点名字段；计数仍是上一份合法策略的，同一条错误在状态里可见
+        std::fs::write(&path, r#"{ "rules": { "outside_trusted_delete": { "on_hit": "warn" } } }"#).unwrap();
+        let err = reload_safeguards_rules_core(&store).unwrap_err();
+        assert!(err.contains("outside_trusted_delete.on_hit"), "{err}");
+        assert_eq!(rules_status(&store),
+            SafeguardsRulesStatus { rules: 2, allow_rules: 2, custom_file: true, last_error: Some(err) });
+        // 修好：错误清空，状态反映当前策略
+        std::fs::write(&path, good).unwrap();
+        assert_eq!(reload_safeguards_rules_core(&store).unwrap(),
+            SafeguardsRulesStatus { rules: 2, allow_rules: 2, custom_file: true, last_error: None });
+        // 删掉用户文件：状态回到"没有自定义文件"——custom_file 来自后端，不是写死的 true
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(reload_safeguards_rules_core(&store).unwrap(),
+            SafeguardsRulesStatus { rules: 3, allow_rules: 0, custom_file: false, last_error: None });
     }
 }

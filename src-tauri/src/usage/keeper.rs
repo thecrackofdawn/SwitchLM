@@ -200,6 +200,7 @@ mod tests {
             last_served_provider: std::sync::Mutex::new(None),
             recorder: std::sync::RwLock::new(None),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         })
     }
 

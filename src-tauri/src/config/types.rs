@@ -40,6 +40,48 @@ pub const MAX_USAGE_REFRESH_SECS: u32 = 3600;
 pub const ALLOWED_LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 pub const DEFAULT_LOG_LEVEL: &str = "info";
 
+/// auto mode safeguards 处理模式。off=仅剥离字段(现状降级); on=网关代审并注入裁决;
+/// 默认 off。见 docs/superpowers/specs/2026-12-01-auto-mode-safeguards-design.md §2。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SafeguardsMode {
+    #[default]
+    // 存量配置可能存有已下线的 "judge_fallback"(spec §14):读作 off——行为本就与 off 相同,
+    // 且不做映射会让整个配置文件反序列化失败。只进不出:落盘恒为 "off"。
+    #[serde(rename = "off", alias = "judge_fallback")]
+    Off,
+    #[serde(rename = "on")]
+    On,
+}
+
+/// on 模式下的判定器。served=回答本条请求的模型(即生成这些工具调用的模型,默认);
+/// builtin=内置规则引擎; specified=`safeguards_judge_model_id` 指定的已配置模型
+/// (任意 provider,含本地 OpenAI 兼容 provider)。见 2026-12-01 spec §13。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SafeguardsJudge {
+    #[default]
+    #[serde(rename = "served")]
+    Served,
+    #[serde(rename = "builtin")]
+    Builtin,
+    #[serde(rename = "specified")]
+    Specified,
+}
+
+/// SwitchLM 判定器把工具调用转发给模型判定(served 自审 / specified 指定模型)——**暂时禁用**,
+/// 只保留零成本的内置规则引擎。
+///
+/// 原因(2026-12-03,实测与逆向见 dev-reference/cc-auto-mode-safeguards.md §14):
+/// - 实测在 Claude Code 的 settings.json `env` 里设 `"CLAUDE_CODE_AUTO_MODE_SERVER": "0"`,CC 会
+///   恢复自带的安全审查:同样由模型逐条判定、同样消耗套餐额度(实测每条判定约 45K 输入 tokens)。
+///   **建议用它替代本功能的模型判定。**
+/// - 两者互斥:设了该变量后 CC 不再发 `safeguards`,SwitchLM 代审(含内置规则)不再参与。
+///   同时提供两套模型判定只会增加困惑,故暂时收掉。
+///
+/// 禁用期间:配置加载把存量 served / specified 归一为 builtin(`store::load`),设置命令拒绝写入
+/// 这两个值,设置页不显示它们;判定引擎的代码与测试原样保留。重新启用:改回 `true`
+/// (设置页选项随后端下发的开关自动恢复;已归一的存量配置不会自动还原)。
+pub const SAFEGUARDS_MODEL_JUDGE_ENABLED: bool = false;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     #[serde(default = "default_port")]
@@ -66,6 +108,16 @@ pub struct Settings {
     /// 默认关。见 docs/superpowers/specs/2026-08-15-claude-context-sync-design.md。
     #[serde(default)]
     pub sync_claude_context: bool,
+    /// auto mode safeguards 处理模式(默认 off)。见 2026-12-01 spec §2。
+    #[serde(default)]
+    pub auto_mode_safeguards: SafeguardsMode,
+    /// on 模式下的判定器(默认 served)。
+    #[serde(default)]
+    pub safeguards_judge: SafeguardsJudge,
+    /// SafeguardsJudge::Specified 的判定模型(Model 内部 id)。None(未选)或悬空(模型已删)
+    /// -> 运行时回退"回答本条请求的模型"。见 2026-12-01 spec §13。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safeguards_judge_model_id: Option<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -78,6 +130,9 @@ impl Default for Settings {
             request_recording: false,
             background_destroy: true,
             sync_claude_context: false,
+            auto_mode_safeguards: SafeguardsMode::Off,
+            safeguards_judge: SafeguardsJudge::Served,
+            safeguards_judge_model_id: None,
         }
     }
 }
@@ -362,7 +417,7 @@ mod tests {
             }],
             usage_order: vec![],
             route_order: vec![],
-            settings: Settings { port: 6950, autostart: false, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: true, sync_claude_context: false },
+            settings: Settings { port: 6950, autostart: false, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: true, sync_claude_context: false, auto_mode_safeguards: SafeguardsMode::Off, safeguards_judge: SafeguardsJudge::Served, safeguards_judge_model_id: None },
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
@@ -650,5 +705,64 @@ mod tests {
         let back: Provider = serde_json::from_str(&j).unwrap();
         assert_eq!(back.keeper_schedule, Some(KeeperSchedule { start_minute: 1320, end_minute: 360 }));
         assert!(!serde_json::to_string(&legacy).unwrap().contains("keeper_schedule"));
+    }
+}
+
+#[cfg(test)]
+mod safeguards_settings_tests {
+    use super::*;
+
+    #[test]
+    fn safeguards_settings_default_off_and_served() {
+        // 存量配置(无新字段)反序列化 → 默认 off/served(spec §2:无需迁移)。
+        let legacy = serde_json::json!({"port": 6950});
+        let s: Settings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(s.auto_mode_safeguards, SafeguardsMode::Off);
+        assert_eq!(s.safeguards_judge, SafeguardsJudge::Served);
+        // 序列化为小写字符串(前端 types.ts 镜像同一组值)。
+        let round = serde_json::to_value(&s).unwrap();
+        assert_eq!(round["auto_mode_safeguards"], "off");
+        assert_eq!(round["safeguards_judge"], "served");
+        // 显式值往返。
+        let s2: Settings = serde_json::from_value(serde_json::json!({
+            "auto_mode_safeguards": "on", "safeguards_judge": "builtin"
+        }))
+        .unwrap();
+        assert_eq!(s2.auto_mode_safeguards, SafeguardsMode::On);
+        assert_eq!(s2.safeguards_judge, SafeguardsJudge::Builtin);
+        // 非法值 → 反序列化错误(命令层转成 Err(String))。
+        assert!(serde_json::from_value::<Settings>(serde_json::json!({
+            "auto_mode_safeguards": "bogus"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn legacy_judge_fallback_setting_reads_as_off() {
+        // judge_fallback 已下线(2026-12-01 spec §14):存量配置里的旧值按 off 读入——
+        // 不做映射的话整个 app_config.json 反序列化失败,provider 等其余配置一起读不出来。
+        let s: Settings =
+            serde_json::from_value(serde_json::json!({"auto_mode_safeguards": "judge_fallback"})).unwrap();
+        assert_eq!(s.auto_mode_safeguards, SafeguardsMode::Off);
+        // 再次落盘写回 "off",旧值不残留。
+        assert_eq!(serde_json::to_value(&s).unwrap()["auto_mode_safeguards"], "off");
+    }
+
+    #[test]
+    fn specified_judge_roundtrips_model_id() {
+        // 指定判定模型(spec §13):枚举值 "specified" + 模型 id 往返。
+        let s: Settings = serde_json::from_value(serde_json::json!({
+            "safeguards_judge": "specified", "safeguards_judge_model_id": "m_judge"
+        }))
+        .unwrap();
+        assert_eq!(s.safeguards_judge, SafeguardsJudge::Specified);
+        assert_eq!(s.safeguards_judge_model_id.as_deref(), Some("m_judge"));
+        let round = serde_json::to_value(&s).unwrap();
+        assert_eq!(round["safeguards_judge"], "specified");
+        assert_eq!(round["safeguards_judge_model_id"], "m_judge");
+        // 存量配置无该字段 → None,且 None 不落盘
+        let legacy: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.safeguards_judge_model_id, None);
+        assert!(serde_json::to_value(&legacy).unwrap().get("safeguards_judge_model_id").is_none());
     }
 }

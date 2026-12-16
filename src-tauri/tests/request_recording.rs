@@ -49,6 +49,7 @@ async fn state_with_recording(upstream: &str, recdir: &std::path::Path) -> (AppS
         last_served_provider: std::sync::Mutex::new(None),
         recorder: std::sync::RwLock::new(Some(rec.clone())),
         statistics: None,
+        safeguards_rules: switchlm_lib::safeguards_rules::RuleStore::default(),
     });
     (state, rec)
 }

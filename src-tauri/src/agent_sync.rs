@@ -1262,6 +1262,7 @@ mod tests {
             last_served_provider: Default::default(),
             recorder: Default::default(),
             statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
         })
     }
 

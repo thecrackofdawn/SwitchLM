@@ -15,6 +15,7 @@ import type {
   Provider,
   ProviderStats,
   RouteEffective,
+  SafeguardsRulesStatus,
   SecretStatusView,
   ServerStatus,
   SettingsView,
@@ -155,6 +156,22 @@ export const openLogDir = () => invoke<void>("open_log_dir");
 export const openRequestLogDir = () => invoke<void>("open_request_log_dir");
 export const setRequestRecording = (enabled: boolean) =>
   invoke<void>("set_request_recording", { enabled });
+export const setAutoModeSafeguards = (mode: string, judge: string, judgeModelId: string | null = null) =>
+  invoke<void>("set_auto_mode_safeguards", { mode, judge, judgeModelId });
+// Safeguards 决策器调试服务:内置规则引擎,手动启停,不持久化(重启应用后关闭)。
+/** 调试服务端口;null = 未启动。 */
+export const getJudgeDebugServer = () => invoke<number | null>("get_judge_debug_server");
+/** 启动(已在运行则复用),返回端口。 */
+export const startJudgeDebugServer = () => invoke<number>("start_judge_debug_server");
+export const stopJudgeDebugServer = () => invoke<void>("stop_judge_debug_server");
+// 内置规则引擎的自定义策略(内嵌默认 + <app_data>/custom_safeguards_rules.json,手动重载)。
+export const getSafeguardsRulesStatus = () =>
+  invoke<SafeguardsRulesStatus>("get_safeguards_rules_status");
+/** 重载；失败时 reject(规则不变)，错误同时进 last_error。 */
+export const reloadSafeguardsRules = () =>
+  invoke<SafeguardsRulesStatus>("reload_safeguards_rules");
+/** 文件不存在时先写入最小模板，然后打开所在目录。 */
+export const openCustomSafeguardsRules = () => invoke<void>("open_custom_safeguards_rules");
 export const setBackgroundDestroy = (enabled: boolean) =>
   invoke<void>("set_background_destroy", { enabled });
 export const setSyncClaudeContext = (enabled: boolean) =>

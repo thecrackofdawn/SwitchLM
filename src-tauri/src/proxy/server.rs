@@ -19,9 +19,16 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Bind to `preferred_port` (auto-incrementing on conflict), then serve.
+/// Bind to `preferred_port` (auto-incrementing on conflict), then serve the proxy router.
 /// Returns the join handle and the actual bound port.
 pub async fn serve(state: AppState, preferred_port: u16) -> std::io::Result<(JoinHandle<()>, u16)> {
+    serve_router(build_router(state), preferred_port).await
+}
+
+/// Bind to `preferred_port` (auto-incrementing on conflict), then serve `app`. Shared by the
+/// proxy (`serve`) and the safeguards debug server (`safeguards::debug`).
+/// Returns the join handle and the actual bound port.
+pub async fn serve_router(app: Router, preferred_port: u16) -> std::io::Result<(JoinHandle<()>, u16)> {
     let mut bound: Option<(TcpListener, u16)> = None;
     for i in 0..MAX_PORT_ATTEMPTS {
         let candidate = preferred_port.saturating_add(i);
@@ -36,7 +43,6 @@ pub async fn serve(state: AppState, preferred_port: u16) -> std::io::Result<(Joi
     }
     let (listener, actual) =
         bound.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free port"))?;
-    let app = build_router(state);
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app.into_make_service()).await;
     });

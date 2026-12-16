@@ -1,18 +1,24 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import {
+  NAlert,
   NButton,
   NCard,
   NInputNumber,
+  NRadioGroup,
+  NRadioButton,
   NSelect,
   NSpace,
   NSwitch,
   NTag,
+  NTooltip,
   useDialog,
   useMessage,
 } from "naive-ui";
 import { useSystemStore } from "../stores/system";
 import { usePolling } from "../lib/usePolling";
+import { useConfigStore } from "../stores/config";
+import { ellipsisLabel, providerLabel } from "../lib/selectLabel";
 import {
   LOG_LEVEL_OPTIONS,
   MAX_USAGE_REFRESH_SECS,
@@ -22,6 +28,7 @@ import {
 const msg = useMessage();
 const dialog = useDialog();
 const system = useSystemStore();
+const config = useConfigStore();
 
 const portInput = ref<number | null>(null);
 
@@ -51,6 +58,51 @@ watch(
   },
   { immediate: true },
 );
+
+const safeguardsModeOptions = [
+  { label: '关闭（SwitchLM 不介入，由 CC 自行处理）', value: 'off' },
+  { label: '网关代审（SwitchLM 判定并注入裁决）', value: 'on' },
+];
+/**
+ * 模型判定（served 自审 / specified 指定模型）是否开放，由后端下发（Rust
+ * `SAFEGUARDS_MODEL_JUDGE_ENABLED`，目前为 false，禁用原因与替代方案写在那里）。
+ * 关闭时只留内置规则引擎；后端改回 true 后选项自动恢复，这里不用跟着改。
+ */
+const modelJudgeEnabled = computed(() => system.settings?.safeguards_model_judge_enabled ?? false);
+const SAFEGUARDS_JUDGE_ALL = [
+  { label: '自动：由生成工具调用的模型自审', value: 'served' },
+  { label: '内置规则引擎（本地，零成本）', value: 'builtin' },
+  { label: '指定模型', value: 'specified' },
+];
+const safeguardsJudgeOptions = computed(() =>
+  modelJudgeEnabled.value ? SAFEGUARDS_JUDGE_ALL : SAFEGUARDS_JUDGE_ALL.filter((o) => o.value === 'builtin'),
+);
+/** 判定器的显示值：后端已把停用的判定器归一成 builtin；设置尚未加载时按开关取默认。 */
+const currentJudge = computed(
+  () => system.settings?.safeguards_judge ?? (modelJudgeEnabled.value ? 'served' : 'builtin'),
+);
+/** 指定判定模型的可选项：全部已配置 Model，显示「上游模型名 (账号名)」，与 Profiles 页一致。 */
+const judgeModelOptions = computed(() =>
+  config.models.map((m) => {
+    const provider = config.providers.find((p) => p.id === m.provider_id);
+    const label = provider ? `${m.upstream_model_id} (${providerLabel(provider)})` : m.upstream_model_id;
+    return { label, value: m.id };
+  }),
+);
+/**
+ * 选中的判定模型已被删除（配置里残留悬空 id）。后端此时回退为「自动」；这里同步提示。
+ * 模型列表未加载/为空时不判悬空，避免加载期误报。
+ */
+const judgeModelDangling = computed(() => {
+  const s = system.settings;
+  const id = s?.safeguards_judge_model_id;
+  return (
+    s?.safeguards_judge === 'specified' &&
+    !!id &&
+    config.models.length > 0 &&
+    !config.models.some((m) => m.id === id)
+  );
+});
 
 async function saveRefresh() {
   if (refreshInput.value == null) return;
@@ -129,6 +181,114 @@ async function toggleSyncClaudeContext(on: boolean) {
   }
 }
 
+async function saveSafeguardsMode(mode: string) {
+  try {
+    await system.saveAutoModeSafeguards(
+      mode,
+      currentJudge.value,
+      system.settings?.safeguards_judge_model_id ?? null,
+    );
+    msg.success("已保存 CC Auto mode 安全审查的处理模式");
+  } catch (e) {
+    msg.error(`设置失败：${String(e)}`);
+  }
+}
+async function saveSafeguardsJudge(judge: string) {
+  try {
+    await system.saveAutoModeSafeguards('on', judge, system.settings?.safeguards_judge_model_id ?? null);
+    msg.success("已保存判定器");
+  } catch (e) {
+    msg.error(`设置失败：${String(e)}`);
+  }
+}
+async function saveSafeguardsJudgeModel(modelId: string) {
+  try {
+    await system.saveAutoModeSafeguards('on', 'specified', modelId);
+    msg.success("已保存判定模型");
+  } catch (e) {
+    msg.error(`设置失败：${String(e)}`);
+  }
+}
+
+/** 决策器调试服务的启停按钮是否在处理中（防连点）。运行态见 system.judgeDebugPort。 */
+const judgeDebugBusy = ref(false);
+/**
+ * 调试示例的 shell 类型。两种 shell 的 JSON 引号规则互不通用，必须各给一条——实测（curl.exe 直连回显
+ * 服务器）：curl 的 `\"` 转义在 PowerShell 5.1 / 7 下都会把请求体拆坏；`Invoke-RestMethod` 的单引号
+ * body 在 PowerShell 下正确。Windows 默认给 PowerShell，其余给 bash / cmd。
+ */
+const judgeExampleShell = ref<'posix' | 'powershell'>(/win/i.test(navigator.platform) ? 'powershell' : 'posix');
+const judgeExampleOptions = [
+  { value: 'posix', label: 'bash / cmd' },
+  { value: 'powershell', label: 'PowerShell' },
+];
+/** 可直接粘贴到对应终端的示例（POST 一条命令 + 信任目录上下文）。 */
+const judgeDebugExample = computed(() => {
+  const url = `http://127.0.0.1:${system.judgeDebugPort}/judge`;
+  const body = '{"command": "rm -rf /etc", "cwd": "/path/to/project", "trusted_directories": ["/path/to/project"]}';
+  return judgeExampleShell.value === 'powershell'
+    ? `Invoke-RestMethod -Uri ${url} -Method Post -ContentType 'application/json' -Body '${body}'`
+    : `curl ${url} -H "Content-Type: application/json" -d "${body.replace(/"/g, '\\"')}"`;
+});
+
+async function toggleJudgeDebug() {
+  judgeDebugBusy.value = true;
+  try {
+    if (system.judgeDebugPort != null) {
+      await system.stopJudgeDebug();
+      msg.success('调试服务已停止');
+    } else {
+      await system.startJudgeDebug();
+      msg.success(`调试服务已启动：http://127.0.0.1:${system.judgeDebugPort}/judge`);
+    }
+  } catch (e) {
+    msg.error(`操作失败：${String(e)}`);
+  } finally {
+    judgeDebugBusy.value = false;
+  }
+}
+
+async function copyJudgeDebugExample() {
+  try {
+    await navigator.clipboard.writeText(judgeDebugExample.value);
+    msg.success('已复制示例命令');
+  } catch (e) {
+    msg.error(`复制失败：${String(e)}`);
+  }
+}
+
+/** 内置规则引擎的自定义策略状态文字。`custom_file` = 用户文件是否存在；条数只数启用的。 */
+const rulesStatusText = computed(() => {
+  const s = system.safeguardsRules;
+  if (!s) return '';
+  if (!s.custom_file) return '未自定义，使用内置默认';
+  if (s.rules === 3 && s.allow_rules === 0) return '有自定义文件，未改规则与放行例外';
+  return `内置规则启用 ${s.rules}/3 条 · 放行 ${s.allow_rules} 条`;
+});
+const rulesReloading = ref(false);
+
+async function openRulesFile() {
+  try {
+    await system.openCustomSafeguardsRules();
+  } catch (e) {
+    msg.error(`打开失败：${String(e)}`);
+  }
+}
+
+async function reloadRules() {
+  rulesReloading.value = true;
+  try {
+    await system.reloadSafeguardsRules();
+    msg.success(`规则已重载：${rulesStatusText.value}`);
+  } catch (e) {
+    // 规则不变；错误已记进 last_error，store 里的重载动作成败都会刷新状态，错误在按钮下方常驻显示
+    // 完整(可能多行)的错误在下面的常驻错误块里;toast 只给第一行
+    msg.error(`重载失败：${String(e).split("\n")[0]}`);
+  } finally {
+    rulesReloading.value = false;
+  }
+}
+
 async function clearRequests() {
   dialog.warning({
     title: "清空请求记录",
@@ -164,7 +324,14 @@ function quit() {
 }
 
 onMounted(async () => {
-  await Promise.all([system.refresh(), system.loadSettings(), system.loadAgentSyncStatus()]);
+  await Promise.all([
+    system.refresh(),
+    system.loadSettings(),
+    system.loadAgentSyncStatus(),
+    system.loadJudgeDebug(), // 调试服务运行态在后端进程：界面重载 / 后台释放后重建时恢复按钮状态
+    system.loadSafeguardsRules(),
+    config.loadAll().catch(() => {}), // 判定模型下拉需要 models/providers；失败不影响设置页其余部分
+  ]);
 });
 
 // 最近一轮同步结果轮询：状态由后台异步任务更新，停留设置页时每 60s 拉一次。
@@ -234,6 +401,122 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
       </NSpace>
     </NCard>
 
+    <NCard title="CC Auto mode 安全审查（safeguards）" size="small">
+      <template #header-extra>
+        <NTooltip placement="bottom">
+          <template #trigger>
+            <NButton size="small" :loading="judgeDebugBusy" @click="toggleJudgeDebug">
+              {{ system.judgeDebugPort != null ? '停止调试服务' : '决策器调试' }}
+            </NButton>
+          </template>
+          <div style="max-width: 260px">
+            {{
+              system.judgeDebugPort != null
+                ? '停止本地调试服务（POST /judge）'
+                : '启动本地 HTTP 服务，用 POST 测试一条命令是否会被内置规则引擎阻断'
+            }}
+          </div>
+        </NTooltip>
+      </template>
+      <NSpace vertical :size="10">
+        <span class="muted">
+          CC 的 Auto mode 在执行工具调用前会请求一次安全审查。开启后由 SwitchLM 代为判定并注回裁决，CC
+          不再弹窗确认；关闭则 SwitchLM 不介入，由 CC 自行处理。
+        </span>
+        <NSpace align="center" :size="12">
+          <span class="muted">处理模式</span>
+          <NSelect
+            :value="system.settings?.auto_mode_safeguards ?? 'off'"
+            :options="safeguardsModeOptions"
+            style="width: 380px"
+            @update:value="(v: string) => saveSafeguardsMode(v)"
+          />
+        </NSpace>
+        <NSpace v-if="system.settings?.auto_mode_safeguards === 'on'" align="center" :size="12">
+          <span class="muted">判定器</span>
+          <NSelect
+            :value="currentJudge"
+            :options="safeguardsJudgeOptions"
+            style="width: 380px"
+            @update:value="(v: string) => saveSafeguardsJudge(v)"
+          />
+        </NSpace>
+        <span
+          v-if="system.settings?.auto_mode_safeguards === 'on' && system.settings?.safeguards_judge === 'served'"
+          class="muted"
+        >
+          不固定是某个模型：CC 的请求打到哪个模型、中途有没有 fallback，就用哪个来审。想固定请选「指定模型」；实际用了哪个可在日志里搜 "safeguards judge done"。
+        </span>
+        <NSpace
+          v-if="system.settings?.auto_mode_safeguards === 'on' && system.settings?.safeguards_judge === 'specified'"
+          align="center"
+          :size="12"
+        >
+          <span class="muted">判定模型</span>
+          <NSelect
+            :value="judgeModelDangling ? null : (system.settings?.safeguards_judge_model_id ?? null)"
+            :options="judgeModelOptions"
+            :render-label="ellipsisLabel"
+            placeholder="选择判定模型"
+            style="width: 380px"
+            @update:value="(v: string) => saveSafeguardsJudgeModel(v)"
+          />
+        </NSpace>
+        <span
+          v-if="system.settings?.auto_mode_safeguards === 'on' && system.settings?.safeguards_judge === 'specified'"
+          class="muted"
+        >
+          判定模型会收到对话摘要（最多 24K 字符）：指定别家云端模型 = 对话内容也发往该厂商；指定本地模型则不出本机。未选择时按「自动」处理。
+        </span>
+        <NAlert v-if="judgeModelDangling" type="warning" :bordered="false">
+          选中的判定模型已被删除，当前回退为「自动」（由生成工具调用的模型自审）。请重新选择。
+        </NAlert>
+        <NAlert
+          v-if="system.settings?.auto_mode_safeguards === 'on' && system.settings?.safeguards_judge === 'builtin'"
+          type="warning"
+          :bordered="false"
+        >
+          内置规则引擎只看护确定性灾难操作（全盘/系统/主目录删除、信任目录外删除等高置信度模式），是快速护栏而非全面审查；规则未覆盖的危险操作会直接执行。
+          <template v-if="modelJudgeEnabled">如需完整审查请用模型判定，或关闭本功能改由 CC 逐操作向你确认。</template>
+          <template v-else>
+            模型判定已暂时停用。如需完整审查，建议在 Claude Code 的 settings.json 的 env 中设置
+            "CLAUDE_CODE_AUTO_MODE_SERVER": "0"，改用 CC 自带的安全审查（同样消耗模型额度）。注意：设置后
+            CC 不再发送审查请求，本功能（包括内置规则）不再参与。
+          </template>
+        </NAlert>
+        <!-- 决策器调试服务运行中：地址 + 按 shell 切换的可复制示例 -->
+        <div v-if="system.judgeDebugPort != null" class="judge-debug">
+          <div class="judge-debug__row">
+            <span class="muted judge-debug__label">调试地址</span>
+            <span class="mono judge-debug__url">POST http://127.0.0.1:{{ system.judgeDebugPort }}/judge</span>
+          </div>
+          <div class="judge-debug__row">
+            <NRadioGroup v-model:value="judgeExampleShell" size="small">
+              <NRadioButton v-for="o in judgeExampleOptions" :key="o.value" :value="o.value" :label="o.label" />
+            </NRadioGroup>
+            <NButton size="small" class="judge-debug__copy" @click="copyJudgeDebugExample">复制示例</NButton>
+          </div>
+          <pre class="mono judge-debug__example">{{ judgeDebugExample }}</pre>
+          <span class="muted">
+            仅监听本机；只测内置规则引擎（不调模型、不消耗额度、不执行命令），与上方处理模式开关无关，重启应用后自动关闭。
+            请求体为 JSON：command（或 input + tool）必填其一，可选 cwd、home_dir、trusted_directories、
+            case_insensitive_paths，也可直接传 context（CC 的 classifier_context）。
+          </span>
+        </div>
+        <!-- 自定义策略：文件在 app_data/custom_safeguards_rules.json，改完手动重载（不监听文件） -->
+        <NSpace align="center" :size="12" :wrap="false">
+          <span class="muted judge-debug__label">自定义策略</span>
+          <span class="muted">{{ rulesStatusText }}</span>
+          <NButton size="small" @click="openRulesFile">打开规则文件</NButton>
+          <NButton size="small" :loading="rulesReloading" @click="reloadRules">重载规则</NButton>
+        </NSpace>
+        <NAlert v-if="system.safeguardsRules?.last_error" type="error" :bordered="false">
+          策略文件有误，当前仍按上一份生效的策略判定。修正后点「重载规则」。
+          <pre class="mono judge-debug__example">{{ system.safeguardsRules.last_error }}</pre>
+        </NAlert>
+      </NSpace>
+    </NCard>
+
     <NCard title="后台内存优化" size="small">
       <NSpace align="center" :size="12">
         <NSwitch
@@ -281,6 +564,44 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
 .muted {
   color: var(--sl-text-2);
   font-size: 13px;
+}
+.judge-debug {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--sl-line);
+  border-radius: var(--sl-radius-sm);
+  background: var(--sl-panel-2);
+}
+.judge-debug__label {
+  flex-shrink: 0;
+}
+.judge-debug__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.judge-debug__copy {
+  margin-left: auto;
+}
+.judge-debug__url {
+  font-size: 13px;
+  color: var(--sl-ink);
+  word-break: break-all;
+}
+/* 整块点击即全选，方便手动复制 */
+.judge-debug__example {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--sl-line-2);
+  border-radius: var(--sl-radius-sm);
+  background: var(--sl-panel);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
 }
 .sync-status {
   margin-top: 4px;

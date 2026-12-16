@@ -3,6 +3,7 @@ import { ref } from "vue";
 import type {
   AgentSyncStatus,
   EnvSnippet,
+  SafeguardsRulesStatus,
   SecretStatusView,
   ServerStatus,
   SettingsView,
@@ -23,6 +24,11 @@ export const useSystemStore = defineStore("system", () => {
   const secretStatus = ref<SecretStatusView | null>(null);
   // Claude Code / OpenCode 上下文同步状态（开关 + 目标文件 + 最近一轮结果），设置页展示。
   const agentSyncStatus = ref<AgentSyncStatus | null>(null);
+  // Safeguards 决策器调试服务的端口（null = 未启动）。运行态只存在于后端进程：界面重载 /
+  // 后台释放后重建时从后端拉取，不靠本地状态推断。
+  const judgeDebugPort = ref<number | null>(null);
+  // 内置规则引擎的规则状态(启用中的内置规则数、最近一次加载错误)。运行态只在后端，从后端拉取。
+  const safeguardsRules = ref<SafeguardsRulesStatus | null>(null);
 
   async function refresh() {
     refreshing.value = true;
@@ -80,6 +86,42 @@ export const useSystemStore = defineStore("system", () => {
     await loadSettings();
   }
 
+  async function saveAutoModeSafeguards(mode: string, judge: string, judgeModelId: string | null = null) {
+    await api.setAutoModeSafeguards(mode, judge, judgeModelId);
+    await loadSettings();
+  }
+
+  async function loadJudgeDebug() {
+    judgeDebugPort.value = await api.getJudgeDebugServer();
+  }
+
+  async function startJudgeDebug() {
+    await api.startJudgeDebugServer();
+    await loadJudgeDebug();
+  }
+
+  async function stopJudgeDebug() {
+    await api.stopJudgeDebugServer();
+    await loadJudgeDebug();
+  }
+
+  async function loadSafeguardsRules() {
+    safeguardsRules.value = await api.getSafeguardsRulesStatus();
+  }
+
+  async function reloadSafeguardsRules() {
+    try {
+      await api.reloadSafeguardsRules();
+    } finally {
+      // 失败时规则不变，但 last_error 已更新：无论成败都刷新，常驻错误块才有内容
+      await loadSafeguardsRules().catch(() => {});
+    }
+  }
+
+  async function openCustomSafeguardsRules() {
+    await api.openCustomSafeguardsRules();
+  }
+
   async function saveBackgroundDestroy(enabled: boolean) {
     await api.setBackgroundDestroy(enabled);
     await loadSettings();
@@ -129,6 +171,8 @@ export const useSystemStore = defineStore("system", () => {
     bindError,
     secretStatus,
     agentSyncStatus,
+    judgeDebugPort,
+    safeguardsRules,
     refresh,
     loadSecretStatus,
     grantConsent,
@@ -138,6 +182,13 @@ export const useSystemStore = defineStore("system", () => {
     saveUsageRefreshInterval,
     saveLogLevel,
     saveRequestRecording,
+    saveAutoModeSafeguards,
+    loadJudgeDebug,
+    startJudgeDebug,
+    stopJudgeDebug,
+    loadSafeguardsRules,
+    reloadSafeguardsRules,
+    openCustomSafeguardsRules,
     saveBackgroundDestroy,
     loadAgentSyncStatus,
     saveSyncClaudeContext,

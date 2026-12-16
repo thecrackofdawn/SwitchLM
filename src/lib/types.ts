@@ -189,6 +189,15 @@ export interface SettingsView {
   request_recording: boolean;
   background_destroy: boolean;
   sync_claude_context: boolean;
+  auto_mode_safeguards: 'off' | 'on';
+  safeguards_judge: 'served' | 'builtin' | 'specified';
+  /** SafeguardsJudge::Specified 的判定模型(Model 内部 id);null = 未选。 */
+  safeguards_judge_model_id: string | null;
+  /**
+   * 模型判定(served / specified)是否开放(Rust `SAFEGUARDS_MODEL_JUDGE_ENABLED`)。
+   * false 时只允许 builtin,设置页不显示另两个选项。
+   */
+  safeguards_model_judge_enabled: boolean;
 }
 
 // Mirrors src-tauri `LastRound` (agent_sync.rs).
@@ -205,6 +214,17 @@ export interface AgentSyncStatus {
   opencode_path: string;
   claude_last_round: AgentSyncLastRound | null;
   opencode_last_round: AgentSyncLastRound | null;
+}
+
+// Mirrors src-tauri `SafeguardsRulesStatus` (commands.rs).
+export interface SafeguardsRulesStatus {
+  /** 启用中的内置规则数（0–3，三条内置规则可各自关闭）/ 放行例外数 */
+  rules: number;
+  allow_rules: number;
+  /** 用户规则文件（custom_safeguards_rules.json）是否存在；只改词表、只关内置规则的文件也算 */
+  custom_file: boolean;
+  /** 最近一次加载 / 重载用户规则文件的错误；null = 无。有错误时当前仍按上一份合法规则判定 */
+  last_error: string | null;
 }
 
 // Mirrors src-tauri `SecretStatusView`.

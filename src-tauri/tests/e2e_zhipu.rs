@@ -87,6 +87,7 @@ async fn state() -> AppState {
         last_served_provider: std::sync::Mutex::new(None),
         recorder: std::sync::RwLock::new(None),
         statistics: None,
+        safeguards_rules: switchlm_lib::safeguards_rules::RuleStore::default(),
     })
 }
 
