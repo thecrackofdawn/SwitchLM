@@ -23,14 +23,27 @@ impl Cwd {
     }
 }
 
-/// Windows 形态 → git-bash 形态：`C:\x` / `C:/x` → `/c/x`；非盘符绝对路径 → None。
+/// Windows 形态 → git-bash 形态：`C:\x` / `C:/x` → `/c/x`；`\\` 开头（UNC `\\host\share`、
+/// verbatim `\\?\C:\x` / `\\?\UNC\host\share`、设备命名空间 `\\.\…`）→ 绝对路径；其余 → None。
 /// 第 3 个字节必须是 `/` 或 `\`：Git Bash 里未加引号的 `c:\Users` 实际展开成 `c:Users`，是相对路径。
+/// `\\` 开头一律按绝对处理（P1-3）：真实 git-bash 实测 `\\localhost\c$\x` 是绝对路径
+/// （realpath → `/localhost/c$/x`），当成相对拼进 cwd 会落进信任目录。
 pub(crate) fn win_to_bash(p: &str) -> Option<String> {
+    // verbatim 前缀：`\\?\UNC\host\share` 即 `\\host\share`；`\\?\C:\x` 即 `C:\x`
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+        return Some(format!("//{}", rest.replace('\\', "/")));
+    }
+    if let Some(rest) = p.strip_prefix(r"\\?\") {
+        return win_to_bash(rest);
+    }
     let b = p.as_bytes();
     if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
         let drive = b[0].to_ascii_lowercase() as char;
         let rest = p[2..].replace('\\', "/");
         Some(format!("/{}/{}", drive, rest.trim_start_matches('/')))
+    } else if p.starts_with(r"\\") {
+        // UNC / 设备命名空间：`//host/share/…` 形态（前导 `//` 由 normalize 的段折叠收成 `/`）
+        Some(format!("//{}", p[2..].replace('\\', "/")))
     } else {
         None
     }
@@ -83,7 +96,8 @@ pub(crate) fn cfg_path(s: &str, ctx: &Context) -> String {
 }
 
 /// 信任目录（CC 形态的对象；兼容纯数组形态）。一个条目都没有（没传，或传了空数组）→ live_cwd 兜底；
-/// 有条目解析不了 → None（证不出"在外"就不判，与现状一致）
+/// 单条目解析失败（空串 / 非字符串 / 不可归一）只跳过该条目（P1-6：fail-open 幅度从"整组"收窄到
+/// "单条"）；条目全部失败 → None（证不出"在外"就不判；返回空组会把所有路径都判成"在外"）
 pub(crate) fn trusted_roots(ctx: &Context) -> Option<Vec<String>> {
     let mut entries: Vec<&serde_json::Value> = Vec::new();
     if let Some(td) = ctx.raw.get("trusted_directories") {
@@ -103,8 +117,10 @@ pub(crate) fn trusted_roots(ctx: &Context) -> Option<Vec<String>> {
         return ctx.field("live_cwd").and_then(norm).map(|r| vec![r]);
     }
     let mut roots = Vec::with_capacity(entries.len());
-    for v in entries { roots.push(norm(v.as_str()?)?); }
-    Some(roots)
+    for v in entries {
+        if let Some(r) = v.as_str().and_then(norm) { roots.push(r); }
+    }
+    (!roots.is_empty()).then_some(roots)
 }
 
 #[cfg(test)]
@@ -123,6 +139,25 @@ mod tests {
         assert_eq!(win_to_bash("C:/Users/x").as_deref(), Some("/c/Users/x"));
         assert_eq!(win_to_bash("c:Users"), None, "第 3 个字节必须是 / 或 \\");
         assert_eq!(win_to_bash("c:"), None);
+        // P1-3:`\\` 开头一律是绝对路径(UNC / verbatim / 设备命名空间),不当相对路径
+        assert_eq!(win_to_bash(r"\\localhost\c$\x").as_deref(), Some("//localhost/c$/x"));
+        assert_eq!(win_to_bash(r"\\?\C:\Users\cd").as_deref(), Some("/c/Users/cd"));
+        assert_eq!(win_to_bash(r"\\?\UNC\localhost\c$\x").as_deref(), Some("//localhost/c$/x"));
+        assert_eq!(win_to_bash(r"\\.\PhysicalDrive0").as_deref(), Some("//./PhysicalDrive0"));
+        assert_eq!(win_to_bash(r"\\?\foo").as_deref(), None, "verbatim 后非盘符/UNC:与真实 bash 一致按相对处理");
+    }
+
+    #[test]
+    fn normalize_unc_and_verbatim_are_absolute() {
+        // 段折叠后与真实 git-bash realpath 输出一致(实测 `\\localhost\c$\x` → `/localhost/c$/x`)
+        assert_eq!(normalize(r"\\localhost\c$\TempAudit\x", Some("/w/p"), true).as_deref(),
+            Some("/localhost/c$/tempaudit/x"));
+        assert_eq!(normalize(r"\\?\C:\Temp\x", Some("/w/p"), true).as_deref(), Some("/c/temp/x"));
+        assert_eq!(normalize(r"\\?\UNC\localhost\c$\x", Some("/w/p"), false).as_deref(),
+            Some("/localhost/c$/x"));
+        assert_eq!(normalize(r"\\.\PhysicalDrive0", Some("/w/p"), true).as_deref(), Some("/physicaldrive0"));
+        // 基目录(被拼的一侧)是 UNC 形态同样按绝对处理
+        assert_eq!(normalize("x", Some(r"\\?\C:\Temp"), true).as_deref(), Some("/c/temp/x"));
     }
 
     #[test]
@@ -181,8 +216,13 @@ mod tests {
         // 传了空数组 = 没有条目 → 同样 live_cwd 兜底（与旧实现一致）
         let v = serde_json::json!({"live_cwd": "/w/p", "trusted_directories": []});
         assert_eq!(trusted_roots(&Context::new(&v)), Some(vec!["/w/p".to_string()]));
-        // 有条目解析不了 → 整体 None（与现状一致，spec §11）
+        // P1-6：单条目解析失败只跳过该条目（含非字符串条目），不再把整组信任目录判成 None
         let v = serde_json::json!({"live_cwd": "/w/p", "trusted_directories": ["/x", ""]});
+        assert_eq!(trusted_roots(&Context::new(&v)), Some(vec!["/x".to_string()]));
+        let v = serde_json::json!({"live_cwd": "/w/p", "trusted_directories": ["/x", 5, null]});
+        assert_eq!(trusted_roots(&Context::new(&v)), Some(vec!["/x".to_string()]));
+        // 条目全部失败 → 仍整体 None（证不出"在外"就不判；返回空组会把所有路径都判成"在外"）
+        let v = serde_json::json!({"live_cwd": "/w/p", "trusted_directories": ["", 5]});
         assert_eq!(trusted_roots(&Context::new(&v)), None);
     }
 

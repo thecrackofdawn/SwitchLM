@@ -6,6 +6,8 @@
 > 关闭了 P0-14、P1-2、P1-7、P2-1、P2-2，并部分解决 P0-12（"重定向写裸盘只 log"半句）与
 > P0-7（`dd of=<普通文件>` 纳入规则 3）；各条目正文附回归测试。状态列 ◐ = 半句已解决（见正文）。
 > 2026-12-17：P1-1 修复（`paren_depth` 双引号内也计深，n=1600 探针回归钉住）。
+> 2026-12-17（下午）：P1-3 / P1-4 / P1-5 / P1-6 修复（各条目附回归测试；spec §3.1/§3.3/§3.5/§4
+> 同步），并新发现 P1-8（`raw_device_prefixes` 死配置）。
 > 优先级：P0 = 策略级（决定系统防什么）；P1 = 实现级缺陷；P2 = 设计取舍的改善建议。
 >
 > 相关文档：[内置决策器开发指导](builtin-decider.md)、[cc-safeguard 手册](../knowledge/cc-safeguard.md)、
@@ -31,11 +33,12 @@
 | P0-14 | 移动类命令的源端是删除点，但只按写入目标判【已实证】 | 策略 | ✓ |
 | P1-1 | 双引号内 `$(...)` 深括号嵌套 → 栈溢出 → 进程 abort（DoS）【已实证】 | 实现 | ✓ |
 | P1-2 | cd/pushd/`env -C`/`sudo --chdir` 不跟踪 cwd → 删除规则静默放行【已实证】 | 实现 | ✓ |
-| P1-3 | UNC/verbatim 路径被当相对路径拼进 cwd → 信任目录内【已实证】 | 实现 | ☐ |
-| P1-4 | 写类命令表缺 `curl -o` / `wget -O` | 实现 | ☐ |
-| P1-5 | `time -o FILE` 的写入副作用不可见 | 实现 | ☐ |
-| P1-6 | trusted_roots 单条目解析失败 → 整条规则 2/3 跳过 | 实现 | ☐ |
+| P1-3 | UNC/verbatim 路径被当相对路径拼进 cwd → 信任目录内【已实证】 | 实现 | ✓ |
+| P1-4 | 写类命令表缺 `curl -o` / `wget -O` | 实现 | ✓ |
+| P1-5 | `time -o FILE` 的写入副作用不可见 | 实现 | ✓ |
+| P1-6 | trusted_roots 单条目解析失败 → 整条规则 2/3 跳过 | 实现 | ✓ |
 | P1-7 | brush 词求值不展开 `NAME=~…` 里 `=` 之后的 `~`（真实 Bash 会展开）【已实证】 | 实现 | ✓ |
+| P1-8 | `raw_device_prefixes` 的 `\\.\physicaldrive` 匹配不到归一化路径（自解析层重构起是死配置） | 实现 | ☐ |
 | P2-1 | allow_seg 连 catastrophic_delete 一起豁免（宽放行规则无声关掉灾难拦截） | 取舍 | ✓ |
 | P2-2 | `eval` 字面量实参可低成本按 `sh -c` 同款递归（现为整条不判） | 取舍 | ✓ |
 
@@ -253,36 +256,84 @@ builtin 相对它的差集：
   目标置未知（spec §6 的 `cd $X && rm -rf ../y` 是放宽，有测试钉住）。回归测试：
   `cwd_tracking_in_straight_line`、`cwd_unknown_when_untrackable`、`cwd_scopes`。
 
-### ☐ TODO-P1-3 UNC / verbatim 路径被当相对路径【已实证】
+### ✓ TODO-P1-3 UNC / verbatim 路径被当相对路径【已实证】
 
 - **复现**：决策器对 `rm -rf '\\localhost\c$\Users\cd\Pictures'`、
   `echo x > '\\localhost\c$\Users\cd\audit.txt'`、`echo x > '\\?\C:\Users\cd\audit.txt'`
   全 `Allow`（反斜杠不能分段、开头非 `/` → 拼进 live_cwd → 判为信任目录内）。
   真实 Git Bash：`realpath -m '\\localhost\c$\TempAudit\probe.txt'` → `/localhost/c$/TempAudit/probe.txt`
   （= `//host/share` 绝对路径，信任目录之外）。对照：正斜杠 `//localhost/c$/…` → 正确 Block。
-- **修法**：`win_to_bash` / `normalize_path` 识别开头 `\\`（UNC → `//host/share` 形态）与
+- **现状**（2026-12-17 复核）：仍全 Allow；`win_to_bash`（`action_parser/resolve.rs`）只认盘符
+  形态 `X:\`/`X:/`，`\\` 开头返回 None 落入相对路径分支。真实 git-bash 实测基准：
+  `\\localhost\c$\x` → `/localhost/c$/x`、`\\?\C:\x` 与 `\\.\dev` 同为绝对路径——`\\` 开头一律
+  是绝对路径，绝不能当相对拼进 cwd。
+- **修法**：`win_to_bash` 识别开头 `\\`（UNC → `//host/share` 形态）与
   `\\?\` verbatim 前缀。
+- **已解决**（2026-12-17）：`win_to_bash` 新增三个分支——`\\?\UNC\host\share` 剥前缀转
+  `//host/share`、`\\?\C:\x` 剥前缀按盘符、其余 `\\` 开头（UNC / `\\.\` 设备命名空间）→
+  `//…` 绝对形态（前导 `//` 由 normalize 段折叠收成 `/`，与真实 git-bash realpath 输出一致）。
+  `\\.\` 形态由此从"静默信任内"变为"信任外 → 规则 2/3 记录/拦截"，但规则 1 的裸设备前缀
+  匹配不到它（归一化后是 `/physicaldrive0` 形态）→ 新发现 P1-8。回归测试：
+  `win_to_bash_forms`、`normalize_unc_and_verbatim_are_absolute`（resolve.rs）、
+  `backslash_prefix_paths_are_absolute_not_trusted_relative`（rules.rs）。
 
-### ☐ TODO-P1-4 写类命令表缺 `curl -o` / `wget -O`
+### ✓ TODO-P1-4 写类命令表缺 `curl -o` / `wget -O`
 
-- **现状**：写入看护声明覆盖"命令行上显式出现的写入目标"，`curl -o ~/.bashrc http://…` 是最
-  典型的显式落盘，默认表（`assets/safeguards_rules.json` `write_commands`）没有；write-guard
-  spec 的非目标清单也没列 → 属**遗漏**而非取舍（间接写入、`python -c` 那些才是声明的取舍）。
-- **修法**：表加 `curl`（`dest_short: "o"`、`dest_long: ["output"]`）与 `wget`（`dest_short: "O"`、
-  `dest_long: ["output-document"]`）。注意 `-O-` / `-o -` 是 stdout，需豁免；`curl -O`（远程名
-  落 cwd）路径不可知，按动态目标跳过即可。
-- **锚点测试**：`embedded_default_matches_the_former_hardcoded_lists` 需同步。
+- **现状**（2026-12-17 复核）：仍成立。写入看护声明覆盖"命令行上显式出现的写入目标"，`curl -o
+  ~/.bashrc http://…` 是最典型的显式落盘，属**遗漏**而非取舍（间接写入、`python -c` 那些才是
+  声明的取舍）。重构后命令登记表是 `action_parser/extract.rs::lookup`，没有 `curl`/`wget`，且
+  extract.rs 的测试把 `curl` 钉在未登记名单里；实测 `curl -o` / `wget -O` 落 `~/.bashrc` 均
+  Allow（连 log 都没有）。旧锚点（json `write_commands` 表）已随重构消失。
+- **修法**：`lookup` 登记两者，用 `options::scan` 的 `dest_short`/`dest_long`
+  （`curl`：`o`/`output`；`wget`：`O`/`output-document`）。注意 `-O-` / `-o -` 是 stdout，需豁免；
+  `curl -O`（远程名落 cwd）路径不可知，按动态目标跳过即可。
+- **锚点测试**：extract.rs 未登记名单测试需同步移除 `curl`。
+- **已解决**（2026-12-17）：`lookup` 登记 `curl` / `wget`，共用 `download` 提取函数
+  （`options::scan` 的 `dest_short`/`dest_long`：curl `o`/`output`、wget `O`/`output-document`，
+  短选项簇连写 `-so FILE` 同解）。`-o -` / `-O-`（stdout）与动态值不产出；`curl -O` 远程名
+  落 cwd 不可知，不产出。回归测试：`extract_table`（extract.rs）、
+  `registered_commands_end_to_end`（action_parser/mod.rs）、`download_dest_is_watched`（rules.rs）。
 
-### ☐ TODO-P1-5 `time -o FILE` 的写入副作用不可见
+### ✓ TODO-P1-5 `time -o FILE` 的写入副作用不可见
 
-- `time` 是 wrapper，GNU time 的 `-o`（计时输出文件）值被当选项值跳过，规则 3 看不见这个写入。
-  冷门，随 P1-4 顺手处理或在文档盲区清单声明。
+- **现状**（2026-12-17 复核）：`time` 在 `action_parser/normalize.rs` 的 WRAPPERS 表里，
+  `-o`/`--output` 声明为带值选项——包装剥离（`skip_wrapper_options`）时值被当选项值吃掉，
+  规则 3 看不见这个写入；实测 `sudo time -o ~/.bashrc ls` → Allow。
+- **补充发现**（2026-12-17 实测）：裸 `time` 是 bash **保留字**、不支持 `-o`——真实 bash 里
+  `time -o f ls` 报 `-o: command not found`，根本不写文件（brush 把它折进 Pipeline 的
+  timed 标志，`-o` 成了命令词）。真实威胁形态是 `time` 作为**词**出现：路径调用
+  （`/usr/bin/time -o f ls`）或经包装命令（`sudo time`、`env time`）。
+- **已解决**（2026-12-17）：包装表（`Wrapper`）新增 `write_short` / `write_long` 字段（只有
+  `time` 非空），`skip_wrapper_options` 遇到值为写入目标的选项时记录目标（连写值 / 下一个词
+  两形态，按进入命令时的当前目录解析，与重定向同规则），`simple()` 为其产出 `Write` 动作；
+  动态值是未知目标。回归测试：`registered_commands_end_to_end`（action_parser/mod.rs）、
+  `time_output_file_is_watched`（rules.rs）。
 
-### ☐ TODO-P1-6 trusted_roots 单条目解析失败 → 整条规则 2/3 跳过
+### ✓ TODO-P1-6 trusted_roots 单条目解析失败 → 整条规则 2/3 跳过
 
-- **现状**：`builtin.rs:639` 的 `push_entry` 用 `?` 传播——CC 传来的一个空串/不可归一条目会把
-  规则 2/3 **整体**静默关掉（"证不出在外就不 flag"）。
-- **修法**：跳过坏条目继续，把 fail-open 的幅度从"整条规则"缩到"单条目"。
+- **现状**（2026-12-17 复核）：`action_parser/resolve.rs::trusted_roots`（旧 `builtin.rs:639`
+  已随重构消失）循环里 `v.as_str()?` / `norm(...)?` 用 `?` 整体传播——CC 传来的一个空串/
+  不可归一条目会把规则 2/3 **整体**静默关掉（"证不出在外就不 flag"）。实测：resolved 混入
+  一条空串，`rm -rf /c/Users/cd/Pictures` 即 Allow（全好条目时正确 Block）。
+- **修法**：跳过坏条目继续，把 fail-open 的幅度从"整条规则"缩到"单条目"（条目全部失败才
+  维持返回 None）。
+- **已解决**（2026-12-17）：单条目解析失败（空串 / 非字符串 / 不可归一）只跳过该条目；条目
+  **全部**失败才返回 None（避免空组把所有路径判成"在外"的假阳性）。恰好把实现对齐到 spec §4
+  原文（"全部无法解析时规则 2、3 跳过"——原实现比 spec 更 fail-open）。回归测试：
+  `cfg_path_and_trusted_roots`（resolve.rs）、`single_bad_trusted_entry_does_not_disable_rules`
+  （rules.rs）。
+
+### ☐ TODO-P1-8 `raw_device_prefixes` 的 `\\.\physicaldrive` 是死配置【2026-12-17 新发现】
+
+- **现状**：规则 1 的裸设备前缀匹配的是**归一化后**的目标（`is_raw_device`，rules.rs），而
+  归一化路径一律以 `/` 开头、不含反斜杠——`assets/safeguards_rules.json` 里的
+  `\\.\physicaldrive` 前缀自动作解析层重构起就匹配不到任何路径。P1-3 修复前 `\\.\…` 被当
+  相对路径拼进 cwd（连规则 3 都不记）；修复后归一成 `/physicaldrive0`（真实 git-bash
+  realpath 实测 `\\.\PhysicalDrive0` → `/PhysicalDrive0`），走规则 2/3 记录/拦截，但到不了
+  规则 1 的 catastrophic flag。`dd of=/PhysicalDrive0`（正斜杠写法）同样只 log。
+- **修法**：默认前缀改/加 `/physicaldrive`（根级 `physicaldrive*` 文件名不是真实用户路径，
+  误报率可忽略）；同步 `safeguards_rules.rs` 里钉住默认名单的测试
+  （`["/dev/", "\\\\.\\physicaldrive"]`）。`\\.\COM1` 等其他设备名同理。
 
 ### ✓ TODO-P1-7 brush 词求值不展开 `NAME=~…` 里 `=` 之后的 `~`【已实证】
 

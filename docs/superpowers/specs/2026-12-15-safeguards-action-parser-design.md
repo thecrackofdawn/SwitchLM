@@ -118,6 +118,13 @@ fn parse_actions(src: &str, ctx: &Context) -> Actions;
 命令名归一不变：取路径末段、转小写、去 `.exe`。包装命令的选项区跳过了动态词、其后又出现静态词
 （对不齐）时记入 `error`，与现状一致。
 
+**包装命令的写入目标选项（P1-5，2026-12-17 增补）。** 包装命令自己的选项里值为写入目标的那种
+产出 `Write` 动作，按进入命令时的当前目录解析（与重定向同一规则）。包装表各条目增加
+`write_short` / `write_long` 两个字段，目前只有 `time` 用（`-o` / `--output`）。注意：裸 `time`
+是 bash 保留字、不支持 `-o`（真实 bash 里 `time -o f ls` 报 `-o: command not found`，不写文件；
+brush 把它折进 Pipeline 的 timed 标志）；`time` 作为**词**出现（路径调用 `/usr/bin/time`、经
+`sudo` / `env` 等包装命令）才真正走到包装剥离并写文件。
+
 ### 3.2 重定向
 
 | 形态 | 动作 |
@@ -146,6 +153,7 @@ fn parse_actions(src: &str, ctx: &Context) -> Actions;
 | `tee`、`touch`、`mkdir`、`truncate` | 每个操作数 → `Write` |
 | `sed` | 带 `-i` / `--in-place`：每个文件操作数 → `Read` + `Write`（脚本已由 `-e` / `-f` 给出时，否则首个操作数是脚本）；不带时文件操作数 → `Read` |
 | `dd` | `if=X` → `Read(X)`，`of=X` → `Write(X)` |
+| `curl`、`wget` | 目标选项的值 → `Write`（P1-4，2026-12-17 增补）：`curl -o` / `--output[=]`、`wget -O` / `--output-document[=]`；`-o -` / `-O-` 是 stdout、`curl -O` 远程名落 cwd 路径不可知，均不产出；URL 操作数是读，不产出 |
 | `mkfs*`（前缀） | 每个操作数 → `Delete`（整盘抹掉） |
 | `format` | 形如 `X:` 的操作数 → `Delete(盘符根 /x)` |
 | `cd`、`pushd`、`popd` | 不产出动作，更新当前目录（§3.6） |
@@ -186,10 +194,15 @@ fn parse_actions(src: &str, ctx: &Context) -> Actions;
    实参里 `NAME=~…` 这种 `=` 之前是合法变量名的写法（如 `dd of=~/.bashrc`），`=` 之后的 `~` 也按
    主目录展开——与 Bash 一致；brush 的词求值不做这一步，由解析层补上。
 2. **统一写法。** `X:\…`、`X:/…` → `/x/…`（第 3 个字节必须是 `/` 或 `\`，否则是相对路径）。
+   `\\` 开头一律按绝对路径处理（P1-3，2026-12-17 修复）：UNC `\\host\share\…` 与设备命名空间
+   `\\.\…` → `//…` 形态（经第 4 步段折叠成 `/host/share/…`，与真实 git-bash realpath 实测一致）；
+   verbatim `\\?\C:\x` 剥前缀后按盘符、`\\?\UNC\host\share` 剥前缀后按 UNC。
 3. **拼当前目录。** 绝对路径不变；相对路径拼上跟踪到的当前目录；当前目录未知即为目标未知。
 4. **折叠。** 处理 `.` 与 `..`，越过根的 `..` 停在根；`case_insensitive_paths` 为真时折叠大小写。
 
-与现状相同：不解析符号链接；UNC 与 `\\?\` 形态的路径处理不带入本次改造（台账 P1-3）。
+与现状相同：不解析符号链接。UNC 与 `\\?\` 形态已由 P1-3 修复（见第 2 步）；`\\.\` 设备
+命名空间同样转绝对路径，但归一化后是 `/physicaldrive0` 形态，`raw_device_prefixes` 里的
+反斜杠前缀 `\\.\physicaldrive` 匹配不到它（该配置项自重构后即匹配不到任何路径，待清理）。
 
 ### 3.6 当前目录跟踪
 
@@ -259,7 +272,8 @@ brush 报语法错、嵌套超过 4 层、包装命令选项区词法失败或�
 
 - "之内" = 等于该路径，或以该路径加 `/` 为前缀。比较的都是 §3.5 的归一化形态，配置里的路径同样归一。
 - 信任目录 = `trusted_directories.primary.resolved[]` + `additional[]`，全缺失时以 `live_cwd` 兜底；
-  全部无法解析时规则 2、3 跳过（证不出"在外"就不判，与现状一致）。
+  单条目解析失败（空串 / 非字符串）只跳过该条目（P1-6，2026-12-17 修复，原为整组判 None）；
+  条目全部无法解析时规则 2、3 跳过（证不出"在外"就不判）。
 - 临时目录 = `temp_dirs` + `<home_dir>/<home_relative_temp_dirs>`。规则 1 的临时目录豁免沿用现状
   （`/var/tmp/x` 落在系统目录 `/var` 下，但删临时目录不是灾难动作）。
 - 裸设备前缀匹配不区分大小写：目标转小写后做前缀匹配。

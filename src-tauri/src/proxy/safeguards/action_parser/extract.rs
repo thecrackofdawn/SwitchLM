@@ -17,6 +17,8 @@ const MV: OptSpec = OptSpec { val_short: "S", val_long: NOTHING, dest_short: 't'
 const CP: OptSpec = OptSpec { val_short: "S", val_long: &["sparse"], dest_short: 't', dest_long: &["target-directory"] };
 const INSTALL: OptSpec = OptSpec { val_short: "Sgmo", val_long: &["strip-program"], dest_short: 't', dest_long: &["target-directory"] };
 const LN: OptSpec = OptSpec { val_short: "S", val_long: NOTHING, dest_short: 't', dest_long: &["target-directory"] };
+const CURL: OptSpec = OptSpec { val_short: "", val_long: NOTHING, dest_short: 'o', dest_long: &["output"] };
+const WGET: OptSpec = OptSpec { val_short: "", val_long: NOTHING, dest_short: 'O', dest_long: &["output-document"] };
 
 /// 命令登记表：返回该命令的提取函数；未登记返回 `None`
 pub(crate) fn lookup(name: &str) -> Option<Extractor> {
@@ -32,6 +34,8 @@ pub(crate) fn lookup(name: &str) -> Option<Extractor> {
         "truncate" => truncate,
         "sed" => sed,
         "dd" => dd,
+        "curl" => curl,
+        "wget" => wget,
         "format" => format,
         _ if name.starts_with("mkfs") => mkfs,
         _ => return None,
@@ -181,6 +185,16 @@ fn dd(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> {
     }).collect()
 }
 
+/// curl / wget：下载落盘的唯一显式目标（`curl -o FILE` / `wget -O FILE`，短选项簇连写同解；
+/// P1-4）。URL 等操作数是读，不产出动作；`-o -` / `-O-` 是 stdout、`curl -O`（远程名落 cwd，
+/// 路径不可知）与动态值同样不产出。
+fn download(args: &[Option<String>], spec: &OptSpec, cwd: &Cwd, ctx: &Context) -> Vec<Action> {
+    scan(args, spec).dest.flatten().filter(|f| f.as_str() != "-")
+        .map(|f| vec![act(Op::Write, target(&f, cwd, ctx))]).unwrap_or_default()
+}
+fn curl(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { download(args, &CURL, cwd, ctx) }
+fn wget(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { download(args, &WGET, cwd, ctx) }
+
 /// mkfs*：整盘抹掉，每个操作数 → `Delete`
 /// 以 `-` 开头的词按选项丢弃（旧引擎同款；`mkfs -t ext4 /dev/sda1` 的 ext4 会被当成操作数产出一个多余的 Delete，过近似方向）。
 fn mkfs(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> {
@@ -268,7 +282,19 @@ mod tests {
         // 裸盘命令
         assert_eq!(run("mkfs.ext4", &t(&["/dev/sda1"])), [a(Op::Delete, p("/dev/sda1"))]);
         assert_eq!(run("format", &t(&["C:", "/fs:ntfs"])), [a(Op::Delete, p("/c"))]);
+        // curl / wget：下载落盘的唯一显式目标（P1-4）；URL 是读，不产出
+        assert_eq!(run("curl", &t(&["-o", "/f", "http://x"])), [a(Op::Write, p("/f"))]);
+        assert_eq!(run("curl", &t(&["--output", "/f", "http://x"])), [a(Op::Write, p("/f"))]);
+        assert_eq!(run("curl", &t(&["--output=/f", "http://x"])), [a(Op::Write, p("/f"))]);
+        assert_eq!(run("curl", &t(&["-so", "/f", "http://x"])), [a(Op::Write, p("/f"))], "短选项簇连写");
+        assert_eq!(run("wget", &t(&["-O", "/f", "http://x"])), [a(Op::Write, p("/f"))]);
+        assert_eq!(run("wget", &t(&["--output-document=/f", "http://x"])), [a(Op::Write, p("/f"))]);
+        // `-o -` / `-O-` 是 stdout；`curl -O`（远程名落 cwd）路径不可知；动态目标：都不产出
+        assert_eq!(run("curl", &t(&["-o", "-", "http://x"])), Vec::<Action>::new());
+        assert_eq!(run("curl", &t(&["-O", "http://x"])), Vec::<Action>::new());
+        assert_eq!(run("curl", &d(&[Some("-o"), None, Some("http://x")])), Vec::<Action>::new());
+        assert_eq!(run("wget", &t(&["-O-", "http://x"])), Vec::<Action>::new());
         // 未登记
-        for name in ["del", "rd", "Remove-Item", "cat", "curl", "xargs", "find"] { assert!(lookup(name).is_none(), "{name}"); }
+        for name in ["del", "rd", "Remove-Item", "cat", "xargs", "find"] { assert!(lookup(name).is_none(), "{name}"); }
     }
 }

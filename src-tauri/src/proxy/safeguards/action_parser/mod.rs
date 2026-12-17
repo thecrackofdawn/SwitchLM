@@ -304,6 +304,8 @@ impl Visitor for Parser<'_> {
         let redirect_cwd = self.cwd.clone();
         for w in writes { self.redirect(Op::Write, &w.value, &redirect_cwd); }
         for w in reads { self.redirect(Op::Read, &w.value, &redirect_cwd); }
+        // 包装命令自身的写入目标选项（`time -o FILE`，P1-5）：同样按进入命令时的目录解析
+        for t in stripped.writes { self.push(Op::Write, t); }
         if !stripped.remaining.is_empty() && self.command(stripped.remaining, heredocs, depth, &mut cwd).is_err() {
             self.fail();
         }
@@ -489,5 +491,28 @@ mod tests {
         for c in ["del /s /q dist", "cat ~/.x", "find . -name '*.log' -delete", ""] {
             assert_eq!(acts(c), none(), "{c}");
         }
+        // curl / wget：下载落盘的唯一显式目标进入写入看护（P1-4）；URL 是读，不产出
+        assert_eq!(acts("curl -o ~/.bashrc http://x"), [w("/c/users/cd/.bashrc".into())]);
+        assert_eq!(acts("wget -O ~/a http://x"), [w("/c/users/cd/a".into())]);
+        assert_eq!(acts("curl -o out.txt http://x"), [w(format!("{P}/out.txt"))]);
+        assert_eq!(acts("curl -so ~/.a http://x"), [w("/c/users/cd/.a".into())], "短选项簇连写");
+        // stdout（`-o -` / `-O-`）、远程名落 cwd（`curl -O`）、动态目标：不产出
+        for c in ["curl -o - http://x", "curl -O http://x", "wget -O- http://x", "curl -o $X http://x"] {
+            assert_eq!(acts(c), none(), "{c}");
+        }
+        // time 的 -o / --output 是 GNU time 的计时输出文件，进入写入看护（P1-5）。
+        // 裸 `time` 是 bash 保留字、不支持 -o（真实 bash 里 `time -o f ls` 报 "-o: command not found"，
+        // 不写文件）；`time` 作为词出现（路径调用 / 经包装命令）才是真实写文件的入口
+        assert_eq!(acts("/usr/bin/time -o ~/a ls"), [w("/c/users/cd/a".into())]);
+        assert_eq!(acts("sudo time -o ~/a ls"), [w("/c/users/cd/a".into())]);
+        assert_eq!(acts("env time --output ~/a ls"), [w("/c/users/cd/a".into())]);
+        assert_eq!(acts("sudo time --output=/abs/a ls"), [w("/abs/a".into())]);
+        assert_eq!(acts("sudo time -oa ls"), [w(format!("{P}/a"))], "短选项簇连写");
+        assert_eq!(acts("sudo time -o $X ls"), [u(Op::Write)], "动态值是未知目标");
+        assert_eq!(acts("sudo time -o /abs/a rm -rf y"), [w("/abs/a".into()), d(&format!("{P}/y"))]);
+        // 裸 `time` 保留字：brush 把它折进 Pipeline 的 timed 标志，`-o` 之后是命令词，没有写入
+        assert_eq!(acts("time -o ~/a ls"), none());
+        // 没有写目标选项的 time 只是普通包装命令
+        assert_eq!(acts("sudo time ls"), none());
     }
 }

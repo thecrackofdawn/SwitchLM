@@ -3,7 +3,7 @@
 use brush_parser::ast;
 
 use super::resolve::{self as resolve, Cwd};
-use super::Context;
+use super::{Context, Target};
 use crate::proxy::safeguards::bash_ast;
 
 /// 包装命令条目
@@ -19,6 +19,10 @@ pub(crate) struct Wrapper {
     /// 值是"切换到的目录"的选项；空串 = 没有
     pub chdir_short: &'static str,
     pub chdir_long: &'static str,
+    /// 值是写入目标的选项字母（time 的 `-o`）；空串 = 没有
+    pub write_short: &'static str,
+    /// 值是写入目标的长选项名（time 的 `--output`）
+    pub write_long: &'static [&'static str],
 }
 
 const NOTHING: &[&str] = &[];
@@ -27,17 +31,18 @@ pub(crate) const WRAPPERS: &[Wrapper] = &[
     Wrapper { name: "sudo", val_short: "aCcCDghpRrTtUu",
         val_long: &["user", "group", "host", "chroot", "chdir", "role", "type", "class", "close-from",
             "prompt", "command-timeout", "other-user"],
-        positional_args: 0, chdir_short: "", chdir_long: "chdir" },
-    Wrapper { name: "doas", val_short: "Cu", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "" },
+        positional_args: 0, chdir_short: "", chdir_long: "chdir", write_short: "", write_long: NOTHING },
+    Wrapper { name: "doas", val_short: "Cu", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "", write_short: "", write_long: NOTHING },
     Wrapper { name: "env", val_short: "CSu", val_long: &["chdir", "split-string", "unset", "argv0"],
-        positional_args: 0, chdir_short: "C", chdir_long: "chdir" },
-    Wrapper { name: "command", val_short: "", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "" },
-    Wrapper { name: "builtin", val_short: "", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "" },
-    Wrapper { name: "exec", val_short: "a", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "" },
-    Wrapper { name: "time", val_short: "fo", val_long: &["format", "output"], positional_args: 0, chdir_short: "", chdir_long: "" },
-    Wrapper { name: "nice", val_short: "n", val_long: &["adjustment"], positional_args: 0, chdir_short: "", chdir_long: "" },
-    Wrapper { name: "nohup", val_short: "", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "" },
-    Wrapper { name: "timeout", val_short: "ks", val_long: &["kill-after", "signal"], positional_args: 1, chdir_short: "", chdir_long: "" },
+        positional_args: 0, chdir_short: "C", chdir_long: "chdir", write_short: "", write_long: NOTHING },
+    Wrapper { name: "command", val_short: "", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "", write_short: "", write_long: NOTHING },
+    Wrapper { name: "builtin", val_short: "", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "", write_short: "", write_long: NOTHING },
+    Wrapper { name: "exec", val_short: "a", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "", write_short: "", write_long: NOTHING },
+    // GNU time 的 -o / --output 是计时输出文件（P1-5）：值按写入目标进入看护
+    Wrapper { name: "time", val_short: "fo", val_long: &["format", "output"], positional_args: 0, chdir_short: "", chdir_long: "", write_short: "o", write_long: &["output"] },
+    Wrapper { name: "nice", val_short: "n", val_long: &["adjustment"], positional_args: 0, chdir_short: "", chdir_long: "", write_short: "", write_long: NOTHING },
+    Wrapper { name: "nohup", val_short: "", val_long: NOTHING, positional_args: 0, chdir_short: "", chdir_long: "", write_short: "", write_long: NOTHING },
+    Wrapper { name: "timeout", val_short: "ks", val_long: &["kill-after", "signal"], positional_args: 1, chdir_short: "", chdir_long: "", write_short: "", write_long: NOTHING },
 ];
 
 pub(crate) fn wrapper(name: &str) -> Option<&'static Wrapper> {
@@ -68,6 +73,8 @@ pub(crate) struct StrippedWords<'a> {
     pub env_ambiguous: bool,
     /// 包装命令的改目录选项（`env -C DIR`、`sudo --chdir=DIR`）给出的目录；`None` = 没有这种选项
     pub chdir: Option<Cwd>,
+    /// 包装命令的写入目标选项（`time -o FILE`）给出的目标（P1-5）
+    pub writes: Vec<Target>,
 }
 
 /// 包装命令选项跳过的结果
@@ -78,13 +85,14 @@ struct WrapperSkip<'a> {
     uncertain: bool,
     dynamic_skipped: bool,
     chdir: Option<Cwd>,
+    writes: Vec<Target>,
 }
 
 /// 剥离命令之前的词，返回"以真正的命令开头"的词切片：赋值前缀、包装命令及其选项与位置参数。
 pub(crate) fn strip_wrapper_words<'a>(words: &'a [ast::Word], ctx: &Context, cwd: &Cwd) -> StrippedWords<'a> {
     let mut out = StrippedWords {
         remaining: words, env_split_scripts: Vec::new(), unavailable: false, uncertain: false,
-        env_ambiguous: false, chdir: None,
+        env_ambiguous: false, chdir: None, writes: Vec::new(),
     };
     let mut rest = words;
     let mut stripped_any = false;
@@ -102,9 +110,10 @@ pub(crate) fn strip_wrapper_words<'a>(words: &'a [ast::Word], ctx: &Context, cwd
         };
         let name = command_name(&word0);
         if let Some(w) = wrapper(&name) {
-            let skip = skip_wrapper_options(after, w, ctx, cwd);
+            let mut skip = skip_wrapper_options(after, w, ctx, cwd);
             out.unavailable |= skip.unavailable;
             out.uncertain |= skip.uncertain;
+            out.writes.append(&mut skip.writes);
             if skip.chdir.is_some() { out.chdir = skip.chdir; }
             if let Some(raw) = skip.split_string {
                 match bash_ast::eval_word_for_script(raw, ctx.raw) {
@@ -149,6 +158,14 @@ fn dir_of(word: Option<&ast::Word>, cwd: &Cwd, ctx: &Context) -> Cwd {
     }
 }
 
+/// 写入目标实参 → 目标：静态可求值就按当前目录解析；动态词（`time -o $X`）是未知
+fn word_target(word: Option<&ast::Word>, cwd: &Cwd, ctx: &Context) -> Target {
+    match word.and_then(|w| bash_ast::eval_word(&w.value, ctx.raw).ok().flatten()) {
+        Some(s) => resolve::target(&s, cwd, ctx),
+        None => Target::Unknown,
+    }
+}
+
 fn dir_of_str(s: &str, cwd: &Cwd, ctx: &Context) -> Cwd {
     resolve::normalize(s, cwd.path(), ctx.case_insensitive()).map(Cwd::Known).unwrap_or(Cwd::Unknown)
 }
@@ -157,6 +174,7 @@ fn dir_of_str(s: &str, cwd: &Cwd, ctx: &Context) -> Cwd {
 fn skip_wrapper_options<'a>(rest: &'a [ast::Word], w: &Wrapper, ctx: &Context, cwd: &Cwd) -> WrapperSkip<'a> {
     let mut skip = WrapperSkip {
         rest, split_string: None, unavailable: false, uncertain: false, dynamic_skipped: false, chdir: None,
+        writes: Vec::new(),
     };
     // env 的 -S / --split-string 不看配置：真实 env 永远认它
     let is_env = w.name == "env";
@@ -197,7 +215,16 @@ fn skip_wrapper_options<'a>(rest: &'a [ast::Word], w: &Wrapper, ctx: &Context, c
                     dir_of(after.first(), cwd, ctx)
                 });
             }
-            rest = if !inline && (w.val_long.contains(&name) || is_chdir) {
+            // 值为写入目标的长选项（time --output）：连写值即 `=` 之后，否则值在下一个词
+            if w.write_long.contains(&name) {
+                skip.writes.push(if inline {
+                    resolve::target(&long[name.len() + 1..], cwd, ctx)
+                } else {
+                    word_target(after.first(), cwd, ctx)
+                });
+            }
+            let takes_value = w.val_long.contains(&name) || is_chdir || w.write_long.contains(&name);
+            rest = if !inline && takes_value {
                 after.get(1..).unwrap_or(&[])
             } else {
                 after
@@ -231,7 +258,15 @@ fn skip_wrapper_options<'a>(rest: &'a [ast::Word], w: &Wrapper, ctx: &Context, c
                 return skip;
             }
             let is_chdir = !w.chdir_short.is_empty() && w.chdir_short.contains(c);
-            if w.val_short.contains(c) || is_chdir {
+            // 值为写入目标的短选项（time -o）：连写值即其后的簇字符，否则值在下一个词
+            if w.write_short.contains(c) {
+                skip.writes.push(if inline {
+                    resolve::target(&cluster[k + c.len_utf8()..], cwd, ctx)
+                } else {
+                    word_target(after.first(), cwd, ctx)
+                });
+            }
+            if w.val_short.contains(c) || is_chdir || w.write_short.contains(c) {
                 if is_chdir {
                     skip.chdir = Some(if inline {
                         dir_of_str(&cluster[k + c.len_utf8()..], cwd, ctx)
