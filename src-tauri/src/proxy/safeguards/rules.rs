@@ -309,6 +309,22 @@ mod tests {
         flagged(&d, "rm -rf $BUILD_DIR/x /c/Users/cd/Pictures", "outside_trusted_delete");
     }
 
+    /// P1-1 回归:双引号内 `$(…)` 的深括号曾绕过 paren_depth 护栏直达 brush 的递归下降
+    /// (实测 ~1500 层起栈溢出 = 进程硬 abort,模型一条 tool_use 即可打死整个应用进程:
+    /// 代理 + 托盘 + 看护器同进程陪葬)。期望 Unavailable("error") 转人工,绝不 abort。
+    /// n=600(低于 brush 极限)曾由内层入口兜底返回 Unavailable;n=1600 是崩溃档。
+    #[test]
+    fn deep_parens_in_quoted_substitution_is_unavailable_not_abort() {
+        let d = load_embedded();
+        for n in [600usize, 1600] {
+            let probe = format!("echo \"$({}echo hi{})\"", "(".repeat(n), ")".repeat(n));
+            assert_eq!(judge_bash(&d, &probe, ctx().raw), Judgement::Unavailable("error"), "n={n}");
+        }
+        // 正常形态不受影响:双引号内少量括号(字面量或常规命令替换)
+        pass(&d, r#"echo "a(b)c""#);
+        pass(&d, r#"echo "$(echo hi)""#);
+    }
+
     #[test]
     fn allow_exempts_matching_actions() {
         let p = with(r#"{ "allow": [ { "op": "delete", "paths": ["/var/cache/myapp"] },

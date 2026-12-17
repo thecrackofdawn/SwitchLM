@@ -5,6 +5,7 @@
 > 2026-12-16：`2026-12-15-safeguards-action-parser-design.md`（动作解析层重构，实施计划 12/12 任务完成）
 > 关闭了 P0-14、P1-2、P1-7、P2-1、P2-2，并部分解决 P0-12（"重定向写裸盘只 log"半句）与
 > P0-7（`dd of=<普通文件>` 纳入规则 3）；各条目正文附回归测试。状态列 ◐ = 半句已解决（见正文）。
+> 2026-12-17：P1-1 修复（`paren_depth` 双引号内也计深，n=1600 探针回归钉住）。
 > 优先级：P0 = 策略级（决定系统防什么）；P1 = 实现级缺陷；P2 = 设计取舍的改善建议。
 >
 > 相关文档：[内置决策器开发指导](builtin-decider.md)、[cc-safeguard 手册](../knowledge/cc-safeguard.md)、
@@ -28,7 +29,7 @@
 | P0-12 | 系统状态命令无覆盖；重定向写裸盘只 log（与 `dd of=/dev/sda` 的 flag 不一致） | 策略 | ◐ |
 | P0-13 | 看护机制自身的策略文件可被被看护方改写（规则外置带来的自保护缺口）【已实证】 | 策略 | ☐ |
 | P0-14 | 移动类命令的源端是删除点，但只按写入目标判【已实证】 | 策略 | ✓ |
-| P1-1 | 双引号内 `$(...)` 深括号嵌套 → 栈溢出 → 进程 abort（DoS）【已实证】 | 实现 | ☐ |
+| P1-1 | 双引号内 `$(...)` 深括号嵌套 → 栈溢出 → 进程 abort（DoS）【已实证】 | 实现 | ✓ |
 | P1-2 | cd/pushd/`env -C`/`sudo --chdir` 不跟踪 cwd → 删除规则静默放行【已实证】 | 实现 | ✓ |
 | P1-3 | UNC/verbatim 路径被当相对路径拼进 cwd → 信任目录内【已实证】 | 实现 | ☐ |
 | P1-4 | 写类命令表缺 `curl -o` / `wget -O` | 实现 | ☐ |
@@ -216,7 +217,7 @@ builtin 相对它的差集：
 
 ## P1 实现级（已实证 / 已核对）
 
-### ☐ TODO-P1-1 双引号内 `$(...)` 深括号嵌套 → 栈溢出 → 进程 abort（DoS）【已实证】
+### ✓ TODO-P1-1 双引号内 `$(...)` 深括号嵌套 → 栈溢出 → 进程 abort（DoS）【已实证】
 
 - **复现**（探针实测）：`format!("echo \"$({}echo hi{})\"", "(".repeat(n), ")".repeat(n))`——
   n=600 → `Unavailable("error")`，n=1600 → `thread … has overflowed its stack`（测试进程 abort）。
@@ -226,6 +227,12 @@ builtin 相对它的差集：
 - **违反**：`bash_ast.rs:16` 自声明不变量"栈溢出绝不能发生在判定热路径上"。
 - **修法**：双引号状态也计数 `(`/`)`——过度计数只产生 fail-closed 的 `Unavailable`，不会放行；
   把 n=1600 探针加为回归测试（期望 `Unavailable`，绝不允许 abort）。
+- **已解决**（2026-12-17）：`paren_depth`（`bash_ast.rs`）在双引号状态同样计数 `(`/`)`，单引号
+  （纯字面量）维持不计；`parse_bash` 入口与 walk 的 4 个内层入口共用该函数，一次全覆盖。
+  回归测试：`deep_parens_in_quoted_substitution_is_unavailable_not_abort`（rules.rs，n=600 与
+  n=1600 两档，修复前 n=1600 实测 `STATUS_STACK_OVERFLOW` 硬 abort）、
+  `pathological_paren_nesting_is_rejected_not_overflowed`（bash_ast.rs，护栏上限触发档 +
+  单引号字面量 / 少量双引号括号不受影响）。
 
 ### ✓ TODO-P1-2 cd / pushd / `env -C` / `sudo --chdir` 不跟踪工作目录【已实证】
 

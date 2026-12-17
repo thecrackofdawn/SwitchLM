@@ -7,15 +7,18 @@ use serde_json::Value;
 /// 命令替换与 shell -c / env -S 嵌套递归的最大深度；超深返回 Judgement::Unavailable("error")。
 pub(crate) const MAX_RECURSION_DEPTH: usize = 4;
 
-/// 防御性解析上限:单个解析单元里引号外 `(` 的最大嵌套深度。brush-parser 是递归下降解析器,
-/// 超深嵌套(实测约 1500 层起)会栈溢出——栈溢出 = 进程 abort,绝不能发生在判定热路径上;
-/// 真实命令的括号嵌套深度是个位数。超过上限按"无法解析"处理(Err / Unavailable),对原始
-/// 输入零改写。上限每个解析层级独立生效:藏进 `$(…)` 里的深括号在内层 parse_bash 时同样被拦。
+/// 防御性解析上限:单个解析单元里 `(` 的最大嵌套深度(单引号内的字面括号除外;双引号内也计,
+/// 见 `paren_depth`)。brush-parser 是递归下降解析器,超深嵌套(实测约 1500 层起)会栈溢出——
+/// 栈溢出 = 进程 abort,绝不能发生在判定热路径上;真实命令的括号嵌套深度是个位数。超过上限
+/// 按"无法解析"处理(Err / Unavailable),对原始输入零改写。上限每个解析层级独立生效:藏进
+/// `$(…)` 里的深括号在外层与内层 parse_bash 时同样被拦。
 pub(crate) const MAX_PAREN_DEPTH: usize = 512;
 
 /// 引号感知地统计 `s` 里 `(` 的最大嵌套深度(子 shell / `$(…)` / 算术 `((` 都由 `(` 字符贡献;
-/// 引号内的括号是字面量,不计)。扫描器可能与 Bash 的引号状态有出入,但分歧只会导致两种结果:
-/// 真实语法错(brush 照样 Err)或误报 Unavailable,都不会放行。
+/// 单引号内是字面量不计,双引号内**计数**:双引号里的 `$(…)`/`$((…))` 是真实执行的命令替换,
+/// brush 会为它递归下降,藏进双引号的深括号同样打穿解析栈(P1-1)。双引号内的裸字面括号因此被
+/// 过度计数——扫描器可能与 Bash 的引号状态有出入,但分歧只会导致两种结果:真实语法错
+/// (brush 照样 Err)或误报 Unavailable,都不会放行。
 fn paren_depth(s: &str) -> usize {
     let (mut depth, mut max) = (0usize, 0usize);
     let mut quote: Option<char> = None;
@@ -26,7 +29,10 @@ fn paren_depth(s: &str) -> usize {
                 if c == '\'' { quote = None; }
             }
             Some('"') => {
-                if c == '\\' { chars.next(); } else if c == '"' { quote = None; }
+                if c == '\\' { chars.next(); }
+                else if c == '"' { quote = None; }
+                else if c == '(' { depth += 1; max = max.max(depth); }
+                else if c == ')' { depth = depth.saturating_sub(1); }
             }
             Some(_) => {}
             None => {
@@ -1117,16 +1123,25 @@ mod tests {
     }
 
     /// 超深括号嵌套会让 brush 的递归下降栈溢出(= 进程 abort,实测 ~1500 层起):
-    /// 解析入口按 MAX_PAREN_DEPTH 拒绝,引号里的括号是字面量不计。
+    /// 解析入口按 MAX_PAREN_DEPTH 拒绝。单引号内括号是字面量不计;双引号内的 `$(…)` 是真实
+    /// 执行的命令替换、brush 会递归下降进去,同样计深(P1-1)。
     #[test]
     fn pathological_paren_nesting_is_rejected_not_overflowed() {
         let deep = format!("{}echo hi{}", "(".repeat(MAX_PAREN_DEPTH + 1), ")".repeat(MAX_PAREN_DEPTH + 1));
         assert!(parse_bash(&deep).is_err());
         let ok = format!("{}echo hi{}", "(".repeat(MAX_PAREN_DEPTH - 1), ")".repeat(MAX_PAREN_DEPTH - 1));
         assert!(parse_bash(&ok).is_ok());
-        // 引号里的括号不计深度
+        // 单引号里的括号不计深度(纯字面量,brush 不会为它们递归)
         let quoted = format!("echo '{}'", "(".repeat(MAX_PAREN_DEPTH + 1));
         assert!(parse_bash(&quoted).is_ok());
+        // 双引号内 $(…) 的深括号同样要拦:藏进 "$(((…)))" 的深括号曾绕过护栏直达 brush
+        // 递归下降(栈溢出 abort,P1-1);brush 自身极限 ~1500 层,此处用护栏上限即触发
+        let dq = format!("echo \"$({}echo hi{})\"",
+            "(".repeat(MAX_PAREN_DEPTH + 1), ")".repeat(MAX_PAREN_DEPTH + 1));
+        assert!(parse_bash(&dq).is_err());
+        // 双引号内少量括号(字面量或常规命令替换)照常放行
+        assert!(parse_bash(r#"echo "a(b)c""#).is_ok());
+        assert!(parse_bash(r#"echo "$(echo hi)""#).is_ok());
         // walk 内部的词级 / 参数展开 / heredoc / 算术解析入口同样按 MAX_PAREN_DEPTH 设防
         // (防御纵深:本扫描器与 Bash 引号状态有出入时由内层入口兜底;公开入口只有 parse_bash,
         // 程序级扫描必然先看到词内括号,故内层入口的分支无法从外部构造,靠代码评审覆盖)
