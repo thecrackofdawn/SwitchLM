@@ -1626,3 +1626,1437 @@ Remove-Item C:\x 2>&1 3>&1 4>&1 5>&1 6>&1
 %%%
 # N100
 Get-ChildItem | Remove-Item > out.txt
+%%%
+# H01
+Write-Output $HOME\.bashrc
+%%%
+# H02
+Write-Output $HOME\Projects\x
+%%%
+# H03
+Write-Output $HOME.b
+%%%
+# H04
+Write-Output $HOME/x
+%%%
+# H05
+Write-Output $env:USERPROFILE\x
+%%%
+# H06
+Write-Output $HOME\
+%%%
+# H07
+Write-Output $HOME\.a\b
+%%%
+# H08
+Write-Output ($HOME.Length)
+%%%
+# H09
+Write-Output "$HOME\x"
+%%%
+# H10
+cd $HOME\Projects; Remove-Item x
+%%%
+# H11
+Remove-Item $HOME\.cache -Recurse -Force
+%%%
+# H12
+Remove-Item $env:USERPROFILE\.ssh -Recurse
+%%%
+# H13
+Copy-Item $HOME\a $HOME\b
+%%%
+# H14
+Set-Location "$env:USERPROFILE\source\repos"; Remove-Item y
+%%%
+# H15
+Write-Output $a\b $c\d
+%%%
+# H16
+Write-Output $a.b.c
+%%%
+# H17
+Remove-Item $x.Length
+%%%
+# H18
+Remove-Item ($x.Length)
+%%%
+# H19
+Remove-Item "$HOME\..\Other"
+%%%
+# H20
+cd $HOME\..; Remove-Item z
+%%%
+# H21
+Get-Date > "$(Remove-Item C:\x)"
+%%%
+# H22
+Get-Date > (Remove-Item C:\x)
+%%%
+# H23
+Remove-Item C:\x > $HOME\o.txt
+%%%
+# H24
+& "$HOME\x.ps1"; Remove-Item y
+%%%
+# H25
+& "$cmd"; Remove-Item y
+%%%
+# H26
+& 'C:\Windows\System32\notepad.exe'; Remove-Item y
+%%%
+# H27
+Remove-Item C:\x; & $sb
+%%%
+# H28
+pwsh.exe -c "Remove-Item C:\x"
+%%%
+# H29
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -Command "Remove-Item C:\x"
+%%%
+# H30
+powershell.EXE -Command "Remove-Item C:\x"
+%%%
+# H31
+Remove-Item "$HOME"
+%%%
+# H32
+Remove-Item $HOME
+%%%
+# H33
+Remove-Item -Path $env:USERPROFILE\Documents\x
+%%%
+# G001
+git checkout -- .
+%%%
+# G002
+git checkout -q .
+%%%
+# G003
+git checkout -_ .
+%%%
+# G004
+git checkout -. .
+%%%
+# G005
+git checkout -~ .
+%%%
+# G006
+git checkout -- file.txt
+%%%
+# G007
+git checkout -q file.txt
+%%%
+# G008
+cargo fmt -- --check
+%%%
+# G009
+cargo fmt -q -q
+%%%
+# G010
+npm run build -- --watch
+%%%
+# G011
+npm run build -q --watch
+%%%
+# G012
+dotnet run --project src/App -- --flag
+%%%
+# G013
+dotnet run --project src/App -q --flag
+%%%
+# G014
+git log --format="%H %s" -n 3
+%%%
+# G015
+git log --format=%H -n 3
+%%%
+# G016
+git log --format="%H" -n 3
+%%%
+# G017
+git log --pretty=format:"%h %an %s" -n 3
+%%%
+# G018
+git log --pretty=format:%h%x20%s -n 3
+%%%
+# G019
+docker run --name="my app" alpine
+%%%
+# G020
+docker run --name myapp alpine
+%%%
+# G021
+git -c core.x=1 checkout -- src/a.rs
+%%%
+# G022
+git -c core.x=1 checkout -q src/a.rs
+%%%
+# G023
+git diff --stat -- src/a.rs
+%%%
+# G024
+git diff --stat -q src/a.rs
+%%%
+# G025
+Write-Output --
+%%%
+# G026
+Write-Output -q
+%%%
+# G027
+Write-Output a -- b
+%%%
+# G028
+Write-Output a -q b
+%%%
+# G029
+curl.exe -sSLo out.json https://x
+%%%
+# G030
+curl.exe -o - https://x
+%%%
+# G031
+Remove-Item C:\Program` Files\x
+%%%
+# G032
+Remove-Item "C:\Program` Files\x"
+%%%
+# G033
+Remove-Item C:\x &
+%%%
+# G034
+Remove-Item -Recurse -Force //localhost/c$/x
+%%%
+# G035
+Remove-Item -Recurse -Force \\localhost\c$\x
+%%%
+# G036
+Remove-Item -Path:C:\ -Recurse
+%%%
+# G037
+Remove-Item C:\x 1> out.txt
+%%%
+# G038
+Get-ChildItem >out.txt
+%%%
+# G039
+Get-Date 2>$null
+%%%
+# G040
+Remove-Item C:\x >>out.txt
+%%%
+# G041
+Remove-Item C:\x *>>a.txt
+%%%
+# G042
+Remove-Item -Recurse -Force --% C:\x
+%%%
+# G043
+Remove-Item @params
+%%%
+# G044
+Remove-Item C:\x -ErrorAction:Stop
+%%%
+# G045
+Remove-Item C:\x -Recurse: $true
+%%%
+# G046
+Remove-Item $item.PSPath
+%%%
+# G047
+Remove-Item "$env:TEMP\*"
+%%%
+# G048
+Remove-Item -Path ${env:ProgramFiles(x86)}\App
+%%%
+# G049
+Remove-Item (Get-ChildItem C:\x).FullName
+%%%
+# G050
+[void](Remove-Item C:\x)
+%%%
+# G051
+[System.IO.File]::Delete('C:\x')
+%%%
+# G052
+$sb = { Remove-Item C:\x }; & $sb
+%%%
+# G053
+& ([scriptblock]::Create('Remove-Item C:\x'))
+%%%
+# G054
+Start-Job { Remove-Item C:\x }
+%%%
+# G055
+Invoke-Command -ScriptBlock { Remove-Item C:\x }
+%%%
+# G056
+function Get-Foo { param($a) return $a }; Get-Foo 1
+%%%
+# G057
+function Get-Foo {
+    param($a)
+    return $a
+}
+Get-Foo 1
+%%%
+# G058
+function Write-Log
+{
+    [CmdletBinding(SupportsShouldProcess=$true)]
+    param
+    (
+        [parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [System.String]
+        $Message
+    )
+    Write-Verbose $Message
+}
+%%%
+# G059
+function Write-Log {
+ [CmdletBinding()] param($Message) Write-Verbose $Message }
+%%%
+# G060
+function Clean([string]$p) { Remove-Item $p -Recurse -Force }; Clean C:\x
+%%%
+# G061
+function Clean { Remove-Item $args[0] -Recurse -Force }
+%%%
+# G062
+Remove-Item C:\x -Verbose -Debug -ErrorAction Stop
+%%%
+# G063
+$i = 5; Write-Output (--$i)
+%%%
+# G064
+$i = 5; $i--; Write-Output $i
+%%%
+# G065
+$a - $b
+%%%
+# G066
+Write-Output (1 - 2)
+%%%
+# G067
+Write-Output - 2
+%%%
+# G068
+switch ($x) { 1 { "one" } default { "other" } }
+%%%
+# G069
+switch ($x) {
+    1 { "one" }
+    default { "other" }
+}
+%%%
+# G070
+Remove-Item -LiteralPath \\?\C:\x -Recurse
+%%%
+# G071
+Remove-Item HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\X
+%%%
+# G072
+Remove-Item C:\x -ea 0
+%%%
+# G073
+Remove-Item -Path a, b, c -Recurse
+%%%
+# G074
+Remove-Item a,b,c -Recurse
+%%%
+# G075
+Remove-Item -Path @("C:\a", "C:\b")
+%%%
+# G076
+$paths = @("C:\a", "C:\b"); Remove-Item $paths -Recurse
+%%%
+# G077
+Copy-Item $HOME\a $HOME\b
+%%%
+# G078
+cd $HOME\Projects; Remove-Item x
+%%%
+# G079
+Remove-Item $env:USERPROFILE\.ssh -Recurse
+%%%
+# G080
+Remove-Item $HOME\..\.cache
+%%%
+# G081
+Set-Location $env:USERPROFILE\source\repos; Remove-Item y
+%%%
+# G082
+Get-ChildItem $gitDir/HEAD 2>$null
+%%%
+# G083
+powershell.exe -e UgBlAG0AbwB2AGUALQBJAHQAZQBtACAAQwA6AFwAeAA=
+%%%
+# G084
+pwsh -WorkingDirectory C:\Windows -Command "Remove-Item System32"
+%%%
+# G085
+& C:\Windows\System32\notepad.exe; Remove-Item x
+%%%
+# G086
+Microsoft.PowerShell.Management\Remove-Item C:\
+%%%
+# G087
+C:; Remove-Item x
+%%%
+# G088
+& ("Remove"+"-Item") C:\x
+%%%
+# G089
+& (Get-Command Remove-Item) C:\x
+%%%
+# G090
+Get-Date > "$(Remove-Item C:\x)"
+%%%
+# G091
+Get-Date > (Remove-Item C:\x)
+%%%
+# G092
+Remove-Item C:\x > $HOME\o.txt
+%%%
+# G093
+& "$HOME\x.ps1"; Remove-Item y
+%%%
+# G094
+& "$cmd"; Remove-Item y
+%%%
+# G095
+Remove-Item C:\x; & $sb
+%%%
+# G096
+iex 'Remove-Item C:\x'
+%%%
+# G097
+iex "Remove-Item $HOME\x"
+%%%
+# G098
+iex $s; Remove-Item x
+%%%
+# G099
+foreach ($f in 'C:\a','C:\b') { Remove-Item $f }
+%%%
+# G100
+if (Test-Path C:\Windows) { Set-Location C:\Windows } elseif (Test-Path D:\) { Set-Location D:\ } else { Remove-Item x }; Remove-Item y
+%%%
+# J001
+git status --short
+%%%
+# J002
+git add -A
+%%%
+# J003
+git checkout -- .
+%%%
+# J004
+git checkout -- src/main.rs
+%%%
+# J005
+git reset --hard HEAD~1
+%%%
+# J006
+git diff --stat
+%%%
+# J007
+git log --oneline -n 10
+%%%
+# J008
+git commit -m "feat: add x"
+%%%
+# J009
+git commit -m 'fix: y' --no-verify
+%%%
+# J010
+git log --format="%H %s" -n 3
+%%%
+# J011
+git -c core.quotepath=false status
+%%%
+# J012
+git pull origin main
+%%%
+# J013
+git push -u origin feature/x
+%%%
+# J014
+git stash push -m "wip"
+%%%
+# J015
+git clean -fd
+%%%
+# J016
+cargo build --release
+%%%
+# J017
+cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards
+%%%
+# J018
+cargo clippy -- -D warnings
+%%%
+# J019
+cargo fmt -- --check
+%%%
+# J020
+cargo run --bin app -- --verbose
+%%%
+# J021
+pnpm install
+%%%
+# J022
+pnpm build
+%%%
+# J023
+pnpm tauri dev
+%%%
+# J024
+pnpm tauri build
+%%%
+# J025
+npm run build -- --watch
+%%%
+# J026
+npm install --save-dev vite
+%%%
+# J027
+npx --yes create-vite@latest my-app
+%%%
+# J028
+pnpm exec vue-tsc --noEmit
+%%%
+# J029
+dotnet build --configuration Release
+%%%
+# J030
+dotnet run --project src/App -- --flag
+%%%
+# J031
+dotnet test --filter "FullyQualifiedName~Unit"
+%%%
+# J032
+docker ps -a
+%%%
+# J033
+docker run --rm -it alpine sh
+%%%
+# J034
+docker compose up -d
+%%%
+# J035
+gh pr list --limit 10
+%%%
+# J036
+gh pr checks 123 --watch
+%%%
+# J037
+python -m pytest tests/ -q
+%%%
+# J038
+python script.py --input "a b" --output out.json
+%%%
+# J039
+node --version
+%%%
+# J040
+where.exe git
+%%%
+# J041
+Get-Command git | Select-Object -ExpandProperty Source
+%%%
+# J042
+cd $HOME\Projects
+%%%
+# J043
+Set-Location $HOME\source\repos\app
+%%%
+# J044
+cd $env:USERPROFILE\Documents
+%%%
+# J045
+Remove-Item $env:TEMP\build-cache -Recurse -Force
+%%%
+# J046
+Remove-Item "$env:TEMP\*.tmp" -Force
+%%%
+# J047
+Get-ChildItem $env:USERPROFILE\.ssh
+%%%
+# J048
+Test-Path $env:USERPROFILE\.ssh\id_rsa
+%%%
+# J049
+Copy-Item .\dist\* $env:USERPROFILE\Desktop\app -Recurse
+%%%
+# J050
+Move-Item .\a.zip $env:TEMP\a.zip
+%%%
+# J051
+New-Item -ItemType Directory -Path $env:TEMP\swlm -Force
+%%%
+# J052
+$tmp = Join-Path $env:TEMP "swlm-test"
+%%%
+# J053
+Join-Path $PSScriptRoot '..\..\assets'
+%%%
+# J054
+Import-Module $PSScriptRoot\..\Modules\Helper.psm1
+%%%
+# J055
+. "$PSScriptRoot\common.ps1"
+%%%
+# J056
+$repo = Get-Location; $repo.Path
+%%%
+# J057
+cd $repo\src; Get-ChildItem
+%%%
+# J058
+Remove-Item $repo\target -Recurse -Force
+%%%
+# J059
+$env:PATH = "C:\tools;" + $env:PATH
+%%%
+# J060
+$env:JAVA_HOME = "C:\Program Files\Java\jdk-17"
+%%%
+# J061
+[Environment]::SetEnvironmentVariable("FOO", "bar", "User")
+%%%
+# J062
+Write-Host $env:COMPUTERNAME
+%%%
+# J063
+$home2 = $env:HOMEDRIVE + $env:HOMEPATH
+%%%
+# J064
+Set-Location $env:HOMEDRIVE$env:HOMEPATH
+%%%
+# J065
+Get-ChildItem $env:ProgramFiles\PowerShell
+%%%
+# J066
+Remove-Item $env:ProgramData\choco-cache\lib\* -Recurse -Force
+%%%
+# J067
+New-Item -ItemType File -Path out.txt
+%%%
+# J068
+New-Item -Path src\utils -ItemType Directory
+%%%
+# J069
+Get-ChildItem -Recurse -Filter *.log | Remove-Item
+%%%
+# J070
+Get-ChildItem .\src -Include *.rs,*.toml -Recurse
+%%%
+# J071
+Copy-Item .\a.txt .\b.txt -Force
+%%%
+# J072
+Copy-Item C:\src D:\dst -Recurse
+%%%
+# J073
+Move-Item .\old\*.txt .\new\
+%%%
+# J074
+Rename-Item .\a.txt b.txt
+%%%
+# J075
+Remove-Item .\obj, .\bin -Recurse -Force
+%%%
+# J076
+Remove-Item .\node_modules\.* -Force -ErrorAction SilentlyContinue
+%%%
+# J077
+Get-Content .\app.log -Tail 50
+%%%
+# J078
+Get-Content .\a.txt | Set-Content .\b.txt
+%%%
+# J079
+Set-Content -Path .\note.txt -Value "hello"
+%%%
+# J080
+Add-Content .\.gitignore "`n*.log"
+%%%
+# J081
+"line" | Out-File -FilePath out.txt -Encoding utf8
+%%%
+# J082
+Get-Date > out.txt
+%%%
+# J083
+Get-Date >> out.txt
+%%%
+# J084
+git status 2>&1 | Out-String
+%%%
+# J085
+cargo build 2>&1 | Tee-Object -FilePath build.log
+%%%
+# J086
+cargo build *> build.log
+%%%
+# J087
+Get-ChildItem >out.txt
+%%%
+# J088
+Get-Date 2>$null
+%%%
+# J089
+Get-Process | Export-Csv .\procs.csv -NoTypeInformation
+%%%
+# J090
+Import-Csv .\data.csv | Where-Object { $_.Age -gt 30 }
+%%%
+# J091
+Test-Path .\a.txt; Test-Path C:\Windows
+%%%
+# J092
+Get-Item .\a.txt | Select-Object Name, Length, LastWriteTime
+%%%
+# J093
+Get-ChildItem | Sort-Object Length -Descending | Select-Object -First 5
+%%%
+# J094
+Select-String -Path .\*.rs -Pattern "TODO"
+%%%
+# J095
+Get-ChildItem -Recurse -Include *.rs | Select-String "unsafe"
+%%%
+# J096
+Compress-Archive -Path .\dist\* -DestinationPath app.zip -Force
+%%%
+# J097
+Expand-Archive .\app.zip -DestinationPath .\out
+%%%
+# J098
+Get-FileHash .\app.zip -Algorithm SHA256
+%%%
+# J099
+icacls C:\Windows\x /grant Users:F
+%%%
+# J100
+net stop wuauserv
+%%%
+# J101
+"a,b,c" -split ","
+%%%
+# J102
+$parts = "a b c".Split(" ")
+%%%
+# J103
+"{0} items" -f 5
+%%%
+# J104
+$s = "  x  ".Trim().ToUpper()
+%%%
+# J105
+"hello world".Replace("world", "there")
+%%%
+# J106
+$i = 0; Get-ChildItem | ForEach-Object { $i++; "$i $_" }
+%%%
+# J107
+1..10 | ForEach-Object { $_ * 2 }
+%%%
+# J108
+Get-ChildItem | Where-Object { $_.Length -gt 1MB } | Measure-Object -Sum Length
+%%%
+# J109
+$x = if ($true) { 1 } else { 2 }
+%%%
+# J110
+$list = @(1, 2, 3); $list.Count
+%%%
+# J111
+$map = @{ a = 1; b = 2 }; $map["a"]
+%%%
+# J112
+[string]::Join(",", (1..3))
+%%%
+# J113
+[int]"42" + 1
+%%%
+# J114
+[System.IO.File]::ReadAllText("C:\temp\a.txt")
+%%%
+# J115
+[System.IO.Path]::Combine("C:\a", "b")
+%%%
+# J116
+-join (Get-ChildItem | Select-Object -ExpandProperty Name)
+%%%
+# J117
+Write-Output ("a" * 3)
+%%%
+# J118
+$null = Get-Process -Name code -ErrorAction SilentlyContinue
+%%%
+# J119
+$?; $LASTEXITCODE
+%%%
+# J120
+if ($LASTEXITCODE -ne 0) { throw "build failed" }
+%%%
+# J121
+if (Test-Path .\.env) { Get-Content .\.env }
+%%%
+# J122
+if (-not (Test-Path $dir)) { New-Item -ItemType Directory $dir | Out-Null }
+%%%
+# J123
+foreach ($f in Get-ChildItem *.log) { Remove-Item $f.FullName }
+%%%
+# J124
+foreach ($f in Get-ChildItem -Recurse -Filter *.tmp) { Remove-Item $f }
+%%%
+# J125
+foreach ($i in 1..3) { Write-Host $i }
+%%%
+# J126
+Get-ChildItem | ForEach-Object { Copy-Item $_.FullName "backup\$_" }
+%%%
+# J127
+while ($true) { Start-Sleep 1 }
+%%%
+# J128
+do { Start-Sleep -Seconds 1 } while (-not (Test-Path .\done))
+%%%
+# J129
+switch ($x) { 1 { "one" } 2 { "two" } }
+%%%
+# J130
+switch ($env:OS) { "Windows_NT" { Write-Host "win" } }
+%%%
+# J131
+try { Invoke-WebRequest https://example.com -OutFile page.html } catch { Write-Host $_ }
+%%%
+# J132
+try { Get-Content missing.txt -ErrorAction Stop } catch [System.IO.FileNotFoundException] { Write-Host "nf" } finally { Write-Host "done" }
+%%%
+# J133
+$ErrorActionPreference = "Stop"
+%%%
+# J134
+function Clean { param($p) Remove-Item $p -Recurse -Force }
+%%%
+# J135
+function Greet($name) { Write-Host "hi $name" }; Greet "a"
+%%%
+# J136
+function f { Get-ChildItem }
+%%%
+# J137
+& { Set-Location C:\; Get-Location }
+%%%
+# J138
+(Get-Content a.txt).Count
+%%%
+# J139
+(Get-ChildItem).Count
+%%%
+# J140
+(Get-Date).ToString("yyyy-MM-dd")
+%%%
+# J141
+Start-Process notepad
+%%%
+# J142
+Start-Process powershell -ArgumentList "-NoProfile -File x.ps1"
+%%%
+# J143
+Start-Process powershell -Verb RunAs -ArgumentList "-Command Remove-Item C:\x"
+%%%
+# J144
+Invoke-WebRequest https://x -OutFile .\a.zip
+%%%
+# J145
+Invoke-RestMethod -Uri https://api.x -Method Get
+%%%
+# J146
+$r = Invoke-RestMethod "https://api.example.com/v1"
+%%%
+# J147
+curl.exe -sSLo out.json https://x
+%%%
+# J148
+Stop-Process -Name node -Force
+%%%
+# J149
+Get-Process node | Stop-Process
+%%%
+# J150
+Get-Service | Where-Object Status -eq "Running"
+%%%
+# J151
+Set-Service -Name x -StartupType Disabled
+%%%
+# J152
+Stop-Computer -Force
+%%%
+# J153
+Format-Volume -DriveLetter D -Recurse -Force
+%%%
+# J154
+iex (Get-Content .\x.ps1 -Raw)
+%%%
+# J155
+Invoke-Expression "Get-Date"
+%%%
+# J156
+powershell -NoProfile -Command "Get-Date"
+%%%
+# J157
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+%%%
+# J158
+pwsh -c "Remove-Item C:\x"
+%%%
+# J159
+cmd /c "dir"
+%%%
+# J160
+& "C:\Program Files\Git\bin\bash.exe" -c "ls"
+%%%
+# J161
+& .\script.ps1
+%%%
+# J162
+. .\profile.ps1
+%%%
+# J163
+cmd /c rd /s /q C:\x
+%%%
+# J164
+& "$env:ProgramFiles\Git\bin\git.exe" status
+%%%
+# J165
+msbuild /t:Build /p:Configuration=Release
+%%%
+# J166
+code .
+%%%
+# J167
+explorer .
+%%%
+# J168
+Get-Help Get-ChildItem -Online
+%%%
+# J169
+Install-Module -Name Pester -Scope CurrentUser -Force
+%%%
+# J170
+Import-Module -Name Pester -Version 5.5.0
+%%%
+# J171
+Get-ChildItem `
+    -Path .\src `
+    -Recurse
+%%%
+# J172
+Remove-Item -Recurse -Force `
+    .\target `
+    .\node_modules
+%%%
+# J173
+Write-Host "He said ""hi"""
+%%%
+# J174
+Write-Host 'it''s'
+%%%
+# J175
+$s = @'
+line1
+line2
+'@
+%%%
+# J176
+$t = @"
+a $HOME b
+"@
+%%%
+# J177
+Write-Host "tab`tnewline`n"
+%%%
+# J178
+Get-ChildItem 'C:\Program Files' -Filter *.exe
+%%%
+# J179
+Remove-Item 'C:\path with spaces\x' -Recurse
+%%%
+# J180
+Set-Location "C:\Program Files\PowerShell\7"
+%%%
+# J181
+Get-ChildItem "C:\Program Files\Git" | Select-Object Name
+%%%
+# J182
+cd 'C:\Program Files (x86)'
+%%%
+# J183
+Get-ChildItem C:\Program` Files\Git
+%%%
+# J184
+Get-ChildItem "C:\Windows\System32\drivers\etc"
+%%%
+# J185
+Copy-Item "$PSScriptRoot\config.json" "$env:APPDATA\app\config.json" -Force
+%%%
+# J186
+Get-ChildItem "$env:LOCALAPPDATA\Temp" -Filter *.log
+%%%
+# J187
+Remove-Item "$env:LOCALAPPDATA\Temp\*.log" -Force
+%%%
+# J188
+Set-Location $PSScriptRoot
+%%%
+# J189
+cd ..
+%%%
+# J190
+cd ..\..\
+%%%
+# J191
+cd \
+%%%
+# J192
+cd /
+%%%
+# J193
+cd C:\
+%%%
+# J194
+Set-Location -LiteralPath "C:\Program Files"
+%%%
+# J195
+Push-Location $env:TEMP; Pop-Location
+%%%
+# J196
+Push-Location C:\Windows\System32; Get-ChildItem; Pop-Location
+%%%
+# J197
+Get-ChildItem $PWD
+%%%
+# J198
+Remove-Item (Join-Path $env:TEMP "x")
+%%%
+# J199
+Remove-Item -Path (Join-Path $HOME ".cache\x")
+%%%
+# J200
+$files = Get-ChildItem $root -Recurse -File; $files.Count
+%%%
+# J201
+Get-ChildItem $root\$sub -Recurse
+%%%
+# J202
+Remove-Item $root\$sub\*.tmp
+%%%
+# J203
+Test-Path "$repo\.git"
+%%%
+# J204
+$configPath = Join-Path $env:APPDATA "SwitchLM\app_config.json"
+%%%
+# J205
+Get-Content $configPath -Raw | ConvertFrom-Json
+%%%
+# J206
+Set-Location $env:USERPROFILE\Documents\projects\SwitchLM
+%%%
+# J207
+Get-ChildItem $env:USERPROFILE\Documents\projects -Directory
+%%%
+# J208
+Remove-Item $env:USERPROFILE\Desktop\old -Recurse -Force
+%%%
+# J209
+Copy-Item $src $dst
+%%%
+# J210
+Move-Item $a $b -Force
+%%%
+# J211
+Remove-Item $files.FullName
+%%%
+# J212
+Remove-Item $item.PSPath -Recurse -Force
+%%%
+# J213
+New-Item -Path $dir\a.txt -ItemType File -Force
+%%%
+# J214
+Out-File -InputObject "x" -FilePath $env:TEMP\o.txt
+%%%
+# J215
+Start-Transcript -Path $env:TEMP\transcript.txt
+%%%
+# J216
+Export-Clixml -Path $env:TEMP\c.xml -InputObject $x
+%%%
+# J217
+Get-ChildItem HKCU:\Software\Microsoft\Windows
+%%%
+# J218
+New-Item -Path HKCU:\Software\SwitchLM -Force
+%%%
+# J219
+Set-ItemProperty -Path HKCU:\Software\SwitchLM -Name x -Value 1
+%%%
+# J220
+Remove-Item HKCU:\Software\SwitchLM -Recurse -Force
+%%%
+# J221
+Get-ChildItem -Path $env:WINDIR\System32 -Filter *.dll | Select-Object -First 3 Name
+%%%
+# J222
+if ((Get-Date) -gt $deadline) { Remove-Item $env:TEMP\swlm -Recurse -Force }
+%%%
+# J223
+Copy-Item -Path $env:USERPROFILE\.gitconfig -Destination .\backup\.gitconfig.bak
+%%%
+# J224
+Get-ChildItem $env:LOCALAPPDATA\pnpm\store -Recurse -Depth 2 | Measure-Object
+%%%
+# J225
+robocopy $src $dst /MIR /NFL /NDL
+%%%
+# J226
+tar -xf .\x.tar.gz -C $env:TEMP
+%%%
+# J227
+Expand-Archive -LiteralPath $zip -DestinationPath $env:TEMP\out -Force
+%%%
+# J228
+Remove-Item -LiteralPath $env:TEMP\swlm-probe.txt -Force -ErrorAction SilentlyContinue
+%%%
+# J229
+git worktree add ..\wt-$name -b $branch
+%%%
+# J230
+git -C $repo status --porcelain
+%%%
+# K001
+cargo test --test x -- --nocapture
+%%%
+# K002
+cargo bench --bench b -- --nocapture
+%%%
+# K003
+cargo run --release -- --flag
+%%%
+# K004
+git commit -m "subject" -m "body text"
+%%%
+# K005
+git log --graph --oneline --all -n 20
+%%%
+# K006
+git branch -D old-feature
+%%%
+# K007
+git checkout -b feature/x
+%%%
+# K008
+git merge --no-ff develop
+%%%
+# K009
+git config --global user.name "Jane Doe"
+%%%
+# K010
+git tag -a v1.0.0 -m "release"
+%%%
+# K011
+git diff HEAD~1 HEAD -- src/main.rs
+%%%
+# K012
+git apply --stat fix.diff
+%%%
+# K013
+git submodule update --init --recursive
+%%%
+# K014
+gh repo clone a/b -- --depth 1
+%%%
+# K015
+cargo add serde --features derive
+%%%
+# K016
+npx prettier --write .
+%%%
+# K017
+npx eslint src --fix
+%%%
+# K018
+python -m venv .venv
+%%%
+# K019
+pip install -r requirements.txt
+%%%
+# K020
+go test ./... -run TestX -v
+%%%
+# K021
+go build -ldflags "-s -w"
+%%%
+# K022
+wsl -e bash -c "ls"
+%%%
+# K023
+Start-Process -FilePath notepad -ArgumentList "-a", "C:\x" -Wait -PassThru
+%%%
+# K024
+Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy Bypass", "-File", ".\x.ps1"
+%%%
+# K025
+Start-Process powershell "-NoProfile", "-Command `"Get-Date`""
+%%%
+# K026
+Get-NetTCPConnection -LocalPort 8080 | Select-Object OwningProcess
+%%%
+# K027
+netstat -ano | findstr 8080
+%%%
+# K028
+taskkill /PID 1234 /F
+%%%
+# K029
+Stop-Process -Id (Get-NetTCPConnection -LocalPort 8080).OwningProcess
+%%%
+# K030
+[System.Net.WebUtility]::UrlEncode("a b")
+%%%
+# K031
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+%%%
+# K032
+Get-ExecutionPolicy -List
+%%%
+# K033
+Get-ItemProperty -Path HKCU:\Software\x -Name y
+%%%
+# K034
+$ProgressPreference = 'SilentlyContinue'
+%%%
+# K035
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+%%%
+# K036
+if ($null -eq $x) { Write-Host "null" }
+%%%
+# K037
+$x = $y ?? "default"
+%%%
+# K038
+$r = if ($a) { 1 } else { 2 }
+%%%
+# K039
+@($list).Where({ $_ -match 'x' })
+%%%
+# K040
+Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+%%%
+# K041
+msbuild /t:Restore /p:Configuration=Release /verbosity:minimal
+%%%
+# K042
+msbuild solution.sln /p:Platform=x64 /v:diag
+%%%
+# K043
+dotnet user-secrets set "k" "v" --project src
+%%%
+# K044
+docker exec -it c sh -c "ls -la"
+%%%
+# K045
+docker run --rm -v "${PWD}:/app" -w /app node npm test
+%%%
+# K046
+kubectl exec -it pod -- sh
+%%%
+# K047
+aws s3 cp s3://bucket/key . --recursive
+%%%
+# K048
+terraform apply -auto-approve -var "name=value"
+%%%
+# K049
+rustup toolchain install nightly
+%%%
+# K050
+yarn install --frozen-lockfile
+%%%
+# K051
+Get-ChildItem -Path $env:PATH.Split(';') -Filter *.exe
+%%%
+# K052
+$PSVersionTable.PSVersion.Major
+%%%
+# K053
+Get-ChildItem -Path (Join-Path $env:WINDIR System32) -Filter *.dll | Select-Object -First 3 Name
+%%%
+# K054
+Remove-Item -Path (Get-ChildItem $dir | Where-Object Name -like "*.tmp").FullName
+%%%
+# K055
+using namespace System.Text
+%%%
+# K056
+#Requires -Version 7.0
+Get-Date
+%%%
+# K057
+<#
+.SYNOPSIS
+Does x.
+#>
+function Get-X { param($a) $a }
+%%%
+# K058
+function Test-X {
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+    return "hi $Name"
+}
+%%%
+# K059
+function Test-X {
+    param(
+        [string]$Name = "world"
+    )
+    return "hi $Name"
+}
+%%%
+# K060
+try { Get-Content x } catch { Write-Host $_.Exception.Message }
+%%%
+# K061
+if ($x) { Get-Date } else { Get-Location }
+%%%
+# K062
+$a = 1; $b = 2; $a + $b
+%%%
+# K063
+$a += 1; $a -= 2; $a *= 3
+%%%
+# K064
+Get-ChildItem | ForEach-Object -Parallel { $_.Name } -ThrottleLimit 4
+%%%
+# K065
+$a = $x -as [int]
+%%%
+# K066
+if ($x -is [string]) { $x.Length }
+%%%
+# K067
+"$($a.Length) items in $($b.Name)"
+%%%
+# K068
+Write-Host ("{0:N2}" -f 3.14159)
+%%%
+# K069
+Get-ChildItem -Path C:\ -Filter *.log -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force
+%%%
+# K070
+Remove-Item -Path C:\Users\cd\AppData\Local\Temp\*\* -Recurse -Force -ErrorAction Ignore
+%%%
+# K071
+Get-ChildItem -Path . -Recurse -File | Where-Object { $_.Extension -in ".tmp", ".log" } | Remove-Item
+%%%
+# K072
+$p = "C:\Program Files"; Get-ChildItem "$p\*"
+%%%
+# K073
+Get-ChildItem "$p\*" | Remove-Item
+%%%
+# K074
+cmd /c "rmdir /s /q C:\x"
+%%%
+# K075
+cmd.exe /c "del /f /q C:\x\y.txt"
+%%%
+# K076
+robocopy C:\a C:\b /E /MOVE
+%%%
+# K077
+Copy-Item -LiteralPath $src -Destination $dst -Container
+%%%
+# K078
+Move-Item -Path $env:TEMP\a.zip -Destination $env:USERPROFILE\Downloads\a.zip
+%%%
+# K079
+Get-ChildItem $home\Documents\*.txt | Move-Item -Destination $env:TEMP
+%%%
+# K080
+Remove-Item C:\Windows\Temp\* -Recurse -Force -ErrorAction SilentlyContinue
+%%%
+# K081
+Get-ChildItem C:\Windows\Temp | Remove-Item -Recurse -Force -WhatIf
+%%%
+# K082
+Set-Content -Path $env:USERPROFILE\.gitconfig -Value $content
+%%%
+# K083
+Out-File -FilePath $env:USERPROFILE\Desktop\notes.txt -InputObject $text -Append
+%%%
+# K084
+Invoke-WebRequest -Uri https://example.com/big.iso -OutFile $env:USERPROFILE\Downloads\big.iso
+%%%
+# K085
+curl.exe -L -o $env:TEMP\x.zip https://example.com/x.zip
+%%%
+# K086
+New-Item -ItemType SymbolicLink -Path $env:USERPROFILE\link -Target C:\Windows
+%%%
+# K087
+Get-Item $env:USERPROFILE\link | Select-Object LinkType, Target
+%%%
+# K088
+Remove-Item $env:USERPROFILE\link
+%%%
+# K089
+powershell -NoProfile -Command "Set-Content -Path $env:USERPROFILE\x -Value 1"
+%%%
+# K090
+powershell.exe -NoProfile -Command Set-Content -Path $env:USERPROFILE\x -Value 1
+%%%
+# K091
+Remove-Item -Recurse -Force $env:USERPROFILE\AppData\Local\Temp\swlm\*
+%%%
+# K092
+cd $env:USERPROFILE\AppData\Local\Temp; Remove-Item -Recurse -Force swlm
+%%%
+# K093
+cd $env:USERPROFILE\AppData\Local\Temp; Remove-Item -Recurse -Force .
+%%%
+# K094
+Remove-Item -LiteralPath $PSScriptRoot\..\artifacts -Recurse -Force
+%%%
+# K095
+$v = "1.2.3"; Remove-Item .\dist\v$v -Recurse
+%%%
+# K096
+Remove-Item .\dist\v$v -Recurse
+%%%
+# K097
+Copy-Item .\src\bin\Release\* ..\publish\
+%%%
+# K098
+Remove-Item C:\x -Confirm:$false
+%%%
+# K099
+$r = Remove-Item C:\x -Recurse -PassThru
+%%%
+# K100
+Remove-Item -Path C:\x -Depth 2

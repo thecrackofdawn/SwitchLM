@@ -66,43 +66,92 @@
 
 判定是纯函数：零 IO、零 async、不执行命令——tree-sitter 是纯解析库，不破坏这条不变量。
 
-## 2. 解析前端：tree-sitter + airbus-cert 语法
+## 2. 解析前端：tree-sitter + wharflab 语法 + 偏移不变预扫描
 
-**选型结果（2026-12-18 bake-off）。** 候选与结论：
+**选型结果（2026-12-18 两轮 bake-off，第二轮推翻第一轮结论）。**
 
 | 候选 | 结论 |
 |---|---|
 | `PowerShell/tree-sitter-PowerShell`（官方 org） | 仓库 2024-01 起归档，出局 |
-| `tree-sitter-powershell`（airbus-cert）0.26.6 | **选定** |
-| `tree-sitter-pwsh`（wharflab）0.38.1 | 落选：独立的 `--` 实参全部解析失败（上游 #119 仍开着） |
+| `tree-sitter-powershell`（airbus-cert）0.26.6 | 第一轮选定；第二轮落选 |
+| `tree-sitter-pwsh`（wharflab）0.38.1 | **选定**（配合预扫描，见下） |
 
-- **bake-off 方法**：514 条语料，以真 PowerShell 解析器为裁判（本机 Windows PowerShell
-  5.1.26100 与 pwsh 7.7.1 的 `[Parser]::ParseInput`；两者一致的"非法"才算非法，5.1 独有的
-  语法限制按 PS 7 算合法）。语料三组：日常（智能体在 Windows 上的真实写法）、台账 P0-9 的
-  对抗形态、混淆与边角；另含恢复用例（后半句语法错）与压测。
-- **结果**：airbus-cert 误拒 14/514（2.7%，全部是罕见写法，见下表）、误放 2 条（无害：一条
-  结尾悬空反引号、一条 `using` 语句位置错——树里的命令仍正确，且真实 PS 也不会执行）；
-  零误放于"应当识别为非法且会藏命令"的输入。wharflab 在同一批的前 381 条上误拒 26 条
-  （airbus-cert 10 条），其中 14 条是独立 `--` 实参——`git checkout -- .`、
-  `cargo fmt -- --check` 这类高频形态（上游 #119 仍开着）。
-- 依赖 pin 死：`tree-sitter = "=0.26.13"`（运行时）、`tree-sitter-powershell = "=0.26.6"`
-  （语法；C 源码由 `cc` 编译，仓库里 rusqlite 已经在编 C）。语法升级走显式变更 + 语料回归。
-- **语法包的已知缺口**（合法 PS 7 但解析失败 → `Unavailable`；语料里各有对应用例，语法升级
-  修好了哪条，回归测试会提示更新清单）：
+- **第一轮 bake-off（514 条对抗语料）**选了 airbus-cert：wharflab 当时因"独立 `--` 实参全部解析
+  失败（上游 #119）"落选。**第二轮（本日追加）推翻**：追加语料暴露了 airbus 的一个致命缺口
+  ——**不带引号的 `$HOME\x` / `$env:USERPROFILE\x` / `$env:TEMP\…` 变量路径族全部 ERROR**
+  （`$HOME\.bashrc` 被解析成 member_access + ERROR 节点）。这是 Windows 上智能体写 PowerShell
+  的主流绝对路径写法，airbus 对它们恒 `Unavailable`——本设计的目标用户场景直接失灵。
+- **第二轮证据**（真 PowerShell 5.1.26100 / 7.7.1 `[Parser]::ParseInput` 为裁判，只解析不执行；
+  误拒 = 语法包拒绝而真 PS 7 接受）：
+  - 原始 514 条对抗语料（第一轮全集）：airbus 误拒 14，wharflab+预扫描 18——纯对抗形态上
+    wharflab 略差；
+  - 33 条不带引号变量路径（`$HOME\.bashrc` 族）+ 169 条树形 / 恢复语料：airbus 18，
+    wharflab+预扫描 3（变量路径族 airbus 14/33 全灭）；
+  - 230 条智能体风格日常命令（`$env:` 路径族为主）：airbus 33（14.3%），wharflab+预扫描 4（1.7%）；
+  - 100 条独立 `--` / 原生选项连写语料：airbus 13，wharflab+预扫描 11；
+  - 100 条智能体日常第二批（重定向、下载、路径形态）：airbus 16，wharflab+预扫描 1；
+  - 3950 条本机真实 .ps1/.psm1 抽取语句：airbus 33（0.8%），wharflab+预扫描 7（0.2%）；
+  - **合计 5072 条**：airbus 127（2.50%），wharflab+预扫描 44（**0.87%**）。两条语法对各自
+    不认的形态都 fail-closed（→ Unavailable），安全性等价。对抗语料 wharflab 略差、日常与
+    真实语句差距 3–8 倍——而后者正是本功能的目标场景，故翻盘。
+- **wharflab 的 `--` 缺口用预扫描修掉**（这是第一轮落选的唯一理由，且修复代价小、语义漂移可证零，
+  见下）。上游 #119 仍开放；0.38.x 在活跃维护（LLxprt Code 等在用并提交高质量 issue）。
+- 依赖 pin 死：`tree-sitter = "=0.26.13"`（运行时）、`tree-sitter-pwsh = "=0.38.1"`（语法；C 源码由
+  `cc` 编译，仓库里 rusqlite 已经在编 C）。语法升级走显式变更 + 语料回归。
+  **只能装一份 PowerShell 语法 crate**：两个语法包的 C 符号同名（grammar 名都是 `powershell`），
+  同一二进制里会被链接器合并（bake-off 踩过：两份"候选"输出逐字节相同）。
 
-  | 形态 | 例 |
-  |---|---|
-  | PS 7 三元 / `??` | `$x ? 'a' : 'b'`、`$y = $null ?? 1` |
-  | 单行多分支 `switch` | `switch ($x) { 'a' { 1 } 'b' { 2 } }` |
-  | `function` 的 `param(…)` 与语句同一行且无分隔 | `function f { param($a) return $a }` |
-  | `--.` 粘连 | `git checkout --.` |
-  | `:` 标签、带标签的循环 | `label: while …` |
-  | 子表达式后紧跟裸词 | `Write-Output $($x)y` |
-  | 反引号续行之间夹空行 | ``Remove-Item ` ``(空行)`` -Recurse`` |
+### 2.1 偏移不变预扫描（pre-pass）
+
+wharflab 语法有两类词法盲区，都在**进入解析器之前**用一次 1:1 字节改写修掉：
+
+| 盲区 | 改写 | 例子 |
+|---|---|---|
+| 独立 `--` 实参（前后都是空白 / 行界） | 第 2 个 `-` → `q` | `git checkout -- .` → `git checkout -q .` |
+| 原生选项的连写引号值（`--opt="a b"` / `--opt='a b'`） | 引号内**语法包参数 token 带不动的字符**（空白与 `{ } ( ) ; , \| & . [ :`）→ `x` | `--name="my app"` → `--name="myxapp"` |
+
+- **偏移不变**：每处改写恰好 1 字节换 1 字节、且都是 ASCII，因此改写文本与原文**逐字节等长**，
+  语法树节点偏移在两份文本上通用。**树按改写文本建；一切文本提取用原文**——所以下游拿到的
+  仍是 `--`、`my file.txt`（引号在提取时剥一层），语义与真实执行一致。
+- **语义漂移 = 零**（对动作提取而言）：`--` 在 PS 里被参数绑定吞掉、原生工具收到的 `--` 从原文
+  提取；连写引号值只出现在原生选项上，而登记表里的原生提取函数（curl/wget/dd…）不区分这些
+  值的内容。改写只影响**树的形状**，不影响任何动作。
+- **已知残留**：字符串/here-string 正文里恰有一行 `--` 时会被改写（`$q = "--"` 不受影响——带引号
+  不算独立实参）。这只改字符串**数据值**，而动作提取不使用字符串数据值（目标路径永远取自原文
+  的参数/实参文本），无判定影响。原生命令的连写引号值若含上述字符，`-o "my file.txt"` 这类
+  **分离**实参不受影响（wharflab 本来就认）；仅"连写 + 含空格"的值在树里被改写、提取时从原文
+  还原。未加引号的 `--opt=a.b`（值里带点）不在改写范围 → Unavailable（fail-closed，实测
+  3950 条真实语句里仅 1 例：java `--add-opens`）。
+- 预扫描是纯函数、线性扫描、零分配（就地改写一份副本），位于 `ps_ast` 内、`parse_ps` 第一步。
+
+### 2.2 语法包的已知缺口
+
+合法 PS 7 但 wharflab（含预扫描）解析失败 → `Unavailable`（吵但不漏；语料里各有对应用例，
+语法升级修好了哪条，回归测试会提示更新清单）：
+
+| 形态 | 例 |
+|---|---|
+| PS 7 三元 / `??` **已支持**（wharflab 认，airbus 不认） | `$x ? 'a' : 'b'`、`$y = $null ?? 1` |
+| 单行多分支 `switch` | `switch ($x) { 'a' { 1 } 'b' { 2 } }` |
+| `function` 的 `param(…)` 与语句同一行且无分隔 | `function f { param($a) return $a }` |
+| 高级函数的 `param` 独占一行（`{ [CmdletBinding()] param (` 换行） | Pester/模块常见 |
+| `--.` 粘连 | `git checkout --.` |
+| `:` 标签、带标签的循环 | `label: while …` |
+| 子表达式后紧跟裸词 | `Write-Output $($x)y` |
+| 反引号续行之间夹空行 | ``Remove-Item ` ``(空行)`` -Recurse`` |
+| 裸词内反引号转义空格（airbus 认） | `Remove-Item C:\Program` Files\x` |
+| 行尾 `&` 后台算子 | `Remove-Item C:\x &` |
+| 正斜杠 UNC 开头的实参 | `Remove-Item //localhost/c$/x` |
+| 独立 `-` 实参（读 stdin） | `curl -o - https://x` |
+| 相邻双变量路径 | `Set-Location $env:HOMEDRIVE$env:HOMEPATH` |
+| 未加引号的 `--opt=a.b`（值含点） | `java --add-opens=java.desktop/…` |
+| `class` 内多属性声明等长脚本形态 | Pester 3 种、真实语句 4 种（见语料 G/J/K 组） |
 
 - **防御上限**（与 bash 侧 `MAX_PAREN_DEPTH` 同类）：源码长度 ≤ 64 KiB（`ps_ast::MAX_SRC_LEN`），
   遍历树深 ≤ 256（`MAX_TREE_DEPTH`），超限 → error。压测（37 个病态输入，深嵌套到 2 万层、
-  30 万字节）无一崩溃，解析近似线性（300 KB 最坏约 0.5 秒），长度上限把最坏耗时钉住。
+  30 万字节）两个候选无一崩溃、解析近似线性（300 KB 最坏约 0.2–0.6 秒；`func_10k` /
+  `switch_10k` 两个病态档两候选同样解析失败），长度上限把最坏耗时钉住。wharflab 的树比
+  airbus 浅（每层括号 4 层树深 vs 12 层），同等 `MAX_TREE_DEPTH` 容纳约 3 倍的括号嵌套。
 - `has_error` → `Actions.error`；树里的 `ERROR` 节点**不下钻、不取动作**（实测：后半句语法错
   时，前面的合法命令仍是完整的 `command` 节点，坏掉的部分收进尾部 `ERROR`——所以"部分结果
   保留"成立）。
@@ -160,11 +209,14 @@ bash 侧要维护一套作用域快照。PS 不需要那一套：**location 属�
 
 - **求值**（`eval.rs`）：`'…'` 字面（`''` → `'`）、`"…"` 展开、`@'…'@` / `@"…"@` here-string、
   反引号转义（`` `n `` `` `t `` `` `0 `` `` `" `` `` `$ `` `` `` ` `` 等；`""` → `"`）。
-  已知变量只有 `$HOME` / `${HOME}` / `$env:USERPROFILE` → `home_dir`（与 bash 侧同一条线）；
+  **不带引号的变量路径**（wharflab 的 `expandable_bareword` 节点：`$HOME\.bashrc`、
+  `$env:USERPROFILE\…`）= 变量部分 + 尾部裸词拼接成同一个实参。已知变量只有
+  `$HOME` / `${HOME}` / `$env:USERPROFILE` → `home_dir`（与 bash 侧同一条线）；
   其余 `$var`、`$(…)` 子表达式、`@splat`、成员访问、方法调用、类型转换、运算 → 该值 `Unknown`。
   双引号里的 `$(…)`：**里面的命令照常被遍历**，但它作为值是 `Unknown`（镜像 bash 侧"命令
-  替换里的命令继续解析、值未知"）。逗号列表 `a, b` 展开成多个值；相邻无分隔的 token 拼接成
-  一个值（`` C:\Program` Files\x ``）。
+  替换里的命令继续解析、值未知"）。逗号列表 `a, b` 展开成多个值（wharflab 里裸词逗号列表
+  是 `bareword_argument_list` 节点，逐元素展开）；相邻无分隔的 token（`/flag:"$($x)"` 这类）
+  由 wharflab 折成 `concatenated_command_argument` 单个实参。
 - **路径**（`paths.rs`）：`~` / `~/` / `~\` → 主目录 → 反斜杠统一 → 盘符 / UNC / `\\?\` 交给
   bash 侧 `resolve::win_to_bash` → 当前盘根规则（§4.2）→ `resolve::normalize`（拼当前
   位置、折叠 `.` / `..`、按 `case_insensitive_paths` 折叠大小写）。provider 路径
@@ -221,15 +273,19 @@ bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`
 
 **绑定规则**（`binder.rs`，按实测的 PS 绑定语义）：
 
-- `-Name value`、`-Name:value`（冒号连写）、`-Name:$false`（开关带值：`$false` / `0` 关、其余
-  开）。`-Name=value` **不是参数语法**，整个词是位置实参。
+- `-Name value`、`-Name:value`（冒号连写；语法树里是参数后一个匿名 `:` 元素）、`-Name:$false`
+  （开关带值：`$false` / `0` 关、其余开）。`-Name=value` **不是参数语法**（`=`
+  在 wharflab 的参数 token 字符表里，整个词是一个 `command_parameter`），按位置实参处理。
 - **唯一前缀缩写**：`-dest` → `-Destination`、`-r` → `-Recurse`。缩写对照"该 cmdlet 的全部
   参数 ∪ 通用参数"解析；不唯一（`-f` 对 `Filter` / `Force`、`-p` 对 `Path` / `PipelineVariable`，
   实测真 PS 报"参数名有歧义"）或查无此参 → 该词忽略、不吞下一个词。
 - **位置实参**按声明顺序填空槽，**每个槽只收一个实参**；位置实参多于空槽 → 绑定失败，真实
   PS 整条命令不执行 → **不产出任何动作**（实测 `Remove-Item A B` 报"找不到接受参数 B 的
   位置形式参数"；多路径要写 `A,B`）。
-- 逗号列表 `a, b` / `"a", "b"` / `@('a','b')` → 同一个参数的多个值。
+- 逗号列表 `a, b` / `"a", "b"` / `@('a','b')` → 同一个参数的多个值。wharflab 把裸词逗号列表
+  折成 `bareword_argument_list` 节点（子元素逐个求值、逐个入列表）。
+- 相邻无分隔的 token（wharflab 折成 `concatenated_command_argument` 单节点）按"一个实参、
+  各片段求值拼接"处理；片段含变量 / `$(…)` → 整个值 `Unknown`。
 - `--%`（stop-parsing）之后的文本按空白切开，全部当位置实参。
 - `-WhatIf` / `-wi` 出现且未关 → 该命令的动作不产出（PS 真实语义：不执行）。
 
@@ -314,7 +370,7 @@ bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`
 
 ```
 src-tauri/src/proxy/safeguards/
-  ps_ast.rs            新增：tree-sitter 封装（Node 类型、parse_ps、长度与树深上限）；全模块只有它接触 tree-sitter
+  ps_ast.rs            新增：偏移不变预扫描（§2.1）+ tree-sitter 封装（Node 类型、parse_ps、长度与树深上限）；全模块只有它接触 tree-sitter。树按预扫描后的文本建、文本提取一律用原文（两者逐字节等长，偏移通用）
   ps_parser/           新增：PS 前端，与 action_parser/ 镜像
     mod.rs             parse_actions / run 入口、遍历器、位置状态机（§4.1）
     binder.rs          PS 参数绑定器（§6）
@@ -343,7 +399,9 @@ src-tauri/src/proxy/safeguards/
 
 ## 13. 已知限制与后续
 
-- 语法包缺口（§2 表）：合法命令变成 `Unavailable`（吵但不漏）。
+- 语法包缺口（§2.2 表）：合法命令变成 `Unavailable`（吵但不漏）。
+- 预扫描的字符串数据值残留（§2.1）：here-string 正文里恰有一行 `--` 会被改写；只影响字符串
+  数据值，不影响任何动作与判定。
 - `cmd /c`、`Start-Process`、`Invoke-Command`、`Start-Job`、.NET 静态方法：不产出动作。
 - 管道喂给删除 cmdlet（`Get-ChildItem C:\x | Remove-Item -Recurse`）：目标来自上游对象，
   按未知跳过（与 bash 侧 `find | xargs rm` 对位）。要做就是一层管道数据流分析，单独立项。
@@ -369,3 +427,12 @@ src-tauri/src/proxy/safeguards/
 | `<` 按语法树处置 | 保留算子，恒语法错 | 真 PS 解析错误 + CC 分类器 |
 | 无 D-3 / D-4 / D-5 | 新增三条决定 | 设计收口 |
 | 无 `\x` = 当前盘根 | 新增 | `Resolve-Path \Windows` |
+
+**第二轮（同日晚，语料扩充后）**：
+
+| 第一轮结论 | 第二轮修订 | 依据 |
+|---|---|---|
+| 语法选 airbus-cert 0.26.6 | **改选 wharflab `tree-sitter-pwsh` 0.38.1 + 偏移不变预扫描（§2.1）** | airbus 对不带引号的 `$HOME\x` / `$env:USERPROFILE\…` 变量路径族恒 ERROR（`$HOME\.bashrc` → member_access+ERROR），正是目标用户场景的主流写法；5072 条合计误拒 127 vs 44（2.50% vs 0.87%），智能体日常语料 33 vs 4 |
+| wharflab 因独立 `--` 落选 | `--` 与连写引号值用 1:1 字节预扫描修掉；语义漂移对动作提取为零 | §2.1；`f -- C:\x` / `Write-Output -- x` 等 10 项探针；两轮全语料复跑 |
+| 缺口表 7 行（airbus 视角） | 换成 wharflab 视角的 §2.2（三元 / `??` 移出缺口表） | 第二轮逐条比对 |
+| 压测只跑过 airbus | 两候选压测对齐（`func_10k` / `switch_10k` 同败，其余全过）；wharflab 树更浅（4 vs 12 层/括号） | `depth` 模式实测 |
