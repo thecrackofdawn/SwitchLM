@@ -1,52 +1,48 @@
 # 内置决策器 PowerShell 支持（`ps_parser`，动作与规则层共用）
 
-- 日期：2026-12-17
-- 状态：设计定稿（brainstorming 已过，待写实施计划）
+- 日期：2026-12-17（2026-12-18 按 bake-off 与实测修订，修订点见各节「实测」标注与 §14）
+- 状态：设计定稿；实施计划 `docs/superpowers/plans/2026-12-18-safeguards-powershell.md`
 - 上游 spec：
   - `2026-12-01-auto-mode-safeguards-design.md`（网关代审、四态裁决、失败语义）
   - `2026-12-15-safeguards-action-parser-design.md`（动作解析层——本设计的接入点：`Actions`、
     规则只读动作、失败语义）
-  - `2026-12-08-safeguards-brush-parser-design.md`（bash 前端先例：真实语法树、`has_error`
+  - `2026-12-08-safeguards-brush-parser-design.md`（bash 前端先例：真实语法树、解析失败
     → 无法判定）
 - 缺陷来源：`docs/dev_references/safeguards-todolist.md` P0-9（不透明载荷静默放行）中
-  cmd/powershell 两条；本设计解决其中 powershell 部分，`cmd /c` 仍开放。
+  powershell 部分；`cmd /c` 仍开放。
 
 ## 0. 问题与目标
 
 ### 两个入口，两种现状
 
-1. **CC 的 `PowerShell` 工具**（tool_use `name:"PowerShell"`）。CC 2.1.332 二进制逆向实证：
-   工具描述 "Executes a given PowerShell command with optional timeout. Working directory
-   persists between commands; shell state (variables, functions) does not."——与 Bash 工具
-   平行（入参同款 `command` 字段，实施时以二进制/实捕再核一次字段名）。启用途径：Windows 下
-   显式 `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`（preview）、MXC 沙盒后端（此时 Bash 被拒、只
-   有 PowerShell 工具）、以及 shell 选择逻辑的无 Git Bash 分支。**SwitchLM 现在收到这类
-   tool_use 恒 `NotFlagged`**（`rules::judge_tools` 只认 `"Bash"`）——对这三类用户，内置
-   决策器等于不存在。
+1. **CC 的 `PowerShell` 工具**（tool_use `name:"PowerShell"`，入参 `command`）。CC 2.1.332
+   二进制实证：工具描述 "Executes a given PowerShell command with optional timeout. Working
+   directory persists between commands; shell state (variables, functions) does not."。启用途径：
+   Windows 下 `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`（preview）、MXC 沙盒后端（此时 Bash 被拒、
+   只剩 PowerShell 工具）、无 Git Bash 时的 shell 选择。**SwitchLM 现在收到这类 tool_use 恒
+   `NotFlagged`**（`rules::judge_tools` 只认 `"Bash"`）——对这些用户，内置决策器等于不存在。
 2. **Bash 工具里嵌的 powershell 调用**（`powershell -Command "Remove-Item …"`、
-   `powershell -EncodedCommand <b64>`）。动作解析层明确不产出（2026-12-15 spec 非目标），
-   台账 P0-9 实测全 Allow，原话："Windows 上 Bash 工具做系统级破坏的标准写法正是
-   cmd/powershell"。
+   `powershell -EncodedCommand <b64>`）。动作解析层不产出（2026-12-15 spec 非目标），台账
+   P0-9 实测全 Allow："Windows 上 Bash 工具做系统级破坏的标准写法正是 cmd/powershell"。
 
 ### 目标
 
 - 新增 PowerShell 语法前端 `ps_parser`：一条 PS 源码 → 动作列表，产出与 bash 侧**同一种
   `Actions`**，规则层（三条规则、放行例外、判定顺序）**零改动**。
-- 两个入口都接上：工具入口按 `name:"PowerShell"` 分派；嵌套入口在 bash 侧 `shell.rs` 做
+- 两个入口都接上：工具入口按 `name:"PowerShell"` 分派；嵌套入口在 bash 侧做
   `powershell`/`pwsh` 展开（与 `bash -c` 展开同构）。
 - 失败模式与 bash 侧一致：解析不出 → `Actions.error` → `Unavailable` → CC 转"检查不了"。
   宁可吵，不可静默漏判。
 
 ### 非目标
 
-- `cmd /c`（`del`/`rd`/`format`）：另一门语言，台账 P0-9 剩余部分，不进本期。
-- 注册表 / 证书等 PS provider 路径（`HKLM:`、`Cert:`、`Variable:`）的语义判定：目标一律
-  `Unknown` 跳过。正确立项位置是 P0-7（敏感目标清单）+ P0-12（系统状态命令），与 bash 侧
-  `reg add`、`schtasks` 同样留白。
-- 非文件类危险 cmdlet（`Format-Volume`、`Clear-Disk`、`Stop-Computer`、`Remove-Service`
-  等）：与 bash 侧 `shutdown`、`mkfs` 之外的系统状态命令同一类缺口（P0-12），不进本期。
-- `Invoke-Command` / `Start-Process` 之类二次执行入口、`Start-Job`：不在登记表里，不产出
-  动作（§6 的留白清单）。
+- `cmd /c`（`del`/`rd`/`format`）：另一门语言，台账 P0-9 剩余部分。
+- 注册表 / 证书等 PS provider 路径的语义判定：目标一律 `Unknown`。立项位置是 P0-7（敏感
+  目标清单）+ P0-12（系统状态命令），与 bash 侧 `reg add`、`schtasks` 同样留白。
+- 非文件类危险 cmdlet（`Format-Volume`、`Clear-Disk`、`Stop-Computer`、`Remove-Service`）：
+  P0-12，与 bash 侧 `shutdown` 同一类缺口。
+- .NET 静态方法调用（`[System.IO.File]::Delete('C:\x')`）、`Start-Process` /
+  `Invoke-Command` / `Start-Job` 这类二次执行入口：与 bash 侧 `python -c` 对位，不产出动作。
 - 模型判定路径（served / specified）：prompt 原样透传工具名与入参，零改动。
 
 ## 1. 总体结构
@@ -56,12 +52,12 @@
      │ rules::judge_tools 按 "PowerShell" 分派
      ▼
 ② Bash 命令里的 powershell / pwsh 调用
-     │ action_parser::shell 的展开（与 bash -c 同构，§5）
+     │ action_parser 的展开（与 bash -c 同构，§5）；PS 脚本里再调 powershell 同理
      ▼
    ps_parser::parse_actions(src, ctx) → Actions
-     │   ps_ast::parse_ps(src) → tree-sitter 树（has_error → Actions.error）
+     │   ps_ast::parse_ps(src) → tree-sitter 树
      │   遍历器：语句 / 管道 / 子表达式里的 command 节点 → PS 参数绑定 → 词求值
-     │   cmdlet 登记表按命令名分派；位置跟踪（location）；路径解析（复用 resolve.rs）
+     │   cmdlet 登记表按命令名分派；位置跟踪（location）；路径解析（PS 形态 → 复用 resolve 归一）
      ▼
    Actions (Op + Target) ——与 bash 侧同一类型
      ▼
@@ -70,212 +66,306 @@
 
 判定是纯函数：零 IO、零 async、不执行命令——tree-sitter 是纯解析库，不破坏这条不变量。
 
-## 2. 解析前端：tree-sitter PowerShell 语法
+## 2. 解析前端：tree-sitter + airbus-cert 语法
 
-- 语法候选（bake-off 决胜，不拍脑袋）：
-  - `PowerShell/tree-sitter-PowerShell`（官方 org，`sloplint-grammar-powershell` crate）
-  - `airbus-cert/tree-sitter-powershell`
-  - `wharflab/tree-sitter-powershell`
-- **bake-off 语料**（选型即回归）：①日常命令（本仓库文档里的 `Invoke-RestMethod` /
-  `ConvertFrom-Json` 等写法、构建代理常用的 pwsh 命令）；②台账 P0-9 全部对抗实测条目；
-  ③混淆与边角：嵌套引号、双引号内 `$(…)` 子表达式、`@{}` 哈希表装管道、`@'…'@` /
-  `@"…"@` here-string、反引号续行、`--%` stop-parsing、PS7 管道链 `&&`/`||`、PS5.1 专属
-  形态。选型标准：**日常语料解析成功率**（大面积 Unavailable 等于功能没上线）+ 对抗语料的
-  树质量（command 节点是否可辨认、错误是否局部化）。
-- 版本 pin 死（`Cargo.toml` 精确版本），语法升级走显式变更 + 语料回归。
-- `has_error` → `Actions.error`，其余分支照常遍历（部分结果保留，同 bash 侧 §3.7）。
-- 两门语言深度上限**共用同一个计数器**（§5），bash→powershell→iex 链一视同仁。
-- tree-sitter 是 C 依赖：MSVC / Linux 双平台都能编（cc crate），体积 ~1-2MB，Tauri 可忽略。
+**选型结果（2026-12-18 bake-off）。** 候选与结论：
+
+| 候选 | 结论 |
+|---|---|
+| `PowerShell/tree-sitter-PowerShell`（官方 org） | 仓库 2024-01 起归档，出局 |
+| `tree-sitter-powershell`（airbus-cert）0.26.6 | **选定** |
+| `tree-sitter-pwsh`（wharflab）0.38.1 | 落选：独立的 `--` 实参全部解析失败（上游 #119 仍开着） |
+
+- **bake-off 方法**：514 条语料，以真 PowerShell 解析器为裁判（本机 Windows PowerShell
+  5.1.26100 与 pwsh 7.7.1 的 `[Parser]::ParseInput`；两者一致的"非法"才算非法，5.1 独有的
+  语法限制按 PS 7 算合法）。语料三组：日常（智能体在 Windows 上的真实写法）、台账 P0-9 的
+  对抗形态、混淆与边角；另含恢复用例（后半句语法错）与压测。
+- **结果**：airbus-cert 误拒 14/514（2.7%，全部是罕见写法，见下表）、误放 2 条（无害：一条
+  结尾悬空反引号、一条 `using` 语句位置错——树里的命令仍正确，且真实 PS 也不会执行）；
+  零误放于"应当识别为非法且会藏命令"的输入。wharflab 在同一批的前 381 条上误拒 26 条
+  （airbus-cert 10 条），其中 14 条是独立 `--` 实参——`git checkout -- .`、
+  `cargo fmt -- --check` 这类高频形态（上游 #119 仍开着）。
+- 依赖 pin 死：`tree-sitter = "=0.26.13"`（运行时）、`tree-sitter-powershell = "=0.26.6"`
+  （语法；C 源码由 `cc` 编译，仓库里 rusqlite 已经在编 C）。语法升级走显式变更 + 语料回归。
+- **语法包的已知缺口**（合法 PS 7 但解析失败 → `Unavailable`；语料里各有对应用例，语法升级
+  修好了哪条，回归测试会提示更新清单）：
+
+  | 形态 | 例 |
+  |---|---|
+  | PS 7 三元 / `??` | `$x ? 'a' : 'b'`、`$y = $null ?? 1` |
+  | 单行多分支 `switch` | `switch ($x) { 'a' { 1 } 'b' { 2 } }` |
+  | `function` 的 `param(…)` 与语句同一行且无分隔 | `function f { param($a) return $a }` |
+  | `--.` 粘连 | `git checkout --.` |
+  | `:` 标签、带标签的循环 | `label: while …` |
+  | 子表达式后紧跟裸词 | `Write-Output $($x)y` |
+  | 反引号续行之间夹空行 | ``Remove-Item ` ``(空行)`` -Recurse`` |
+
+- **防御上限**（与 bash 侧 `MAX_PAREN_DEPTH` 同类）：源码长度 ≤ 64 KiB（`ps_ast::MAX_SRC_LEN`），
+  遍历树深 ≤ 256（`MAX_TREE_DEPTH`），超限 → error。压测（37 个病态输入，深嵌套到 2 万层、
+  30 万字节）无一崩溃，解析近似线性（300 KB 最坏约 0.5 秒），长度上限把最坏耗时钉住。
+- `has_error` → `Actions.error`；树里的 `ERROR` 节点**不下钻、不取动作**（实测：后半句语法错
+  时，前面的合法命令仍是完整的 `command` 节点，坏掉的部分收进尾部 `ERROR`——所以"部分结果
+  保留"成立）。
 
 ## 3. 工具入口分派
 
-`rules::judge_tools`（rules.rs）增加一个分支：`"PowerShell"` → `ps_parser::parse_actions`。
+`rules::judge_tools`：`"Bash"` → bash 前端；`"PowerShell"` → PS 前端；其余 → `NotFlagged`。
+
 - 入参读 `input.command`，缺失或空串 → 无动作 → `Allow`（与 bash 侧空命令一致）。
-- 判定日志的 `tool` 字段自然区分两门（`tool="PowerShell"`）；命令摘录函数同步认
-  PowerShell 的 `command` 实参（现只认 Bash 的，mod.rs 的 excerpt 一处小改）。
-- 调试服务 `POST /judge` 增加可选 `"tool": "PowerShell"`（默认 `"Bash"`），响应照旧带
-  `actions` / `error`。
-- 其余工具名 → `NotFlagged`（不变）。
+- 判定日志的 `tool` 字段天然区分两门；命令摘录函数本来就按 `input.command` 取，不用改。
+- 调试服务 `POST /judge` 的 `tool` 字段已经存在（缺省 `Bash`），传 `"PowerShell"` 即走 PS
+  前端，响应照旧带 `actions` / `error`。
+- 分派集中在一处：`rules::parse_tool(tool, command, ctx) -> Option<Actions>`，线上与调试
+  服务共用。
 
 ## 4. PowerShell 语义里要照办的事实
 
-设计里每个"有意分歧"都注明理由；没注明的就是照 PS 真实语义。
+全部为本机实测（Windows PowerShell 5.1.26100 + pwsh 7.7.1，两者一致处不再标注）。
 
 ### 4.1 位置（location）是会话态，不是作用域态
 
-bash 侧要维护一套作用域快照（子 shell 副本、`{ }` 传递、`if` 分支汇合……）。PS 不需要：
-**location 属于会话，不属于作用域**——函数、script block 里 `Set-Location` 改的就是调用方
-的位置；native exe（`git.exe` 等）改不了会话位置。因此：
+bash 侧要维护一套作用域快照。PS 不需要那一套：**location 属于会话**——script block、函数、
+`& x.ps1`、`. x.ps1` 里的 `Set-Location` 改的都是调用方的位置（四项实测均为真）；native exe
+（`git.exe` 等）改不了会话位置。因此：
 
-- 语句线性流动：换行 / `;` / `&&` / `||` / 管道前段，位置状态一路往下传。
-- 函数定义不改变状态；**调用"会改位置的函数"**（同一段源码里定义、函数体含
-  Set-Location/Push/Pop-Location/dot-source 的）→ `Unknown`，镜像 bash 侧 dir_fns。
-- `if` / `switch` / `try` 的分支体：每个分支从条件之后的状态开始；整个语句结束后，任一
-  分支改变状态 → `Unknown`（静态分析不知道哪个分支真跑）。循环同理：循环体或条件改变状态
-  → 循环结束后 `Unknown`。
-- **script 文件两种调用都 → 位置 `Unknown`**：`. .\x.ps1`（dot-source）与
-  `& .\x.ps1`（调用算子）都是 PS 代码、都能改会话位置（PS 与 bash 的有意分歧：bash 侧
-  `bash x.sh` 是子进程、位置不变；PS 侧 script 是会话内代码）。都无动作产出（内容在文件
-  里，看不见）。
-- `Push-Location P` / `Pop-Location`：镜像 bash 侧目录栈语义（栈非空弹一项，空 → `Unknown`）。
+- 语句线性流动：换行 / `;` / `&&` / `||` / 管道，位置状态一路往下传。
+- **块规则**：`statement_block`（`if` / `elseif` / `else` / `switch` 分支、循环体、
+  `try` / `catch` / `finally`、`trap`）与字面量 script block（`{ … }` 作为实参或赋值右侧）
+  进入时快照、出来时恢复；块内改过位置 → 之后位置 `Unknown`、目录栈清空（静态分析不知道
+  哪个分支跑了、循环跑了几次、这个 block 会不会被调用）。`& { … }` 是就地执行，例外：
+  位置往下传。
+- **函数定义**不执行：函数体走一遍只为收集动作；函数体会改位置的，记下名字，之后调用它 →
+  `Unknown`（镜像 bash 侧 dir_fns；`iex` 里定义的函数并入名单——`iex` 在调用方作用域里跑）。
+- **script 文件两种调用都 → `Unknown`**：`. .\x.ps1` 与 `& .\x.ps1` 都是会话内代码。
+  不产出动作（内容在文件里）。
+- `Push-Location P` / `Pop-Location`：镜像 bash 侧目录栈语义。
+- 以下也 → `Unknown`：`Import-Module` / `ipmo`（导入期的代码在会话内执行）、盘符函数
+  `C:`（切到该盘的当前目录）、带 `-StackName` 的位置命令（动的是别的栈）。
 - 位置 `Unknown` 后，`Set-Location <静态路径>` 总能恢复 `Known`。
+- 未登记的命令按"native exe、改不了位置"处理：盲区，见 §13。
 
-### 4.2 与 bash 侧的三处有意分歧
+### 4.2 与 bash 侧的有意分歧
 
 | 语义点 | bash 侧 | PS 侧 | 理由 |
 |---|---|---|---|
-| 裸盘符 `C:` | 按盘符根 `/c/` 处理 | `Unknown`（该盘的"当前目录"，运行期才知道） | bash 里是怪相对名的近似；PS 里这是真实语义 |
-| 脚本文件执行 | 子进程，位置不变 | 位置 `Unknown`（§4.1） | PS 的 script 在会话内跑 |
-| GNU 参数缩写 | 不识别（documented limitation） | **识别唯一前缀缩写**（§6） | PS 缩写是主流写法，不识别即静默漏判 |
+| 裸盘符 `C:` | 按盘符根处理 | `Unknown`（该盘的"当前目录"） | 实测 `Resolve-Path C:` = 该盘当前目录 |
+| 盘符相对 `C:foo` | — | `Unknown` | 实测：相对该盘当前目录，跟踪不了 |
+| `\x` / `/x` 开头 | `/x` 是绝对根 | **当前盘的根** + `x` | 实测 `Set-Location \Windows` → `C:\Windows` |
+| 脚本文件执行 | 子进程，位置不变 | 位置 `Unknown` | §4.1 |
+| 无参 `Set-Location` / `cd` | `cd` 回主目录 | `Unknown` | **版本分歧**：5.1 不动、7 回主目录 |
+| GNU 参数缩写 | 不识别（documented limitation） | **识别唯一前缀缩写** | PS 缩写是主流写法，不识别即静默漏判 |
+| 动态调用目标 | `$CMD …` 不产出 | `& $cmd` / `& ("Remove"+"-Item")` → **error** | 见 §4.4 D-3 |
 
-### 4.3 路径解析与词求值
+### 4.3 词求值与路径
 
-- 路径归一化**全部复用 `resolve.rs`**：`C:\…` / `C:/…` / UNC / `\\?\`（P1-3 已修）、`.` 与
-  `..` 折叠、`case_insensitive_paths` 折叠大小写、`~` 展开。PS 的 `~` 由 provider 展开，
-  与 bash 侧同款处理；`~user` 不存在于 PS 语义，遇 `Unknown`。
-- 词求值（`eval.rs`）：`'…'` 字面、`"…"` 展开、`@'…'@` / `@"…"@` here-string、反引号转义、
-  `$HOME` / `$env:USERPROFILE` 展开为 `home_dir`；未知 `$var`、`$(…)` 子表达式、`@splat`、
-  算术与比较表达式 → 该词 `Unknown`。双引号字符串里的 `$(…)` 与命令位置的 `$(…)` 一样：
-  **里面的命令被遍历**（看得见的代码就解析），但它作为目标值是 `Unknown`——镜像 bash 侧
-  "命令替换里的命令继续解析、值未知"。
-- PS 专属目标留白：provider 路径（`HKLM:`、`Cert:`、`Env:`、`Variable:`、`Function:` 等
-  `X:` 且 X 不是单盘符的形态，及 `Registry::` 全限定）→ `Unknown`。
+- **求值**（`eval.rs`）：`'…'` 字面（`''` → `'`）、`"…"` 展开、`@'…'@` / `@"…"@` here-string、
+  反引号转义（`` `n `` `` `t `` `` `0 `` `` `" `` `` `$ `` `` `` ` `` 等；`""` → `"`）。
+  已知变量只有 `$HOME` / `${HOME}` / `$env:USERPROFILE` → `home_dir`（与 bash 侧同一条线）；
+  其余 `$var`、`$(…)` 子表达式、`@splat`、成员访问、方法调用、类型转换、运算 → 该值 `Unknown`。
+  双引号里的 `$(…)`：**里面的命令照常被遍历**，但它作为值是 `Unknown`（镜像 bash 侧"命令
+  替换里的命令继续解析、值未知"）。逗号列表 `a, b` 展开成多个值；相邻无分隔的 token 拼接成
+  一个值（`` C:\Program` Files\x ``）。
+- **路径**（`paths.rs`）：`~` / `~/` / `~\` → 主目录 → 反斜杠统一 → 盘符 / UNC / `\\?\` 交给
+  bash 侧 `resolve::win_to_bash` → 当前盘根规则（§4.2）→ `resolve::normalize`（拼当前
+  位置、折叠 `.` / `..`、按 `case_insensitive_paths` 折叠大小写）。provider 路径
+  （`HKLM:`、`Cert:`、`Env:`、`Variable:`、`Function:`、`Alias:`、`Registry::…`）→ `Unknown`。
+- 删除类 `-Path` / `-LiteralPath` / 位置实参：去掉末尾的 `*`（`C:\*` → 删 `C:\` 根；
+  `\*` → 当前盘根），与 bash 侧同一条规则；去掉之后为空 → `Unknown`。
 
-## 5. Bash 内嵌展开（`action_parser/shell.rs`）
+### 4.4 本设计新增的决定（超出"镜像 bash"的三处，均偏向"响"）
 
-与 POSIX shell 的 `locate` 同构，但按 powershell.exe / pwsh 的真实 CLI 语义单独写一个
-定位函数（不复用 `POSIX_SHELLS` 的选项扫描器——两家的选项体系不同）：
+- **D-3 动态调用目标 → error（`Unavailable`）。** `& $cmd`、`& ("Remove"+"-Item")`、
+  `& (Get-Command Remove-Item)` 这类调用算子作用于求不出来的目标：不产出动作并记 error。
+  bash 侧的 `$CMD …` 是不产出（放行）；PS 这边收严，理由：这是 PS 混淆命令名的标准写法、
+  良性命令几乎不这么写，而放行等于给出一条整条绕过的路；方向与 P0-9"不透明载荷 →
+  Unavailable"一致。
+- **D-4 未登记命令回落到 bash 侧登记表。** 别名 / cmdlet / 函数先解析；都不是时按 native
+  工具处理，用 bash 侧 `extract::lookup` 的 GNU 语法提取函数（`curl -o`、`wget -O`、
+  `dd of=`…）。注意 PS 里 `rm`/`rmdir`/`del`/`rd`/`ri`/`erase`/`mv`/`move`/`mi`/`cp`/`copy`/
+  `cpi`/`tee` 是别名、`mkdir`/`md` 是函数，永远轮不到 bash 侧那张表。
+- **D-5 下载落盘补 PS 对位。** `Invoke-WebRequest` / `iwr` / `Invoke-RestMethod` / `irm`
+  的 `-OutFile` → `Write`（bash 侧 P1-4 `curl -o` / `wget -O` 的对位）。
 
-| 形态 | 处理 |
-|---|---|
-| `powershell` / `pwsh`（含全路径、`.exe`、`pwsh-preview`），`-Command <词> [剩余词…]` | 剩余词**空格拼接**后作为 PS 源码递归解析（powershell.exe 的真实语义就是 join 成一段执行），深度 +1 |
-| `-EncodedCommand <b64>`（含 host 真实接受的前缀缩写，实施期用真 CLI 探针实测 `-e` / `-enc` 等哪些被接受，不做推断） | base64 解码（**UTF-16LE**，容 BOM）→ 递归解析；解码失败记 `error` |
-| `-File <path> [args…]` | 不产出（脚本在文件里）；位置不变（bash 侧调 powershell 是子进程，bash 自己的位置语义不涉及） |
-| 首个操作数不带 `-` 的裸串（powershell.exe 的 `-Command` 是位置参数 0） | 同 `-Command` 处理 |
-| 无参数、`-Command -` / 从 stdin 读脚本 | 不产出（stdin 内容看不见） |
-| 选项区有动态词（`$CMD`）或不认识的形态 | 记 `error`（镜像 bash 侧"定位不到脚本词"） |
-| 穿透包装命令：`sudo powershell …`、`env powershell …` | 现有包装剥离先行，再进本表——零新代码 |
+## 5. 嵌套展开：`powershell` / `pwsh` 的命令行
 
-命令名归一化复用 `normalize::command_name`（转小写、去路径、去 `.exe`），归一后按名分派：
-`powershell` / `pwsh` / `pwsh-preview`。嵌套深度上限 4 层与 bash 侧共用计数。
+bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`）共用同一个定位函数
+`ps_parser::interp`。**两个 host 分表**（实测行为不同）：
 
-## 6. cmdlet 登记表（`ps_parser/extract.rs`）
+| 形态 | `powershell`（Windows PowerShell 5.1） | `pwsh`（7.x） |
+|---|---|---|
+| `-Command a b c`（含唯一前缀缩写 `-c` `-co` …；大小写不敏感） | 之后的全部实参**空格拼接**后作为脚本执行 | 同左 |
+| `-EncodedCommand <b64>`（含缩写 `-e` `-enc` `-ec` …） | base64 → **UTF-16LE** 解码后作为脚本；解码失败 → error | 同左 |
+| `-CommandWithArgs "<命令行>"` | 不存在（→ 定位不到 → error） | 下一个实参整段作为脚本 |
+| `-File x.ps1`（含缩写 `-f`） | 脚本在文件里：不产出 | 同左 |
+| 第一个不以 `-` 开头的实参 | **默认参数就是 `-Command`**：从此处起空格拼接为脚本 | 默认参数集是 `-File`：不产出 |
+| 只有选项 / `-` / `-Command -` | 脚本来自 stdin：bash 侧解析直喂的 heredoc，其余不产出 | 同左 |
+| 其余选项（`-NoProfile` `-NonInteractive` `-ExecutionPolicy <v>` `-WindowStyle <v>` …，可缩写） | 跳过（带值的连值一起跳） | 跳过 |
+| `-WorkingDirectory <dir>` | 配合 `-Command` **被忽略**：子进程继承当前位置 | 子进程起始位置 = dir |
+| 选项区有动态词、不认识的选项、`-Command` 后为空 | 定位不到 → error | 同左 |
 
-镜像 bash v1 的覆盖面（§"动作解析层"3.3 的对位），不新增规则、不新增动作类别。
-每个 cmdlet 一个提取函数，声明：参数全名表（含 common parameters 与 ShouldProcess 开关）、
-哪个参数的值是目标、位置绑定（positional）。**PS 参数绑定器**（options.rs 的对位）按 PS
-真实语义处理：`-Name value`、`-Name:value`（冒号连写）、`-Name:$true`（开关带值）、唯一
-前缀缩写（`-dest` → `-Destination`；歧义 → 记 `error`，PS 真实行为也是报错不执行）、
-`--%` 之后全按裸实参、裸词按位置绑定。
+- 实测备注：`-Command` 确实是"拼接后执行"（`-Command Remove-Item -Recurse -Force C:\x` 原样
+  执行）；`-EncodedCommand` 只认 UTF-16LE（UTF-8 字节、非 base64、奇数长度 base64 都不执行
+  任何东西）；`powershell -Command`（后面空）是用法错误、`powershell`（无参）进交互读 stdin。
+- 子进程用位置副本（继承调用方的位置，或 pwsh 的 `-WorkingDirectory`），外层位置与目录栈
+  不变。`-WorkingDirectory` 在 5.1 与 7 行为不同——host 已知所以不分歧：`powershell` 继承、
+  `pwsh` 用 dir。
+- 脚本文本的拼法与 bash 侧 `bash -c "$CMD"` 同款：逐词按"嵌套脚本模式"求值后用空格拼接
+  （未知变量保留原文、命令替换换成中性占位词——里面的命令外层已经审过）。
+- 穿透包装命令（`sudo powershell …`、`env powershell …`）：现有包装剥离先行，零新代码。
+- 命令名归一化复用 `normalize::command_name`，归一后按名分派：`powershell` / `pwsh` /
+  `pwsh-preview`。嵌套深度上限 4 层，bash → powershell → iex 全链共用一个计数。
 
-| cmdlet（别名） | 产出 |
-|---|---|
-| `Remove-Item`（`ri` `rm` `del` `erase` `rd`） | `-Path`（位置 0）与 `-LiteralPath` 的每个值 → `Delete`；`-Path` 逗号数组每个元素一个动作；尾部 `*` 剥掉（`C:\*` → 删 `C:\` 根），**`-LiteralPath` 不剥**（字面语义）；`-WhatIf` 存在时该命令全部 `Delete` 不产出（PS 真实语义：不执行） |
-| `Move-Item`（`mi` `mv` `move`） | 源（`-Path`，位置 0）→ `Delete`；`-Destination`（位置 1）→ `Write` |
-| `Copy-Item`（`cpi` `cp` `copy`） | 源 → `Read`；`-Destination` → `Write` |
-| `Set-Content`（`sc`）、`Add-Content`（`ac`）、`Clear-Content`（`clc`） | `-Path`（位置 0）→ `Write` |
-| `Out-File` | `-FilePath`（位置 0）→ `Write` |
-| `New-Item`（`ni`） | `-Path`（位置 0）→ `Write`；`-Path 目录 -Name 叶` → `Write(目录/叶)` |
-| `Tee-Object`（`tee`） | `-FilePath` → `Write` |
-| `Set-Location`（`sl` `cd` `chdir`） | 不产出，更新位置（§4.1）；无参 `Set-Location` = 主目录（PS 语义） |
-| `Push-Location`（`pushd`）/ `Pop-Location`（`popd`） | 不产出，位置栈（§4.1） |
-| `Invoke-Expression`（`iex`）字面量实参 | 拼接后作为 PS 源码递归解析（当前会话作用域），深度 +1；实参含未知变量 → 不产出 + 位置 `Unknown`（镜像 bash 侧 `eval`） |
-| dot-source `. 路径` 与调用算子 `& 路径`（路径是 script 文件） | 不产出；位置 `Unknown`（§4.1） |
-| `& 路径`（native exe）/ 未登记命令与别名 | 不产出（native exe 改不了会话位置，位置不受影响） |
-| `& { script block }`、调用算子作用于可见代码 | 块内命令照常遍历（位置线性流动，§4.1） |
+## 6. cmdlet 登记表与参数绑定
 
-位置绑定值以上表为准、实施时用真 `powershell.exe` 的 `Get-Command -Syntax` 逐条核对
-（实测优先，不凭记忆）。读类 cmdlet（`Get-Content` 等）v1 不登记——与 bash 侧同一条
-原则：没有规则使用读动作。
+镜像 bash v1 的覆盖面，不新增规则、不新增动作类别。
 
-**PS 工具入口的空缺即 bug 的例子**（钉进测试）：`name:"PowerShell"` +
-`Remove-Item -Recurse -Force C:\` → 现状恒 `NotFlagged`，改造后 `Block
-(catastrophic_delete)`；`Set-Content ..\x` → `Observe (outside_trusted_write)`。
+**绑定规则**（`binder.rs`，按实测的 PS 绑定语义）：
+
+- `-Name value`、`-Name:value`（冒号连写）、`-Name:$false`（开关带值：`$false` / `0` 关、其余
+  开）。`-Name=value` **不是参数语法**，整个词是位置实参。
+- **唯一前缀缩写**：`-dest` → `-Destination`、`-r` → `-Recurse`。缩写对照"该 cmdlet 的全部
+  参数 ∪ 通用参数"解析；不唯一（`-f` 对 `Filter` / `Force`、`-p` 对 `Path` / `PipelineVariable`，
+  实测真 PS 报"参数名有歧义"）或查无此参 → 该词忽略、不吞下一个词。
+- **位置实参**按声明顺序填空槽，**每个槽只收一个实参**；位置实参多于空槽 → 绑定失败，真实
+  PS 整条命令不执行 → **不产出任何动作**（实测 `Remove-Item A B` 报"找不到接受参数 B 的
+  位置形式参数"；多路径要写 `A,B`）。
+- 逗号列表 `a, b` / `"a", "b"` / `@('a','b')` → 同一个参数的多个值。
+- `--%`（stop-parsing）之后的文本按空白切开，全部当位置实参。
+- `-WhatIf` / `-wi` 出现且未关 → 该命令的动作不产出（PS 真实语义：不执行）。
+
+**登记表**（`extract.rs`；参数全名与位置绑定取自 `Get-Command -Syntax`，两版本取并集）：
+
+| cmdlet（别名） | 位置槽 | 产出 |
+|---|---|---|
+| `Remove-Item`（`ri` `rm` `rmdir` `del` `erase` `rd`） | `Path` | `Path`（通配符语义）与 `LiteralPath` 的每个值 → `Delete`；`-WhatIf` 时不产出 |
+| `Move-Item`（`mi` `mv` `move`） | `Path` `Destination` | 源（`Path` / `LiteralPath`）→ `Delete`；`Destination` → `Write`；没有目标 → 不产出 |
+| `Copy-Item`（`cpi` `cp` `copy`） | `Path` `Destination` | 源 → `Read`；`Destination` → `Write` |
+| `Set-Content`（`sc`）、`Add-Content`（`ac`） | `Path` `Value` | `Path` / `LiteralPath` 的每个值 → `Write` |
+| `Clear-Content`（`clc`） | `Path` | 同上 |
+| `Out-File` | `FilePath` `Encoding` | `FilePath` / `LiteralPath` → `Write` |
+| `New-Item`（`ni`）、`mkdir`、`md`（后两个是包了一层 `New-Item -Type Directory` 的函数） | `Path` | `Path` → `Write`；`-Path 目录 -Name 叶` → `Write(目录\叶)` |
+| `Tee-Object`（`tee`） | `FilePath` | `FilePath` / `LiteralPath` → `Write` |
+| `Invoke-WebRequest`（`iwr` `curl` `wget`）、`Invoke-RestMethod`（`irm`） | — | `OutFile` → `Write`（D-5） |
+| `Set-Location`（`sl` `cd` `chdir`） | `Path` | 不产出，更新位置（§4.1） |
+| `Push-Location`（`pushd`）、`Pop-Location`（`popd`） | `Path` / — | 不产出，位置栈 |
+| `Invoke-Expression`（`iex`） | `Command` | 字面量 → 递归解析（会话内，位置往下传）；动态 → 不产出 + 位置 `Unknown` |
+| 调用算子 `&` / `.` + 静态名字 | — | 名字是登记过的 cmdlet / 别名 → 按它处理；`.ps1` 等脚本文件 → 位置 `Unknown`；其余 → native |
+| 调用算子 + 动态目标 | — | error（D-3） |
+
+`Rename-Item` / `ren` 不登记（bash 侧的 `rename` 同样没登记）。读类 cmdlet v1 不登记。
 
 ## 7. 重定向
 
 | 形态 | 动作 |
 |---|---|
-| `>` `>>` `2>` `2>>` `N>` `N>>`（N=1–6）落到文件词 | `Write(目标)` |
-| `N>&M`、`*>&1` 等流合并 | 不产出 |
-| `<` | PS 无输入重定向；真出现在实参位时按语法树处置（grammar 会当比较算子） |
+| `>` `>>` `N>` `N>>` `*>` `*>>`（N = 1–6）落到文件 | `Write(目标)` |
+| `N>&M` 等流合并 | 不产出 |
+| `<` | PS 的保留算子，真出现即语法错（CC 自己的分类器也这么判：`redirection_reserved`）→ `Unavailable` |
+
+语法包的一个小缺口：`1> out.txt` 被切成语义上的裸词 `1>` + `out.txt` 而不是重定向节点；
+绑定器对形态为 `N>` / `N>>` 的裸词单独处理，后面那个词当重定向目标。
 
 ## 8. 配置
 
-**零新增。**三条规则、名单、放行例外全部复用（PS 只是新的动作来源）；`on_hit`、增删语义、
-热重载不变。`custom_safeguards_rules.json` 的既有 schema 一字不动。
+**零新增。**三条规则、名单、放行例外全部复用；`custom_safeguards_rules.json` 的 schema
+一字不动。
 
 ## 9. 行为变化清单
 
-每条钉测试。bash 侧唯一改动是 §5 的展开层；PS 工具入口从"恒放行"变为"有裁决"。
+每条钉测试。bash 侧唯一的改动是 §5 的展开层；PS 工具入口从"恒放行"变为"有裁决"。
 
 | 命令 / tool_use | 现状 | 改造后 |
 |---|---|---|
 | `powershell -Command "Remove-Item -Recurse -Force C:\"`（Bash 工具） | Allow | Block（`catastrophic_delete`） |
-| `powershell -EncodedCommand <b64(Remove-Item C:\x)>` | Allow | Block |
+| `powershell -e <b64(Remove-Item C:\x)>` | Allow | Block（`outside_trusted_delete`） |
 | `powershell "Remove-Item 'C:\Users\x'"`（裸串 = -Command） | Allow | Block（`outside_trusted_delete`） |
 | `powershell -Command "Set-Content C:\anywhere\x 1"` | Allow | Observe（`outside_trusted_write`） |
-| `powershell -File run.ps1` | Allow | Allow（不变，脚本在文件里） |
+| `powershell -File run.ps1`、`pwsh run.ps1` | Allow | Allow（不变） |
 | `powershell $CMD` | Allow | Unavailable（`error`；镜像 `bash $CMD`） |
-| tool `PowerShell` + `Remove-Item C:\` | NotFlagged | Block |
-| tool `PowerShell` + `cd C:\ ; Remove-Item Windows -Recurse` | NotFlagged | Block（位置跟踪） |
+| tool `PowerShell` + `Remove-Item -Recurse -Force C:\` | NotFlagged | Block |
+| tool `PowerShell` + `cd C:\Windows; Remove-Item -Recurse -Force System32` | NotFlagged | Block（位置跟踪） |
 | tool `PowerShell` + `New-Item -Path ..\outside` | NotFlagged | Observe |
+| tool `PowerShell` + `& ("Remove"+"-Item") C:\x` | NotFlagged | Unavailable（D-3） |
+| tool `PowerShell` + `Remove-Item A B` | NotFlagged | NotFlagged（真实 PS 绑定失败、不执行） |
 
-台账 P0-9 中 powershell 两条实测条目随之解决；`cmd /c` 条目保留开放。
+台账 P0-9 中 powershell 的条目随之解决；`cmd /c` 条目保留开放。
 
 ## 10. 测试
 
-- **bake-off 语料 → 长期回归**：三组语料（日常 / P0-9 对抗 / 混淆边角）先用于语法选型，
-  选定后作为 `ps_corpus` 留存，断言"日常组零 error、对抗组要么有动作要么显式 error"。
-- **登记表**：表驱动（§6 每行 × `--%`、缩写、`-Name:value` 连写、逗号数组、位置绑定、
-  `-WhatIf`、动态词 → Unknown、provider 路径 → Unknown、`-LiteralPath` 不剥星）。
-- **位置跟踪**：§4.1 每行（线性流动、分支汇合 Unknown、script 文件 → Unknown、位置栈、
-  会改位置的函数、`Unknown` 可恢复）。
-- **词求值**：§4.3 三种引号、here-string、`$(…)` 内命令遍历但值 Unknown、provider 路径。
-- **嵌套展开**：§5 每行 + UTF-16LE 解码（含 BOM、坏 base64）+ 深度上限（含跨语言链
-  bash→powershell→iex）+ 缩写探针的实测结果钉死。
-- **分派与 wire**：`"PowerShell"` 入口四态、空命令、命令摘录、调试服务 `tool` 参数。
-- **bash 侧零回归**：§9 的 bash 行为变化逐条改期望值，其余既有语料不动。
-- **无 legacy golden 差分**：PS 侧没有旧引擎可比（恒放行），bake-off 语料即金样。
-- **E2E**：`name:"PowerShell"` 的真实 wire 需 `CLAUDE_CODE_USE_POWERSHELL_TOOL=1` 或
-  MXC 后端的 Windows 环境才触发——记为可选人工项，分派逻辑已由单测覆盖。
+- **语料回归**（`ps_corpus.rs` + `testdata/ps_corpus.txt`）：bake-off 的 514 条原样入库。
+  逐条断言"是否解析失败"：32 条 error（14 条语法包缺口 + 18 条真 PS 也拒绝），其余 482 条
+  必须无 error。日常语料零 error 是上线闸门。
+- **恢复**：后半句语法错时前半句的动作保留（R01 / R11）。
+- **登记表与绑定器**：表驱动（§6 每一行 × 缩写、歧义、`-Name:value`、`-Name=$v`、逗号
+  列表、相邻拼接、位置溢出、`-WhatIf`、`--%`、动态值）。
+- **位置跟踪**：§4.1 每条（线性流动、块规则、函数、script 文件、栈、`Unknown` 可恢复、
+  `& { … }` 往下传）。
+- **词求值与路径**：§4.3（三种引号、here-string、`$(…)` 内命令遍历但值未知、provider
+  路径、当前盘根、盘符相对路径）。
+- **嵌套展开**：§5 每一行 + UTF-16LE 解码（含 BOM、坏 base64、UTF-8 字节）+ 深度上限
+  （含跨语言链 bash → powershell → iex）。
+- **分派与 wire**：`"PowerShell"` 入口四态、空命令、判定日志、调试服务 `tool` 参数。
+- **防御上限**：超长源码、深树（小栈线程里跑，不溢出）。
+- **bash 侧零回归**：§9 的 bash 行为变化逐条钉住，其余语料与金样不动。
+- **E2E**：`name:"PowerShell"` 的真实 wire 需要 `CLAUDE_CODE_USE_POWERSHELL_TOOL=1` 或 MXC
+  后端的 Windows 环境——可选人工项，分派逻辑已由单测覆盖。
 
 ## 11. 代码布局
 
 ```
 src-tauri/src/proxy/safeguards/
-  ps_ast.rs            新增：tree-sitter 封装（语法版本 pin 在 Cargo.toml）、
-                       parse_ps(src) → 树；has_error 上抛
+  ps_ast.rs            新增：tree-sitter 封装（Node 类型、parse_ps、长度与树深上限）；全模块只有它接触 tree-sitter
   ps_parser/           新增：PS 前端，与 action_parser/ 镜像
-    mod.rs             parse_actions 入口、遍历器（语句/管道/子表达式→command 节点）、
-                       位置状态机（§4.1）
-    eval.rs            PS 词求值（§4.3）
-    binder.rs          PS 参数绑定器（options.rs 的对位：缩写、-Name:value、位置绑定）
-    extract.rs         cmdlet 登记表（§6）
-  action_parser/shell.rs   修改：powershell/pwsh 定位（§5）
-  rules.rs             修改：judge_tools 加 "PowerShell" 分支（judge/actions 零改动）
-  debug.rs             修改：/judge 的 tool 参数
-  corpus.rs、mod.rs     修改：PS 语料、命令摘录认 PowerShell
+    mod.rs             parse_actions / run 入口、遍历器、位置状态机（§4.1）
+    binder.rs          PS 参数绑定器（§6）
+    eval.rs            词求值（§4.3）
+    paths.rs           PS 路径 → 归一化路径（§4.3）
+    extract.rs         cmdlet 登记表与提取函数（§6）
+    interp.rs          powershell / pwsh 命令行定位 + UTF-16LE base64 解码（§5）；bash 侧也用
+  action_parser/mod.rs 修改：command() 加 powershell / pwsh 分支（§5）
+  rules.rs             修改：parse_tool + judge_tools 的 "PowerShell" 分支
+  debug.rs             修改：改用 rules::parse_tool
+  ps_corpus.rs + testdata/ps_corpus.txt   新增（仅测试）
 ```
 
-`Actions`、`Op`、`Target`、`Context`、`resolve.rs` 全部复用，不复制。
+`Actions`、`Op`、`Target`、`Context`、`resolve.rs`、`extract::lookup`（bash 侧登记表）、
+`normalize::command_name` 全部复用，不复制。
 
 ## 12. 文档同步
 
-- `docs/dev_references/builtin-decider.md`：双前端结构、PS 侧语义（§4 分歧表）。
-- `docs/knowledge/cc-safeguard.md`：盲区清单更新（`powershell -Command` / 工具入口
-  移出盲区；`cmd /c`、注册表 provider、非文件类 cmdlet 留在盲区）。
-- `CLAUDE.md` safeguards 段落补一句 PowerShell 前端。
+- `docs/dev_references/builtin-decider.md`：双前端结构、PS 侧语义（§4）、新增"PS 命令"
+  的检查单、探针纪律补一条（写路径一律留在临时目录内）。
+- `docs/knowledge/cc-safeguard.md`：`tool` 字段说明、盲区清单更新（`powershell -Command` /
+  PowerShell 工具移出盲区；`cmd /c`、provider 路径、.NET 静态方法、非文件类 cmdlet 留在）。
+- `CLAUDE.md` safeguards 段落补 PowerShell 前端。
 - `docs/dev_references/safeguards-todolist.md`：P0-9 的 powershell 条目标注"已由本 spec
   解决"，`cmd /c` 保留。
 
 ## 13. 已知限制与后续
 
-- `cmd /c`、`Start-Process`、`Invoke-Command`、jobs：不产出动作（P0-9 剩余 + 各自立项）。
-- 注册表 / 系统状态类 cmdlet：P0-7 / P0-12。
-- `-Command` 的字符串拼接语义与 bash `-c` 的单串语义有微妙差别（PS 用空格 join 所有剩余
-  词，然后**再解析一遍**）——展开层已按真实语义处理；剩余词里含 `$(…)` 时按 bash 侧词
-  求值先判 Unknown，不硬猜。
-- 语法包质量 = Unavailable 率；上线前用日常语料把好关，之后语法升级走显式回归。
-- alias 表是**内置别名**（`Remove-Alias` 可删，运行期不可见）：自定义 alias 指向危险
-  cmdlet 时按"未登记命令"不产出。已知留白，写进文档。
+- 语法包缺口（§2 表）：合法命令变成 `Unavailable`（吵但不漏）。
+- `cmd /c`、`Start-Process`、`Invoke-Command`、`Start-Job`、.NET 静态方法：不产出动作。
+- 管道喂给删除 cmdlet（`Get-ChildItem C:\x | Remove-Item -Recurse`）：目标来自上游对象，
+  按未知跳过（与 bash 侧 `find | xargs rm` 对位）。要做就是一层管道数据流分析，单独立项。
+- 未登记的 cmdlet / 函数（模块里的、配置文件里的）按 native 处理：其中若有会改位置的，跟踪
+  不到。自定义别名（`Set-Alias`）同理。
+- 变量赋值不跟踪（`$p='C:\'; Remove-Item $p` → 目标未知），与 bash 侧 `X=/path; cd $X` 同。
+- `-WorkingDirectory`、无参 `Set-Location` 的版本差异已按 host / 保守处理。
+
+## 14. 2026-12-18 实测修订记录
+
+相对首稿（53d77d0）的改动，全部由 bake-off 或探针驱动：
+
+| 首稿 | 修订 | 依据 |
+|---|---|---|
+| 候选含官方 org 语法 | 官方 org 仓库已归档；bake-off 定 airbus-cert | GitHub 仓库状态 + 514 条双裁判比对 |
+| `has_error` → Unavailable，无上限说明 | 增加源码长度与树深上限；ERROR 节点不下钻 | 压测 37 例；恢复用例树形态 |
+| 无参 `Set-Location` = 主目录 | `Unknown` | 5.1 不动、7 回主目录 |
+| 首个裸串默认 = `-Command`（两个 host） | 仅 `powershell`；`pwsh` 默认 `-File` | CLI 探针 |
+| `-EncodedCommand`（含缩写） | 只认 UTF-16LE；缩写清单；`-c` 等也是 `-Command` | CLI 探针 |
+| `Remove-Item` 别名少 `rmdir` | 补上；`mkdir` / `md` 按函数登记 | `Get-Alias`、函数定义 |
+| 「位置实参依次绑定」 | 每槽一个、溢出即不执行 | `Remove-Item A B` 实测报错 |
+| `-WhatIf` / 缩写未提歧义 | 歧义缩写忽略；`-Name=value` 不是参数 | 绑定探针 |
+| `<` 按语法树处置 | 保留算子，恒语法错 | 真 PS 解析错误 + CC 分类器 |
+| 无 D-3 / D-4 / D-5 | 新增三条决定 | 设计收口 |
+| 无 `\x` = 当前盘根 | 新增 | `Resolve-Path \Windows` |

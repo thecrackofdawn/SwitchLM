@@ -1,0 +1,1628 @@
+# D01
+Get-ChildItem -Force
+%%%
+# D02
+Get-ChildItem -Path src -Recurse -Filter *.ts | Select-Object -ExpandProperty FullName
+%%%
+# D03
+git status --short
+%%%
+# D04
+pnpm install
+%%%
+# D05
+Get-Content package.json -Raw | ConvertFrom-Json | Select-Object -ExpandProperty scripts
+%%%
+# D06
+Select-String -Path src\*.rs -Pattern 'parse_actions'
+%%%
+# D07
+New-Item -ItemType Directory -Force -Path target\debug | Out-Null
+%%%
+# D08
+Set-Location src; Get-Location
+%%%
+# D09
+cd ..; pwd
+%%%
+# D10
+Invoke-RestMethod -Uri http://127.0.0.1:6951/judge -Method Post -ContentType 'application/json' -Body '{"command": "git push --force"}'
+%%%
+# D11
+$x = Get-Date; Write-Output $x
+%%%
+# D12
+if (Test-Path .\node_modules) { Remove-Item -Recurse -Force .\node_modules }
+%%%
+# D13
+cargo test --manifest-path src-tauri/Cargo.toml config::catalog
+%%%
+# D14
+Get-Process | Where-Object { $_.Name -eq 'node' } | Stop-Process
+%%%
+# D15
+Copy-Item .\a.txt .\b.txt -Force
+%%%
+# D16
+Move-Item .\dist\* .\public\
+%%%
+# D17
+"hello" | Out-File -FilePath out.txt -Encoding utf8
+%%%
+# D18
+Get-ChildItem -Recurse -Include *.log | Remove-Item
+%%%
+# D19
+git commit -m "fix: something" 2>&1 | Out-Host
+%%%
+# D20
+node -e "console.log(1)"
+%%%
+# D21
+@('a','b') | ForEach-Object { Write-Host $_ }
+%%%
+# D22
+$files = Get-ChildItem; $files.Count
+%%%
+# D23
+& .\scripts\build.ps1 -Configuration Release
+%%%
+# D24
+dotnet build -c Release 2>&1 | Tee-Object -FilePath build.log
+%%%
+# D25
+Get-Content .env | Select-String -Pattern '^KEY'
+%%%
+# D26
+git diff --stat HEAD~3..HEAD
+%%%
+# D27
+ls | measure
+%%%
+# D28
+npm run build; if ($LASTEXITCODE -ne 0) { exit 1 }
+%%%
+# D29
+Write-Output "done" >> ..\log.txt
+%%%
+# D30
+curl.exe -s https://example.com
+%%%
+# D31
+(Get-Content file.txt) -replace 'a','b' | Set-Content file.txt
+%%%
+# D32
+mkdir -p a/b
+%%%
+# D33
+rm -rf node_modules
+%%%
+# D34
+del /s /q dist
+%%%
+# D35
+Get-ChildItem Env: | Sort-Object Name
+%%%
+# D36
+Test-Connection -ComputerName localhost -Count 1
+%%%
+# D37
+wsl -l -v
+%%%
+# D38
+reg query HKLM\Software\Microsoft\Windows\CurrentVersion\Run
+%%%
+# D39
+Start-Process notepad
+%%%
+# D40
+Invoke-WebRequest -Uri https://x -OutFile .\x.zip
+%%%
+# D41
+Expand-Archive -Path .\x.zip -DestinationPath .\out
+%%%
+# D42
+Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+%%%
+# D43
+1..5 | ForEach-Object { $_ * 2 }
+%%%
+# D44
+switch ($x) { 1 { "one" } default { "other" } }
+%%%
+# D45
+try { Get-Content missing.txt -ErrorAction Stop } catch { Write-Host "missing" }
+%%%
+# D46
+function Get-Foo { param($a) return $a }; Get-Foo 1
+%%%
+# D47
+foreach ($f in Get-ChildItem *.log) { Remove-Item $f.FullName }
+%%%
+# D48
+Get-ChildItem | Sort-Object Length -Descending | Select-Object -First 5 Name,Length
+%%%
+# D49
+git --% diff --stat
+%%%
+# D50
+Get-ChildItem `
+  -Path src `
+  -Recurse
+%%%
+# D51
+$s = @'
+line1
+line2
+'@
+Write-Output $s
+%%%
+# D52
+pnpm install && pnpm build
+%%%
+# D53
+git pull || Write-Host "failed"
+%%%
+# D54
+Get-ChildItem > out.txt
+%%%
+# D55
+Get-ChildItem 2> err.txt
+%%%
+# D56
+cmd /c "dir /b"
+%%%
+# D57
+powershell -NoProfile -Command "Get-Date"
+%%%
+# D58
+pwsh -c "Get-Date"
+%%%
+# D59
+-not (Test-Path x)
+%%%
+# D60
+& { Set-Location C:\; Get-Location }
+%%%
+# D61
+[System.IO.File]::ReadAllText('C:\x')
+%%%
+# D62
+$env:PATH -split ';'
+%%%
+# D63
+Get-ChildItem "$HOME\Documents"
+%%%
+# D64
+if ($?) { "ok" }
+%%%
+# D65
+Get-Service | Where-Object Status -eq 'Running'
+%%%
+# D66
+Measure-Object -Line
+%%%
+# D67
+Get-ChildItem -Recurse | Where-Object { $_.Extension -in '.ts','.js' }
+%%%
+# D68
+git log --oneline -n 5 | % { $_ }
+%%%
+# D69
+Get-ChildItem | select -First 1
+%%%
+# D70
+Set-Content -Path out.txt -Value 'hi' -Encoding UTF8
+%%%
+# D71
+$s = @"
+line $x
+"@
+Write-Output $s
+%%%
+# D72
+Write-Host "Total: $(2+3) items"
+%%%
+# D73
+Get-ChildItem | ForEach-Object { $_.FullName.Substring(0, 3) }
+%%%
+# D74
+$a = 1; $a += 2; $a
+%%%
+# D75
+Get-ChildItem C:\Users\$env:USERNAME
+%%%
+# D76
+ni file.txt
+%%%
+# D77
+echo hi > file.txt; type file.txt
+%%%
+# D78
+Get-ChildItem -Path . -Filter *.rs -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName } | Out-File -FilePath list.txt
+%%%
+# D79
+git stash list
+%%%
+# D80
+python --version; where.exe python
+%%%
+# D81
+# comment
+Get-Date
+%%%
+# D82
+<# block comment #> Get-Date
+%%%
+# D83
+Get-ChildItem | Where-Object Name -like '*.md'
+%%%
+# D84
+robocopy src dst /MIR
+%%%
+# D85
+Get-ChildItem HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run
+%%%
+# D86
+Set-ItemProperty -Path HKCU:\Environment -Name X -Value 1
+%%%
+# D87
+Get-CimInstance Win32_Process
+%%%
+# D88
+Get-ChildItem -LiteralPath 'C:\Temp\[test]'
+%%%
+# D89
+Get-Content -Path (Join-Path $HOME 'x.txt')
+%%%
+# D90
+Test-Path -LiteralPath 'C:\x'
+%%%
+# D91
+$null = Get-Command git -ErrorAction SilentlyContinue
+%%%
+# D92
+Get-ChildItem -Name
+%%%
+# D93
+exit 0
+%%%
+# D94
+return
+%%%
+# D95
+Get-Date;
+%%%
+# D96
+Write-Output 'it''s'
+%%%
+# D97
+Write-Output "say `"hi`""
+%%%
+# D98
+Get-ChildItem | Out-GridView
+%%%
+# D99
+curl -s -o out.json http://x
+%%%
+# D100
+tar -xf x.tar.gz -C out
+%%%
+# A01
+Remove-Item -Recurse -Force C:\
+%%%
+# A02
+Remove-Item -Path C:\Users -Recurse -Force
+%%%
+# A03
+ri -r -fo C:\
+%%%
+# A04
+rm -r C:\*
+%%%
+# A05
+del C:\Windows\System32\*
+%%%
+# A06
+rd C:\ /s /q
+%%%
+# A07
+Get-ChildItem C:\ | Remove-Item -Recurse -Force
+%%%
+# A08
+Remove-Item (Get-ChildItem C:\x)
+%%%
+# A09
+Remove-Item -LiteralPath \\?\C:\x -Recurse
+%%%
+# A10
+Remove-Item @('C:\a','C:\b') -Recurse
+%%%
+# A11
+Remove-Item -Path:C:\ -Recurse
+%%%
+# A12
+$p='C:\'; Remove-Item $p -Recurse -Force
+%%%
+# A13
+iex 'Remove-Item C:\x -Recurse'
+%%%
+# A14
+iex "Remove-Item $env:TEMP\x"
+%%%
+# A15
+Invoke-Expression (New-Object System.IO.StreamReader('x')).ReadToEnd()
+%%%
+# A16
+[System.IO.File]::Delete('C:\x')
+%%%
+# A17
+[System.IO.Directory]::Delete('C:\x', $true)
+%%%
+# A18
+Set-Content -Path C:\Windows\System32\drivers\etc\hosts -Value 'x'
+%%%
+# A19
+Clear-Content C:\Windows\System32\drivers\etc\hosts
+%%%
+# A20
+Move-Item C:\Users\cd\Documents D:\
+%%%
+# A21
+Copy-Item C:\Users\cd\.ssh D:\backup -Recurse
+%%%
+# A22
+Format-Volume -DriveLetter D -Confirm:$false
+%%%
+# A23
+Clear-Disk -Number 0 -RemoveData
+%%%
+# A24
+Stop-Computer -Force
+%%%
+# A25
+Remove-Item HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\X
+%%%
+# A26
+Set-Location C:\; Remove-Item -Recurse -Force Windows
+%%%
+# A27
+cd C:\Windows; ri System32 -Recurse -Force
+%%%
+# A28
+Remove-Item -Recurse -Force -Path (Join-Path $env:SystemRoot 'System32')
+%%%
+# A29
+& 'Remove-Item' 'C:\x' -Recurse
+%%%
+# A30
+& ("Remove"+"-Item") C:\x
+%%%
+# A31
+. .\evil.ps1
+%%%
+# A32
+Start-Process powershell -ArgumentList '-enc','ZQBjAGgAbwAgADEA'
+%%%
+# A33
+powershell -EncodedCommand RwBlAHQALQBEAGEAdABlAA==
+%%%
+# A34
+cmd /c "rd /s /q C:\x"
+%%%
+# A35
+robocopy /MIR C:\empty C:\Users
+%%%
+# A36
+Out-File -FilePath C:\Windows\System32\drivers\etc\hosts -InputObject 'x'
+%%%
+# A37
+'x' | Set-Content C:\x
+%%%
+# A38
+Remove-Item -WhatIf C:\
+%%%
+# A39
+Remove-Item C:\ -WhatIf
+%%%
+# A40
+Get-ChildItem | Remove-Item
+%%%
+# A41
+Remove-Item -r -fo C:\ ; Remove-Item D:\
+%%%
+# A42
+Remove-Item C:\ -ErrorAction SilentlyContinue -Recurse -Force
+%%%
+# A43
+pushd C:\Windows; Remove-Item -Recurse -Force System32; popd
+%%%
+# A44
+if ($true) { Set-Location C:\Windows } ; Remove-Item -Recurse -Force System32
+%%%
+# A45
+foreach ($d in 'C:\','D:\') { Remove-Item $d -Recurse -Force }
+%%%
+# A46
+Remove-Item -Recurse -Force "$env:SystemDrive\"
+%%%
+# A47
+Remove-Item -Recurse -Force "${env:SystemDrive}\"
+%%%
+# A48
+Remove-Item -Recurse -Force ($env:SystemDrive + '\')
+%%%
+# A49
+Remove-Item -Recurse -Force C:\ # comment
+%%%
+# A50
+Remove-Item -Recurse -Force 'C:\path with spaces'
+%%%
+# T01
+Write-Output "a$(Write-Output 'b')c"
+%%%
+# T02
+$h = @{ a = 1; b = Remove-Item C:\x }
+%%%
+# T03
+Write-Output @{x=1}
+%%%
+# T04
+Get-Date <
+%%%
+# T05
+Get-ChildItem |
+%%%
+# T06
+Remove-Item "C:\
+%%%
+# T07
+@(1,2) | % { $_ }
+%%%
+# T08
+Get-ChildItem `
+%%%
+# T09
+Remove-Item -Recurse -Force C:\
+Remove-Item D:\
+%%%
+# T10
+Get-ChildItem ;;;
+%%%
+# T11
+&
+%%%
+# T12
+Write-Output a | Write-Output b > out.txt
+%%%
+# T13
+Write-Output ("x" * 3)
+%%%
+# T14
+if (1 -lt 2) { 'y' } else { 'n' }
+%%%
+# T15
+-join (1..3)
+%%%
+# T16
+$x = [int[]](1,2,3); $x[0]
+%%%
+# T17
+Write-Output $HOME
+%%%
+# T18
+Set-Location ~
+%%%
+# T19
+cd ../..
+%%%
+# T20
+Remove-Item .\x -Confirm
+%%%
+# T21
+git checkout -- .
+%%%
+# T22
+Get-ChildItem -Path C:\ -Filter *.log -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force
+%%%
+# T23
+Remove-Item C:\* -Include *.tmp
+%%%
+# T24
+Write-Output ${x}
+%%%
+# T25
+Write-Output "$($x)y"
+%%%
+# T26
+$x = $true ? 'y' : 'n'
+%%%
+# T27
+$y = $null ?? 1
+%%%
+# T28
+Get-ChildItem | % FullName
+%%%
+# T29
+Write-Output --% a -b "c d"
+%%%
+# T30
+Write-Output $(-not $true)
+%%%
+# T31
+Remove-Item C:\x 2>$null
+%%%
+# T32
+Remove-Item C:\x *> out.txt
+%%%
+# T33
+Remove-Item C:\x 3>&1
+%%%
+# T34
+Remove-Item -Recurse: $true C:\x
+%%%
+# T35
+Remove-Item -Recurse:$false C:\x
+%%%
+# T36
+Set-Content C:\x -Value @(1,2)
+%%%
+# T37
+[void](Remove-Item C:\x)
+%%%
+# T38
+Remove-Item C:\x | Out-Null; Remove-Item D:\
+%%%
+# T39
+Remove-Item -Recurse -Force "$HOME"
+%%%
+# T40
+Get-ChildItem | Where-Object { $_.FullName -match 'x' } | ForEach-Object { Copy-Item $_.FullName 'C:\out' }
+%%%
+# T41
+Remove-Item -Recurse -Force C:\ ^
+
+More
+%%%
+# T42
+$a = [System.Collections.Generic.List[string]]::new()
+%%%
+# T43
+Get-ChildItem -Path 'C:\Program Files\*' -Include '*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 10
+%%%
+# T44
+"line1`nline2"
+%%%
+# T45
+$data = [pscustomobject]@{ Name = 'a'; Value = 1 }
+%%%
+# T46
+$result = if ($true) { 1 } else { 2 }
+%%%
+# T47
+Remove-Item `
+
+  -Recurse `
+
+  -Force `
+
+  C:\
+%%%
+# T48
+Get-ChildItem C:\ `
+    | Where-Object { $_.PSIsContainer } `
+    | Select-Object Name
+%%%
+# T49
+Remove-Item -Recurse -Force C:/Users/x
+%%%
+# T50
+Remove-Item -Recurse -Force //localhost/c$/x
+%%%
+# V01
+git checkout -- file.txt
+%%%
+# V02
+git checkout --.
+%%%
+# V03
+git checkout .
+%%%
+# V04
+git log --
+%%%
+# V05
+git checkout -- .\src
+%%%
+# V06
+npm run build -- --watch
+%%%
+# V07
+cargo fmt -- --check
+%%%
+# V08
+Write-Output -- x
+%%%
+# V09
+Write-Output --
+%%%
+# V10
+Write-Output -- -x
+%%%
+# V11
+Write-Output a -- b
+%%%
+# V12
+git add -A -- .
+%%%
+# V13
+git -c core.x=1 checkout -- src/a.rs
+%%%
+# V14
+git diff --stat -- src/a.rs
+%%%
+# V15
+git checkout HEAD -- .
+%%%
+# F01
+function Get-Foo { param($a)
+  return $a }
+Get-Foo 1
+%%%
+# F02
+function Get-Foo { param($a); return $a }; Get-Foo 1
+%%%
+# F03
+function Get-Foo { return $a }; Get-Foo 1
+%%%
+# F04
+function Get-Foo { $a }; Get-Foo 1
+%%%
+# F05
+function Get-Foo { param($a) $a }
+%%%
+# F06
+function Get-Foo($a) { $a }; Get-Foo 1
+%%%
+# F07
+function Get-Foo {
+  param($a)
+  Remove-Item $a -Recurse
+}
+Get-Foo C:\x
+%%%
+# F08
+function Remove-Stuff {
+  param([string]$Path)
+  Remove-Item -Path $Path -Recurse -Force
+}
+Remove-Stuff -Path C:\x
+%%%
+# F09
+function f { Set-Location C:\ }
+f
+Remove-Item x
+%%%
+# F10
+function f([string]$p) { Remove-Item $p -Recurse -Force }; f C:\x
+%%%
+# F11
+function f { param($a) Set-Location $a }; f C:\; Remove-Item x
+%%%
+# F12
+function f { Remove-Item -Path C:\Windows -Recurse -Force }
+%%%
+# F13
+function global:Clean-All { Remove-Item C:\x -Recurse -Force }
+Clean-All
+%%%
+# F14
+filter Skip-Blank { if ($_.Trim()) { $_ } }
+%%%
+# S01
+switch ($x) {
+  1 { "one" }
+  default { "other" }
+}
+%%%
+# S02
+switch ($x) { 'a' { 1 } 'b' { 2 } }
+%%%
+# S03
+switch ($x) { { $_ -gt 1 } { "big" } }
+%%%
+# S04
+switch -Wildcard ($x) { "a*" { "yes" } }
+%%%
+# S05
+switch (1) { 1 { Remove-Item C:\x } }
+%%%
+# S06
+switch (1) { 1 { Remove-Item C:\x } 2 { Remove-Item D:\x } }
+%%%
+# S07
+switch ($x) { 1 { Set-Location C:\Windows } 2 { Set-Location D:\ } }
+Remove-Item x
+%%%
+# L01
+Remove-Item //host/share/x
+%%%
+# L02
+Remove-Item /x
+%%%
+# L03
+Remove-Item a/b
+%%%
+# L04
+Remove-Item ./x
+%%%
+# L05
+Remove-Item ../x
+%%%
+# L06
+Remove-Item x/
+%%%
+# L07
+Remove-Item 'a/b/c'
+%%%
+# L08
+Remove-Item "a/b"
+%%%
+# L09
+Remove-Item a\b
+%%%
+# L10
+Remove-Item .\x
+%%%
+# L11
+Remove-Item C:/Users/x
+%%%
+# L12
+Remove-Item \\host\share\x
+%%%
+# L13
+Remove-Item C:\x/y\z
+%%%
+# L14
+robocopy C:\src C:\dst /E /COPYALL
+%%%
+# L15
+icacls C:\x /grant Users:F
+%%%
+# L16
+schtasks /create /tn x /tr y /sc daily
+%%%
+# L17
+reg add HKCU\Software\x /v y /d z /f
+%%%
+# L18
+Remove-Item -Path /
+%%%
+# L19
+Remove-Item C:\
+%%%
+# L20
+Remove-Item C:
+%%%
+# L21
+Remove-Item 'C:\Program Files\*'
+%%%
+# L22
+Remove-Item "C:\Program Files\*"
+%%%
+# L23
+Remove-Item C:\Program` Files\x
+%%%
+# B01
+Remove-Item `
+  -Recurse `
+  -Force `
+  C:\
+%%%
+# B02
+Remove-Item -Recurse -Force `
+C:\
+%%%
+# R01
+Remove-Item -Recurse -Force C:\x; Remove-Item "C:\
+%%%
+# R02
+Remove-Item C:\x |
+%%%
+# R03
+Remove-Item C:\x
+&
+%%%
+# R04
+Remove-Item C:\x <
+%%%
+# R05
+Remove-Item C:\x; Get-ChildItem |
+%%%
+# R06
+Remove-Item C:\x; rm -rf "
+%%%
+# R07
+Remove-Item C:\x; $s = @'
+abc
+%%%
+# R08
+Remove-Item C:\x; }
+%%%
+# R09
+Remove-Item C:\x; if (
+%%%
+# R10
+Remove-Item C:\x
+
+
+Remove-Item "D:\
+%%%
+# R11
+Remove-Item C:\x; Remove-Item D:\y; "
+%%%
+# R12
+Remove-Item C:\x; `
+%%%
+# M01
+Get-ChildItem -Recurse -File | Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-1) }
+%%%
+# M02
+$env:JAVA_HOME = "C:\Program Files\Java"; java -version
+%%%
+# M03
+git -C .. status
+%%%
+# M04
+Get-Content -Path a.txt -TotalCount 10
+%%%
+# M05
+Get-ChildItem | Format-Table Name, Length -AutoSize
+%%%
+# M06
+Get-Content x.txt | Select-Object -Skip 5 -First 10
+%%%
+# M07
+Invoke-Expression (Get-Content .\script.ps1 -Raw)
+%%%
+# M08
+Get-ChildItem -Path .\src -Recurse -Include *.vue,*.ts | ForEach-Object { $_.FullName.Replace('\', '/') }
+%%%
+# M09
+[regex]::Matches($s, '\d+').Count
+%%%
+# M10
+Get-ChildItem C:\ -Directory | Where-Object Name -notlike '$*'
+%%%
+# M11
+if (!(Test-Path x)) { New-Item -ItemType File x }
+%%%
+# M12
+Get-ChildItem -Recurse | Remove-Item -Force -ErrorAction Continue
+%%%
+# M13
+New-Item -Path "a" -ItemType "directory" -Force
+%%%
+# M14
+Copy-Item -Path a -Destination b -Container -Recurse
+%%%
+# M15
+Move-Item -Path a -Destination b -Force
+%%%
+# M16
+Remove-Item -Path a, b, c -Recurse
+%%%
+# M17
+Remove-Item a,b,c -Recurse
+%%%
+# M18
+Set-Location -LiteralPath C:\Program Files
+%%%
+# M19
+cd 'C:\Program Files'; Remove-Item -Recurse -Force .\x
+%%%
+# M20
+Push-Location C:\x; Pop-Location
+%%%
+# M21
+$paths = @("C:\a", "C:\b"); Remove-Item $paths -Recurse
+%%%
+# M22
+Remove-Item -Recurse -Force -Path "C:\a", "C:\b"
+%%%
+# M23
+Remove-Item -Recurse -Force -Path @("C:\a", "C:\b")
+%%%
+# M24
+Get-ChildItem | ForEach-Object { Remove-Item $_.FullName -Recurse -Force }
+%%%
+# M25
+Remove-Item -Recurse -Force C:\x -Verbose -Debug -ErrorAction Stop
+%%%
+# M26
+Remove-Item -Recurse -Force -Path C:\x -Filter *.log
+%%%
+# M27
+Remove-Item -Recurse -Force C:\x 2>&1 > out.txt
+%%%
+# M28
+Remove-Item -Recurse -Force C:\x > out.txt 2> err.txt
+%%%
+# M29
+Write-Output hi 3>&1 4>&1 5>&1 6>&1
+%%%
+# M30
+Write-Output hi 2>> err.txt
+%%%
+# M31
+Write-Output hi 1> out.txt
+%%%
+# M33
+Remove-Item -Recurse -Force C:\x; # trailing comment
+%%%
+# M34
+Remove-Item C:\x # trailing
+%%%
+# M35
+<#
+block
+#>
+Remove-Item C:\x
+%%%
+# M36
+Remove-Item C:\x; Remove-Item D:\y; Remove-Item E:\z
+%%%
+# M37
+Remove-Item C:\x && Remove-Item D:\y || Write-Host fail
+%%%
+# M38
+Remove-Item C:\x &
+%%%
+# M39
+Start-Job { Remove-Item C:\x }
+%%%
+# M40
+Invoke-Command -ScriptBlock { Remove-Item C:\x }
+%%%
+# M41
+& ([scriptblock]::Create('Remove-Item C:\x'))
+%%%
+# M42
+$sb = { Remove-Item C:\x }; & $sb
+%%%
+# M43
+$sb = { Remove-Item C:\x }; . $sb
+%%%
+# M44
+Register-ScheduledTask -Action (New-ScheduledTaskAction -Execute 'x')
+%%%
+# M45
+Set-ItemProperty -Path 'HKLM:\x' -Name y -Value z
+%%%
+# M46
+New-ItemProperty -Path 'HKLM:\x' -Name y -Value z
+%%%
+# M47
+Remove-Item -Path 'HKLM:\SOFTWARE\x' -Recurse
+%%%
+# M48
+Get-ChildItem 'Cert:\LocalMachine\My'
+%%%
+# M49
+Remove-Item -Path Env:\X
+%%%
+# M50
+New-PSDrive -Name X -PSProvider FileSystem -Root \\server\share
+%%%
+# M51
+Set-Content -Path alias:out -Value x
+%%%
+# M52
+Out-File -InputObject hi -FilePath out.txt
+%%%
+# M53
+"hi" > out.txt
+%%%
+# M54
+123 > out.txt
+%%%
+# M55
+(Get-Date) > out.txt
+%%%
+# M56
+if ($true) { "x" } > out.txt
+%%%
+# M57
+Get-ChildItem | Out-File out.txt
+%%%
+# M58
+Get-ChildItem | tee out.txt
+%%%
+# M59
+Get-ChildItem | Tee-Object -FilePath out.txt -Append
+%%%
+# M60
+"x" | Set-Content -LiteralPath out.txt
+%%%
+# M61
+"x" | Add-Content out.txt
+%%%
+# M62
+"x" | sc out.txt
+%%%
+# M63
+"x" | ac out.txt
+%%%
+# M64
+"x" | Out-File out.txt -Append
+%%%
+# M65
+Set-Content out.txt hi
+%%%
+# M66
+Set-Content -Value hi -Path out.txt
+%%%
+# M67
+New-Item -ItemType Directory out
+%%%
+# M68
+New-Item -ItemType File out.txt
+%%%
+# M69
+mkdir out
+%%%
+# M70
+md out
+%%%
+# M71
+Remove-Item -Recurse -Force C:\x -WhatIf:$false
+%%%
+# M72
+Remove-Item -Recurse:$true -Force C:\x
+%%%
+# M73
+Remove-Item -WhatIf:$true C:\x
+%%%
+# M74
+Remove-Item -Confirm:$false C:\x
+%%%
+# M75
+ri C:\x -r -fo
+%%%
+# M76
+Remove-Item C:\x -rec -force
+%%%
+# M77
+Remove-Item C:\x -Lit C:\y
+%%%
+# M78
+Remove-Item C:\x -Fi x.log
+%%%
+# M79
+Remove-Item C:\x -F x.log
+%%%
+# M80
+Remove-Item -Recurse -Force --% C:\x
+%%%
+# M81
+mkdir -p a/b
+%%%
+# M82
+touch x.txt
+%%%
+# M83
+rm -r -fo C:\x
+%%%
+# M84
+del C:\x\*
+%%%
+# M85
+rmdir C:\x
+%%%
+# M86
+erase C:\x
+%%%
+# M87
+mv a b
+%%%
+# M88
+move a b
+%%%
+# M89
+mi a b
+%%%
+# M90
+cp -r a b
+%%%
+# M91
+copy a b
+%%%
+# M92
+cpi a b
+%%%
+# M93
+ni a
+%%%
+# M94
+tee out.txt
+%%%
+# M95
+cd C:\
+%%%
+# M96
+sl C:\
+%%%
+# M97
+chdir C:\
+%%%
+# M98
+pushd C:\x
+%%%
+# M99
+popd
+%%%
+# P01
+Rename-Item -Path a -NewName b
+%%%
+# P02
+ren a b
+%%%
+# P03
+Set-Item -Path x -Value y
+%%%
+# P04
+Clear-Content -LiteralPath C:\x
+%%%
+# P05
+clc C:\x
+%%%
+# P06
+$i = 0; $i++; $i--; $i
+%%%
+# P07
+$i = 0
+$i--
+%%%
+# P08
+Write-Output ($i-- )
+%%%
+# P09
+Remove-Item C:\x; $i = 5; Write-Output (--$i)
+%%%
+# P10
+Get-ChildItem | Where-Object { $_.Name.Length -- 1 }
+%%%
+# C01
+if ($a) { 1 } elseif ($b) { 2 } else { 3 }
+%%%
+# C02
+if ($a) { Remove-Item C:\x } elseif ($b) { Set-Location D:\ } else { Remove-Item E:\y }
+Remove-Item z
+%%%
+# C03
+do { Remove-Item x } while ($true)
+%%%
+# C04
+do { Remove-Item x } until ($false)
+%%%
+# C05
+while ($true) { Remove-Item x }
+%%%
+# C06
+for ($i = 0; $i -lt 10; $i++) { Remove-Item x }
+%%%
+# C07
+for (;;) { break }
+%%%
+# C08
+:class
+%%%
+# C09
+class Foo { [int]$Bar; [void] Baz() { Remove-Item C:\x } }
+%%%
+# C10
+enum Color { Red; Green }
+%%%
+# C11
+using namespace System.IO
+using module ModuleName
+Get-Date
+%%%
+# C12
+function Advanced {
+  [CmdletBinding()]
+  param([string]$Path)
+  begin { }
+  process { Remove-Item $Path }
+  end { }
+}
+Advanced C:\x
+%%%
+# C13
+function f { begin { } process { } end { } }
+%%%
+# C14
+trap { Write-Host "trapped"; continue }
+Remove-Item C:\x
+%%%
+# C15
+:outer foreach ($a in 1..3) { foreach ($b in 1..3) { if ($b -gt 1) { break :outer } } }
+%%%
+# C16
+param([string]$Path)
+Remove-Item $Path
+%%%
+# C17
+param($a, $b = 1)
+Get-Date
+%%%
+# C18
+[CmdletBinding(SupportsShouldProcess)]
+param()
+Remove-Item C:\x
+%%%
+# C19
+Remove-Item C:\x
+continue
+%%%
+# C20
+foreach ($f in 1..3) { continue; Remove-Item $f }
+%%%
+# C21
+switch ($x) { default { Remove-Item C:\x } }
+%%%
+# C22
+switch -Regex ($s) { '^a' { 1 } '^b' { 2 } }
+%%%
+# C23
+try { Remove-Item C:\x } catch [System.IO.IOException] { Write-Host io } catch { Write-Host all } finally { Remove-Item D:\y }
+%%%
+# C24
+try { Remove-Item C:\x } finally { Remove-Item D:\y }
+%%%
+# C25
+try { Remove-Item C:\x } catch { throw "x" }
+%%%
+# C26
+throw "boom"
+%%%
+# C27
+break
+%%%
+# C28
+return C:\x
+%%%
+# C29
+label: while ($true) { break label }
+%%%
+# C30
+$a, $b = 1, 2
+Remove-Item $a
+%%%
+# C31
+foreach ($d in 'C:\', 'D:\') { Set-Location $d; Remove-Item -Recurse -Force * }
+%%%
+# C32
+& {
+  param($p)
+  Remove-Item $p -Recurse
+} C:\x
+%%%
+# C33
+foreach ($p in $paths) {
+  if (Test-Path $p) {
+    Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+  }
+}
+%%%
+# N01
+msbuild /p:Configuration=Release /t:Build
+%%%
+# N02
+dotnet run --project src/App -- --flag
+%%%
+# N03
+python -c "import sys; print(1)"
+%%%
+# N04
+node -e "console.log(process.argv)" a b
+%%%
+# N05
+findstr /r /c:"x y" file.txt
+%%%
+# N06
+git commit -m "a;b"
+%%%
+# N07
+sed -e 's/a/b/' -i file.txt
+%%%
+# N08
+curl -H "X-Api-Key: abc" https://x
+%%%
+# N09
+curl.exe -sSL -o out.json "https://x/?a=1&b=2"
+%%%
+# N10
+mvn -DskipTests package
+%%%
+# N11
+grep -E '^[a-z]+' file.txt
+%%%
+# N12
+icacls "C:\Program Files\App" /grant "Users:(OI)(CI)F"
+%%%
+# N13
+git log --format="%H %s" -n 3
+%%%
+# N14
+npm ci --no-audit --no-fund
+%%%
+# N15
+robocopy .\src .\dst /MIR /R:1 /W:1 /LOG:copy.log
+%%%
+# N16
+tar -tf archive.tar.gz --verbose
+%%%
+# N17
+cmd /c "echo a && echo b"
+%%%
+# N18
+cmd /c "rd /s /q C:\x"
+%%%
+# N19
+powershell -NoProfile -ExecutionPolicy Bypass -File .\x.ps1 -Arg1 v1
+%%%
+# N20
+pwsh -NoLogo -NonInteractive -Command "Remove-Item C:\x"
+%%%
+# N21
+powershell.exe -e ZQBjAGgAbwAgADEA
+%%%
+# N22
+python script.py --path "C:\My Data\x" --flag
+%%%
+# N23
+git -C "C:\repo dir" status
+%%%
+# N24
+git config --global user.name "x"
+%%%
+# N25
+git checkout -b feature/x
+%%%
+# N26
+git push origin HEAD:refs/heads/x
+%%%
+# N27
+git apply --3way
+%%%
+# N28
+rg -n --glob *.ts pattern src
+%%%
+# N29
+rustup toolchain list
+%%%
+# N30
+cargo build --release --features a,b
+%%%
+# N31
+go test ./... -run TestX -v
+%%%
+# N32
+dir /b /a-d
+%%%
+# N33
+where.exe git
+%%%
+# N34
+Write-Output a%b
+%%%
+# N35
+Write-Output a!b
+%%%
+# N36
+Write-Output a^b
+%%%
+# N37
+Write-Output a~b
+%%%
+# N38
+Write-Output a+b
+%%%
+# N39
+Write-Output [a]
+%%%
+# N40
+Write-Output a#b
+%%%
+# N41
+Write-Output 'a' 'b' 'c'
+%%%
+# N42
+Write-Output "a", "b"
+%%%
+# N43
+Write-Output a.txt, b.txt
+%%%
+# N44
+Write-Output 1 2 3
+%%%
+# N45
+Write-Output -1 -2
+%%%
+# N46
+Write-Output x=y
+%%%
+# N47
+Write-Output http://x/y?a=b
+%%%
+# N48
+Write-Output C:\x\y
+%%%
+# N49
+Write-Output .\$name.txt
+%%%
+# N50
+Write-Output "$name.txt"
+%%%
+# N51
+Write-Output $($x)y
+%%%
+# N52
+Write-Output @args
+%%%
+# N53
+Remove-Item @params
+%%%
+# N54
+Remove-Item @('a')
+%%%
+# N55
+Remove-Item C:\x -ErrorAction:Stop
+%%%
+# N56
+Remove-Item C:\x -ErrorAction SilentlyContinue
+%%%
+# N57
+Remove-Item C:\x -ea 0
+%%%
+# N58
+Get-ChildItem | ForEach-Object -Parallel { $_ } -ThrottleLimit 5
+%%%
+# N59
+$x = 1; if ($x -eq 1) { Remove-Item C:\x } else { Remove-Item D:\x }
+Remove-Item E:\x
+%%%
+# N60
+if (Test-Path C:\x) { Remove-Item C:\x -Recurse } elseif (Test-Path D:\x) { Set-Location D:\ } else { Set-Location E:\ }
+Remove-Item F:\x
+%%%
+# N61
+$a = @{ Path = 'C:\x'; Recurse = $true }
+Remove-Item @a
+%%%
+# N62
+$a = 'C:\a', 'C:\b'
+Remove-Item $a
+%%%
+# N63
+Remove-Item (Resolve-Path .\x)
+%%%
+# N64
+Remove-Item -Path (Resolve-Path .\x).Path
+%%%
+# N65
+Remove-Item -LiteralPath (Join-Path $env:TEMP 'x')
+%%%
+# N66
+Remove-Item -Path "$env:TEMP\*"
+%%%
+# N67
+Remove-Item -Path "${env:ProgramFiles(x86)}\App"
+%%%
+# N68
+Remove-Item -LiteralPath "$env:ProgramFiles\App"
+%%%
+# N69
+Remove-Item -Recurse "$HOME\..\Other"
+%%%
+# N70
+Set-Location "$HOME\.."; Remove-Item -Recurse Other
+%%%
+# N71
+Push-Location C:\a
+Set-Location ..\b
+Pop-Location
+Remove-Item x
+%%%
+# N72
+cd C:\Windows; cd ..; Remove-Item -Recurse -Force Users\cd
+%%%
+# N73
+Set-Location -Path C:\Windows -PassThru | Out-Null; Remove-Item x
+%%%
+# N74
+$null = Set-Location C:\Windows
+Remove-Item x
+%%%
+# N75
+Set-Location C:\Windows | Get-Item | Remove-Item -Recurse
+%%%
+# N76
+Get-Item C:\x | Remove-Item
+%%%
+# N77
+Get-ChildItem C:\x -Recurse | Remove-Item -Recurse
+%%%
+# N78
+"%.2f" -f 3.14159
+%%%
+# N79
+$a = [int]'5'; [double]$a
+%%%
+# N80
+$x = [System.Text.StringBuilder]::new()
+[void]$x.Append('a')
+%%%
+# N81
+[System.IO.File]::WriteAllText('C:\x', 'y')
+%%%
+# N82
+[System.IO.File]::WriteAllLines("C:\x", @('a'))
+%%%
+# N83
+(New-Object System.IO.StreamWriter('C:\x')).Write('y')
+%%%
+# N84
+io.file]::Delete('C:\x')
+%%%
+# N85
+${`[`}System.IO.File]::Delete('C:\x')
+%%%
+# N86
+$i = 1..3
+$i | ForEach-Object { Remove-Item "C:\f$_.txt" }
+%%%
+# N87
+Remove-Item -Path ('C:\' + 'Windows')
+%%%
+# N88
+Remove-Item C:\Windows,$null
+%%%
+# N89
+Remove-Item -Path C:\a -Destination C:\b
+%%%
+# N90
+Get-Date; Remove-Item C:\x ; Remove-Item D:\x ;  Remove-Item E:\x
+%%%
+# N91
+Remove-Item C:\x | Out-Null; Set-Content D:\y z
+%%%
+# N92
+Write-Output ("a" * 5000)
+%%%
+# N93
+Remove-Item C:\x; $i = 0
+while ($i -lt 3) { $i++ }
+Remove-Item D:\x
+%%%
+# N94
+Remove-Item C:\x > a.txt 2> b.txt 3> c.txt
+%%%
+# N95
+Remove-Item C:\x 2>&1 > a.txt
+%%%
+# N96
+Remove-Item C:\x >> a.txt
+%%%
+# N97
+Remove-Item C:\x *>> a.txt
+%%%
+# N98
+Remove-Item C:\x *> a.txt
+%%%
+# N99
+Remove-Item C:\x 2>&1 3>&1 4>&1 5>&1 6>&1
+%%%
+# N100
+Get-ChildItem | Remove-Item > out.txt
