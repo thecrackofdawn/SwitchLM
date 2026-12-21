@@ -644,4 +644,171 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(String::from_utf8_lossy(&bytes), sse, "无 safeguards → 原样透传");
     }
+
+    // ---- opencodego 忠实转发端到端(spec 2026-12-21 §3,router 级) ----
+
+    /// opencodego fixture:同 `test_state` 模式,但 provider/vendor 换成 opencodego,
+    /// 双 base_url 指向 mock(openai_base + anthropic_base 同机,走 anthropic passthrough)。
+    async fn opengo_state(openai_base: &str, anthropic_base: &str) -> AppState {
+        let mut cfg = AppConfig::default();
+        cfg.providers.push(Provider {
+            id: "oc".into(),
+            vendor: "opencodego".into(),
+            display_name: "OpenCode".into(),
+            openai_base_url: Some(openai_base.into()),
+            anthropic_base_url: Some(anthropic_base.into()),
+            usage_creds: None,
+            quota_window_keeper: None,
+            keeper_schedule: None,
+        });
+        cfg.models.push(Model {
+            id: "m_oc".into(),
+            provider_id: "oc".into(),
+            source: ModelSource::Manual,
+            upstream_model_id: "glm-5.3".into(),
+            cooldown_seconds: None,
+            fallback_target_model_id: None,
+            ..Default::default()
+        });
+        cfg.profiles.push(Profile {
+            id: "p".into(),
+            name: "glm-5.3".into(),
+            aliases: vec![],
+            backing_model_id: "m_oc".into(),
+            ..Default::default()
+        });
+        let secrets = SecretStoreHandle::new(Arc::new(MemoryStore::default()), BackendKind::Keyring);
+        secrets.set_key("oc", "sk-oc").unwrap();
+        Arc::new(AppStateInner {
+            config: tokio::sync::RwLock::new(cfg),
+            catalog: Default::default(),
+            secrets,
+            health: HealthRegistry::default(),
+            clock: Arc::new(SystemClock),
+            usage_cache: crate::usage::UsageCache::default(),
+            bound_port: std::sync::Mutex::new(None),
+            server_handle: std::sync::Mutex::new(None),
+            bind_error: std::sync::Mutex::new(None),
+            polling_handle: std::sync::Mutex::new(None),
+            last_served_provider: std::sync::Mutex::new(None),
+            recorder: std::sync::RwLock::new(None),
+            statistics: None,
+            safeguards_rules: crate::safeguards_rules::RuleStore::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn anthropic_edge_forwards_client_headers_verbatim() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/messages"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","model":"glm-5.3","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}),
+            ))
+            .mount(&mock)
+            .await;
+
+        let app = build_router(opengo_state(&mock.uri(), &mock.uri()).await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .header("anthropic-beta", "claude-code-20250219")
+                    .header("x-claude-code-session-id", "conv-abc")
+                    .header("accept-encoding", "gzip")
+                    .header("authorization", "Bearer local")
+                    .body(Body::from(
+                        serde_json::json!({"model":"glm-5.3","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let r = &mock.received_requests().await.unwrap()[0];
+        let get = |n: &str| r.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(get("anthropic-beta"), "claude-code-20250219"); // 原样转发
+        assert_eq!(get("x-claude-code-session-id"), "conv-abc"); // 原样转发
+        assert!(r.headers.get("x-opencode-session").is_none()); // 规则 1:不重复注入
+        assert_eq!(get("accept-encoding"), "identity"); // 覆写
+        assert_eq!(get("authorization").to_lowercase(), "bearer sk-oc"); // 替换
+        // 不双写(brief 原稿用 get(..).len(),那是 HeaderValue 字节长度而非条目数)
+        assert_eq!(r.headers.get_all("authorization").iter().count(), 1);
+        assert!(r.headers.get("content-length").is_some()); // reqwest 重生成
+    }
+
+    #[tokio::test]
+    async fn opencodego_injects_session_header_when_client_has_none() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/messages"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","model":"glm-5.3","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}),
+            ))
+            .mount(&mock)
+            .await;
+
+        let app = build_router(opengo_state(&mock.uri(), &mock.uri()).await);
+        let req = serde_json::json!({"model":"glm-5.3","max_tokens":16,"messages":[{"role":"user","content":"hi"}]});
+        let mut first = None;
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/messages")
+                        .header("content-type", "application/json")
+                        .body(Body::from(req.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let sess = mock.received_requests().await.unwrap().last().unwrap()
+                .headers.get("x-opencode-session")
+                .and_then(|v| v.to_str().ok()).unwrap().to_string();
+            match &first { None => first = Some(sess), Some(p) => assert_eq!(*p, sess) } // 同对话稳定
+        }
+    }
+
+    #[tokio::test]
+    async fn response_headers_forwarded_to_client() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/messages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("anthropic-ratelimit-requests-limit", "100")
+                    .insert_header("x-request-id", "req_9")
+                    .insert_header("transfer-encoding", "chunked") // 应被剥
+                    .set_body_json(
+                        serde_json::json!({"id":"x","model":"glm-5.3","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}),
+                    ),
+            )
+            .mount(&mock)
+            .await;
+
+        let app = build_router(opengo_state(&mock.uri(), &mock.uri()).await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model":"glm-5.3","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let h = resp.headers();
+        assert_eq!(h.get("anthropic-ratelimit-requests-limit").unwrap(), "100");
+        assert_eq!(h.get("x-request-id").unwrap(), "req_9");
+        assert!(h.get("transfer-encoding").is_none());
+    }
 }
