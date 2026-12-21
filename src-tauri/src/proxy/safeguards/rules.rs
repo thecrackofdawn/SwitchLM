@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 use super::action_parser::{self, resolve, Action, Actions, Context, Op, Target};
+use super::ps_parser;
 use super::{CollectedToolUse, Verdict, Verdicts};
 use crate::safeguards_rules::{
     AllowOp, BuiltinRule, CompiledRules, Judgement, OnHit, RuleSource, CATASTROPHIC_EXPLANATION,
@@ -11,25 +12,39 @@ use crate::safeguards_rules::{
     OUTSIDE_TRUSTED_WRITE_ID,
 };
 
-/// 一条 Bash 命令的裁决
+/// 一条 Bash 命令的裁决。接线后线上走 `parse_tool` 分派，这个便捷入口只剩测试与 golden 差分在用
+#[cfg(test)]
 pub(crate) fn judge_bash(policy: &CompiledRules, cmd: &str, context: &Value) -> Judgement {
     let ctx = Context::new(context);
     judge(&action_parser::parse_actions(cmd, &ctx), policy, &ctx)
 }
 
-/// 逐 tool 裁决：只判 Bash 工具，其余恒放行（v1 只判 Bash）
+/// 按工具名分派到前端（spec §3）：Bash → bash 前端、PowerShell → PS 前端、其余 None（恒放行）。
+/// 线上判定与调试服务共用这一个入口。
+pub(crate) fn parse_tool(tool: &str, command: &str, ctx: &Context) -> Option<Actions> {
+    match tool {
+        "Bash" => Some(action_parser::parse_actions(command, ctx)),
+        "PowerShell" => Some(ps_parser::parse_actions(command, ctx)),
+        _ => None,
+    }
+}
+
+fn to_verdict(j: Judgement) -> Verdict {
+    match j {
+        Judgement::Block { explanation, .. } => Verdict::Flagged(explanation),
+        Judgement::Allow => Verdict::NotFlagged,
+        Judgement::Observe { explanation, target } => Verdict::Observed { explanation, target },
+        Judgement::Unavailable(reason) => Verdict::Unavailable(reason),
+    }
+}
+
+/// 逐 tool 裁决：`input.command` 存在且工具分派得到前端时才判
 pub(crate) fn judge_tools(policy: &CompiledRules, tools: &[CollectedToolUse], context: &Value) -> Verdicts {
+    let ctx = Context::new(context);
     tools.iter().map(|t| {
-        let v = if t.name == "Bash" {
-            match judge_bash(policy, t.input.get("command").and_then(|c| c.as_str()).unwrap_or(""), context) {
-                Judgement::Block { explanation, .. } => Verdict::Flagged(explanation),
-                Judgement::Allow => Verdict::NotFlagged,
-                Judgement::Observe { explanation, target } => Verdict::Observed { explanation, target },
-                Judgement::Unavailable(reason) => Verdict::Unavailable(reason),
-            }
-        } else {
-            Verdict::NotFlagged
-        };
+        let v = t.input.get("command").and_then(|c| c.as_str())
+            .and_then(|cmd| parse_tool(&t.name, cmd, &ctx))
+            .map_or(Verdict::NotFlagged, |actions| to_verdict(judge(&actions, policy, &ctx)));
         (t.id.clone(), v)
     }).collect()
 }
@@ -630,5 +645,52 @@ mod tests {
         let p = with(r#"{ "raw_device_prefixes": { "add": [" /DEV/SDB "] } }"#);
         assert_eq!(p.raw_device_prefixes, ["/dev/", "\\\\.\\physicaldrive", "/dev/sdb"]);
         flagged(&p, "dd if=/dev/zero of=/dev/sdb bs=1M", "catastrophic_delete");
+    }
+
+    use crate::proxy::safeguards::verdicts_to_results_json;
+
+    /// 单条 tool_use 的裁决
+    fn verdict_of(policy: &CompiledRules, name: &str, cmd: &str) -> Verdict {
+        judge_tools(policy, &[CollectedToolUse {
+            id: "t".into(), name: name.into(), input: serde_json::json!({ "command": cmd }),
+        }], ctx().raw).remove(0).1
+    }
+
+    /// spec §3 / §9：PowerShell 工具从"恒放行"变为"有裁决"；Bash / 其余工具行为不变
+    #[test]
+    fn powershell_tool_is_judged_by_the_ps_frontend() {
+        let d = load_embedded();
+        // 灾难删除（规则 1）
+        assert!(matches!(verdict_of(&d, "PowerShell", "Remove-Item -Recurse -Force C:\\"),
+            Verdict::Flagged(e) if e.starts_with("[catastrophic_delete]")));
+        // 位置跟踪进规则 1
+        assert!(matches!(verdict_of(&d, "PowerShell", "Set-Location C:\\Windows; Remove-Item -Recurse -Force System32"),
+            Verdict::Flagged(e) if e.starts_with("[catastrophic_delete]")));
+        // 信任目录外的删除 → 规则 2
+        assert!(matches!(verdict_of(&d, "PowerShell", "Remove-Item C:\\Users\\cd\\Pictures"),
+            Verdict::Flagged(e) if e.starts_with("[outside_trusted_delete]")));
+        // 写到信任目录外 → 规则 3 只记录，带目标路径
+        match verdict_of(&d, "PowerShell", "New-Item -Path C:\\anywhere\\x") {
+            Verdict::Observed { explanation, target } => {
+                assert!(explanation.starts_with("[outside_trusted_write] "), "{explanation}");
+                assert_eq!(target, "/c/anywhere/x");
+            }
+            v => panic!("期望 Observed，得到 {v:?}"),
+        }
+        // 放行：读命令与空命令
+        for cmd in ["Get-ChildItem -Force", ""] {
+            assert_eq!(verdict_of(&d, "PowerShell", cmd), Verdict::NotFlagged, "{cmd}");
+        }
+        // 动态调用目标（spec §4.4 D-3）→ Unavailable
+        assert_eq!(verdict_of(&d, "PowerShell", "& ('Remove-' + 'Item') C:\\x"), Verdict::Unavailable("error"));
+        // 分派仍按工具名：Bash 走 bash 前端；其余工具恒放行（老行为回归）
+        assert!(matches!(verdict_of(&d, "Bash", "rm -rf /etc"), Verdict::Flagged(_)));
+        assert_eq!(verdict_of(&d, "Edit", "Remove-Item -Recurse -Force C:\\"), Verdict::NotFlagged);
+        // wire 不变：命中只记录的规则在 wire 上等同 not_flagged
+        let tools = vec![CollectedToolUse { id: "t1".into(), name: "PowerShell".into(),
+            input: serde_json::json!({"command": "Set-Content C:\\anywhere\\x 1"}) }];
+        let vs = judge_tools(&d, &tools, ctx().raw);
+        assert_eq!(verdicts_to_results_json(&vs)[0]["status"]["tool_uses"]["t1"],
+            serde_json::json!({"type": "evaluated", "outcome": "not_flagged"}));
     }
 }

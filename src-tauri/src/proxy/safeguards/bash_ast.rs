@@ -47,7 +47,8 @@ fn paren_depth(s: &str) -> usize {
 }
 
 /// 嵌套脚本求值中用于替换命令替换/算术展开的中性占位词（外层遍历已独立审查过它们）。
-const DYNAMIC_PLACEHOLDER: &str = "__SWLM_DYNAMIC__";
+/// 与 PS 侧共用同一个词（终审 M-3：两处字面量曾经各自定义，改一处不会同步另一处）
+use super::ps_parser::interp::DYNAMIC as DYNAMIC_PLACEHOLDER;
 
 /// 原样调用 brush-parser 解析 Bash 脚本(零文本改写)。括号嵌套超过 `MAX_PAREN_DEPTH` 的输入
 /// 直接按解析失败处理(防递归下降栈溢出,见常量文档)。

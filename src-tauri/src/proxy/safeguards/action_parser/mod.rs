@@ -7,10 +7,11 @@ pub(crate) mod options;
 pub(crate) mod resolve;
 pub(crate) mod shell;
 
-use brush_parser::ast;
+use brush_parser::{ast, word, ParserOptions};
 use serde_json::Value;
 
 use crate::proxy::safeguards::bash_ast::{self, Scope, Visitor, MAX_RECURSION_DEPTH};
+use crate::proxy::safeguards::ps_parser::{self, interp};
 use normalize::command_name;
 use resolve::Cwd;
 
@@ -70,6 +71,50 @@ pub(crate) fn parse_actions(src: &str, ctx: &Context) -> Actions {
     p.finish()
 }
 
+/// PS 子脚本里的一个 bash 词：静态部分照常求值，求不出来的片段换成中性占位词——与 PS 侧
+/// `script_word` 同款（spec §5）。bash 侧现成的 `eval_word_for_script` 会把未知变量保留成原切片
+/// （留给内层 shell 再展开），PS 子进程没有内层 shell，所以先把"求不出来"的展开 piece 按区间
+/// 重写成占位词再交它求值：已知展开（`$HOME` / `~`）照常、引号语义不受影响（重写只针对展开类
+/// piece，单引号里的字面 `$` 不是展开 piece、不会被误改），命令替换 / 算术它本来就换成占位词
+fn ps_script_word(word_str: &str, ctx: &Context) -> Result<String, ()> {
+    let pieces = word::parse(word_str, &ParserOptions::default()).map_err(|_| ())?;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    collect_unknown_pieces(&pieces, ctx, &mut ranges);
+    let mut rewritten = word_str.to_string();
+    for (s, e) in ranges.into_iter().rev() {          // 从后往前替换，前面的下标不失真
+        rewritten.replace_range(s..e, interp::DYNAMIC);
+    }
+    bash_ast::eval_word_for_script(&rewritten, ctx.raw)
+}
+
+/// 收集"求不出来"的展开 piece 的原文区间（未知 `~` / 未知参数展开；与 bash_ast::eval_pieces 的
+/// 已知集一致：`$HOME` / `$USERPROFILE`、无间接、`~` / `~+`）。双引号内子 piece 的区间是全文下标
+fn collect_unknown_pieces(pieces: &[word::WordPieceWithSource], ctx: &Context,
+                          out: &mut Vec<(usize, usize)>) {
+    for p in pieces {
+        match &p.piece {
+            word::WordPiece::DoubleQuotedSequence(inner)
+            | word::WordPiece::GettextDoubleQuotedSequence(inner) => collect_unknown_pieces(inner, ctx, out),
+            word::WordPiece::TildeExpansion(expr) => {
+                let known = match expr {
+                    word::TildeExpr::Home => ctx.field("home_dir").is_some(),
+                    word::TildeExpr::WorkingDir => ctx.field("live_cwd").is_some(),
+                    _ => false,
+                };
+                if !known { out.push((p.start_index, p.end_index)); }
+            }
+            word::WordPiece::ParameterExpansion(expr) => {
+                let known = matches!(expr,
+                        word::ParameterExpr::Parameter { parameter: word::Parameter::Named(name), indirect: false }
+                        if name == "HOME" || name == "USERPROFILE")
+                    && ctx.field("home_dir").is_some();
+                if !known { out.push((p.start_index, p.end_index)); }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 进入作用域时的状态快照
 struct Snapshot {
     cwd: Cwd,
@@ -127,6 +172,11 @@ impl<'a> Parser<'a> {
         let args = &remaining[1..];
         if shell::is_shell(&name) {
             self.shell(args, heredocs, depth);
+            return Ok(());
+        }
+        // PS 宿主（powershell / pwsh）：与 bash -c 展开同构（spec §5）
+        if let Some(host) = interp::host_of(&name) {
+            self.powershell(host, args, heredocs, depth, cwd);
             return Ok(());
         }
         // 实参按 Bash 语义展开；None = 动态词
@@ -217,6 +267,64 @@ impl<'a> Parser<'a> {
             shell::ShellScript::ScriptFile => {}
             shell::ShellScript::Unknown => self.fail(),
         }
+    }
+
+    /// PS 宿主：用两 host 分表定位脚本，`ps_parser::run` 解析（子进程，位置用副本）
+    fn powershell(&mut self, host: interp::Host, args: &[ast::Word], heredocs: &[&str], depth: usize,
+                  cwd: &Cwd) {
+        // 选项区扫描用"求值或 None"；None 落在选项区 = 定位不到（scan 里 ok_or）
+        let toks: Vec<Option<String>> = args.iter()
+            .map(|w| bash_ast::eval_word(&w.value, self.ctx.raw).ok().flatten()).collect();
+        let scanned = match interp::scan(host, &toks) { Ok(s) => s, Err(()) => { self.fail(); return; } };
+        // 子进程起始位置：pwsh 的 -WorkingDirectory；powershell（5.1）配合 -Command 忽略它（实测）
+        let start = match (host, scanned.workdir) {
+            (interp::Host::Pwsh, interp::WorkDir::Unknown) => Cwd::Unknown,
+            (interp::Host::Pwsh, interp::WorkDir::At(i)) => toks.get(i).and_then(|t| t.as_deref())
+                .and_then(|dir| resolve::normalize(dir, cwd.path(), self.ctx.case_insensitive()))
+                .map(Cwd::Known).unwrap_or(Cwd::Unknown),
+            // 本命令的工作目录：包装命令改了目录（env -C / sudo --chdir）就按它
+            _ => cwd.clone(),
+        };
+        match scanned.kind {
+            // `-Command` 后的全部实参空格拼接成脚本；逐词按嵌套脚本模式求值，动态片段换成中性
+            // 占位词（PS 子进程没有内层 shell，见 `ps_script_word`）
+            interp::Where::Script => {
+                let mut script = String::new();
+                for w in &args[scanned.at..] {
+                    match ps_script_word(&w.value, self.ctx) {
+                        Err(()) => { self.fail(); return; }
+                        Ok(t) => { if !script.is_empty() { script.push(' '); } script.push_str(&t); }
+                    }
+                }
+                self.ps_child(&script, start, depth);
+            }
+            // pwsh 的 -CommandWithArgs / -EncodedCommand：载荷必须是静态词（scan 已保证）
+            interp::Where::ScriptOne | interp::Where::Encoded => {
+                let word = args.get(scanned.at);
+                let text = match word.map(|w| bash_ast::eval_word(&w.value, self.ctx.raw)) {
+                    Some(Ok(Some(t))) => t,
+                    _ => { self.fail(); return; }
+                };
+                let script = if scanned.kind == interp::Where::Encoded {
+                    match interp::decode_encoded(&text) { Some(s) => s, None => { self.fail(); return; } }
+                } else {
+                    text
+                };
+                self.ps_child(&script, start, depth);
+            }
+            // 脚本来自 stdin：heredoc 直喂的正文（与 sh 系同款）；在文件里 / 什么都不执行：不产出
+            interp::Where::Stdin => { for doc in heredocs { self.ps_child(doc, start.clone(), depth); } }
+            interp::Where::File | interp::Where::None => {}
+        }
+    }
+
+    /// 子进程里的 PS 脚本：位置用副本，外层 cwd 与目录栈不变；嵌套深度与 bash 侧共用一个计数
+    fn ps_child(&mut self, script: &str, start: Cwd, depth: usize) {
+        if script.trim().is_empty() { return; }
+        if depth >= bash_ast::MAX_RECURSION_DEPTH { self.fail(); return; }
+        let out = ps_parser::run(script, self.ctx, start, depth + 1);
+        self.actions.extend(out.actions);
+        if out.error.is_some() { self.fail(); }
     }
 
     /// `eval`：在当前 shell 里执行。全部参数静态可求值时，用空格拼接后作为脚本解析，当前目录往下传；
@@ -470,6 +578,46 @@ mod tests {
         let four = (0..4).fold("rm -rf /etc".to_string(), |acc, _| wrap(&acc));
         assert_eq!((acts(&four), errored(&four)), (vec![d("/etc")], None));
         let five = (0..5).fold("rm -rf /etc".to_string(), |acc, _| wrap(&acc));
+        assert_eq!((acts(&five), errored(&five)), (none(), Some("error")));
+    }
+
+    #[test]
+    fn powershell_expansion() {
+        assert_eq!(acts("powershell -Command \"Remove-Item C:\\x\""), [d("/c/x")]);
+        assert_eq!(acts("powershell \"Remove-Item -Recurse -Force C:\\\\\""), [d("/c")], "裸串默认 -Command（仅 powershell）");
+        assert_eq!(acts("pwsh \"Remove-Item C:\\x\""), none(), "pwsh 的默认参数集是 -File：不产出");
+        assert_eq!(acts("powershell.exe -e UgBlAG0AbwB2AGUALQBJAHQAZQBtACAAQwA6AFwAeAA="), [d("/c/x")]);
+        assert_eq!(errored("powershell -e V3JpdGUtT3V0cHV0IG9r"), Some("error"), "UTF-8 字节解不出 UTF-16LE 脚本");
+        assert_eq!(acts("powershell -File run.ps1"), none());
+        // spec §9 行为变化清单：bash 工具里的 PS 写入也进规则 3 的写入看护
+        assert_eq!(acts("powershell -Command \"Set-Content C:\\anywhere\\x 1\""), [w("/c/anywhere/x".into())]);
+        assert_eq!(errored("powershell $CMD"), Some("error"), "选项区的动态词定位不到");
+        // 脚本区动态词换成中性占位词：按字面相对路径处理（当前位置下），与 bash 侧 `sh -c "rm $X"` 同一种近似
+        assert_eq!(acts("powershell -Command \"Remove-Item $CMD\""), [d(&format!("{P}/__swlm_dynamic__"))]);
+        // `-File -` / `-Command -`：脚本来自 stdin
+        assert_eq!(acts("powershell -File - <<'EOF'\nRemove-Item C:\\x\nEOF"), [d("/c/x")]);
+        assert_eq!(acts("powershell -v"), none(), "只打印版本");
+        assert_eq!(acts("powershell -s -Command \"Remove-Item C:\\x\""), none(), "编辑器协议模式：定位不到 → 不产出");
+        assert_eq!(errored("powershell -s -Command \"Remove-Item C:\\x\""), Some("error"));
+        assert_eq!(acts("sudo powershell -Command \"Remove-Item C:\\x\""), [d("/c/x")], "包装剥离先行");
+        assert_eq!(acts("env -C /c/Windows powershell -Command \"Remove-Item System32\""), [d("/c/windows/system32")],
+            "包装命令改了目录：子进程从那里起步");
+        // 子进程的 Set-Location 不影响外层
+        assert_eq!(acts("powershell -Command 'Set-Location C:\\Windows'; rm -rf x"), [d(&format!("{P}/x"))]);
+        // -WorkingDirectory：pwsh 认、powershell（5.1）配合 -Command 忽略
+        assert_eq!(acts("pwsh -WorkingDirectory \"C:\\Windows\" -Command \"Remove-Item System32\""), [d("/c/windows/system32")]);
+        assert_eq!(acts("powershell -WorkingDirectory \"C:\\Windows\" -Command \"Remove-Item System32\""), [d(&format!("{P}/system32"))]);
+        // stdin 直喂（heredoc）里的脚本体
+        assert_eq!(acts("powershell -Command - <<'EOF'\nRemove-Item C:\\x\nEOF"), [d("/c/x")]);
+    }
+
+    #[test]
+    fn powershell_depth_is_shared_with_bash() {
+        // 深度按嵌套层级计，bash 入口与 PS 侧子进程共用一个计数：4 层仍可判，第 5 层超限
+        let wrap = |s: &str| format!("powershell -Command \"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let four = (0..4).fold("Remove-Item C:\\x".to_string(), |acc, _| wrap(&acc));
+        assert_eq!((acts(&four), errored(&four)), (vec![d("/c/x")], None));
+        let five = (0..5).fold("Remove-Item C:\\x".to_string(), |acc, _| wrap(&acc));
         assert_eq!((acts(&five), errored(&five)), (none(), Some("error")));
     }
 

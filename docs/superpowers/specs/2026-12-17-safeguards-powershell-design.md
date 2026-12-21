@@ -126,8 +126,10 @@ wharflab 语法有两类词法盲区，都在**进入解析器之前**用一次 
 
 ### 2.2 语法包的已知缺口
 
-合法 PS 7 但 wharflab（含预扫描）解析失败 → `Unavailable`（吵但不漏；语料里各有对应用例，
-语法升级修好了哪条，回归测试会提示更新清单）：
+合法 PS 7 但 wharflab（含预扫描）解析失败 → `Unavailable`（吵但不漏；语料里各有对应用例——
+反向断言钉住：缺口/拒绝两张表的每个 ID 必须在语料中恰出现一次，语法升级修好了哪条，回归测试会
+提示更新清单。勘误 2026-12-21：初稿写"class 内多属性声明"是缺口，实测三种形态 wharflab 都解析
+成功，已从表中移除；`--opt=a.b` 形态以语料 X01 重建钉住）：
 
 | 形态 | 例 |
 |---|---|
@@ -141,11 +143,10 @@ wharflab 语法有两类词法盲区，都在**进入解析器之前**用一次 
 | 反引号续行之间夹空行 | ``Remove-Item ` ``(空行)`` -Recurse`` |
 | 裸词内反引号转义空格（airbus 认） | `Remove-Item C:\Program` Files\x` |
 | 行尾 `&` 后台算子 | `Remove-Item C:\x &` |
-| 正斜杠 UNC 开头的实参 | `Remove-Item //localhost/c$/x` |
+| 正斜杠 UNC 开头的实参（失败因子是裸词里的 `$`，非 `//`） | `Remove-Item //localhost/c$/x` |
 | 独立 `-` 实参（读 stdin） | `curl -o - https://x` |
 | 相邻双变量路径 | `Set-Location $env:HOMEDRIVE$env:HOMEPATH` |
-| 未加引号的 `--opt=a.b`（值含点） | `java --add-opens=java.desktop/…` |
-| `class` 内多属性声明等长脚本形态 | Pester 3 种、真实语句 4 种（见语料 G/J/K 组） |
+| 未加引号的 `--opt=a.b`（值含点） | `java --add-opens=java.desktop/…`（语料 X01） |
 
 - **防御上限**（与 bash 侧 `MAX_PAREN_DEPTH` 同类）：源码长度 ≤ 64 KiB（`ps_ast::MAX_SRC_LEN`），
   遍历树深 ≤ 256（`MAX_TREE_DEPTH`），超限 → error。压测（37 个病态输入，深嵌套到 2 万层、
@@ -245,27 +246,44 @@ bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`
 
 | 形态 | `powershell`（Windows PowerShell 5.1） | `pwsh`（7.x） |
 |---|---|---|
-| `-Command a b c`（含唯一前缀缩写 `-c` `-co` …；大小写不敏感） | 之后的全部实参**空格拼接**后作为脚本执行 | 同左 |
+| `-Command a b c`（含唯一前缀缩写 `-c` `-co` `-comm` …；大小写不敏感） | 之后的全部实参**空格拼接**后作为脚本执行 | 同左 |
 | `-EncodedCommand <b64>`（含缩写 `-e` `-enc` `-ec` …） | base64 → **UTF-16LE** 解码后作为脚本；解码失败 → error | 同左 |
-| `-CommandWithArgs "<命令行>"` | 不存在（→ 定位不到 → error） | 下一个实参整段作为脚本 |
+| `-CommandWithArgs "<命令行>"`（缩写 `-cwa`） | 不存在（→ 定位不到 → error） | 下一个实参整段作为脚本 |
 | `-File x.ps1`（含缩写 `-f`） | 脚本在文件里：不产出 | 同左 |
-| 第一个不以 `-` 开头的实参 | **默认参数就是 `-Command`**：从此处起空格拼接为脚本 | 默认参数集是 `-File`：不产出 |
+| `-File -` | 脚本来自 stdin | 同左 |
+| 第一个不以 `-` 开头的实参（`/x` 对不上任何选项时也算） | **默认参数就是 `-Command`**：从此处起空格拼接为脚本 | 默认参数集是 `-File`：不产出 |
 | 只有选项 / `-` / `-Command -` | 脚本来自 stdin：bash 侧解析直喂的 heredoc，其余不产出 | 同左 |
+| `-Version`（`-v` `-ver`）、`-?` / `-h` / `-Help` | 什么都不执行（`-Version 3.0` 紧跟版本号时例外：照常往下走） | 什么都不执行（其后的参数一律忽略） |
 | 其余选项（`-NoProfile` `-NonInteractive` `-ExecutionPolicy <v>` `-WindowStyle <v>` …，可缩写） | 跳过（带值的连值一起跳） | 跳过 |
-| `-WorkingDirectory <dir>` | 配合 `-Command` **被忽略**：子进程继承当前位置 | 子进程起始位置 = dir |
-| 选项区有动态词、不认识的选项、`-Command` 后为空 | 定位不到 → error | 同左 |
+| `-WorkingDirectory <dir>`（缩写 `-wd`） | 配合 `-Command` **被忽略**：子进程继承当前位置 | 子进程起始位置 = dir |
+| `-s` / `-servermode`（编辑器协议模式） | 脚本从 stdin 的协议流里来，命令行上的载荷不执行 → 定位不到 → error | 同左 |
+| 选项区有动态词、不认识的 `-x` 选项 | 定位不到 → error | 同左 |
+| `-Command` 后为空 | 什么都不执行 | 同左 |
 
-- 实测备注：`-Command` 确实是"拼接后执行"（`-Command Remove-Item -Recurse -Force C:\x` 原样
+- 实测备注（2026-12-20 用 100+ 条无副作用探针复核，出处 = 两个 host 自己的帮助文本 `powershell -?` /
+  `pwsh -h`）：`-Command` 确实是"拼接后执行"（`-Command Remove-Item -Recurse -Force C:\x` 原样
   执行）；`-EncodedCommand` 只认 UTF-16LE（UTF-8 字节、非 base64、奇数长度 base64 都不执行
-  任何东西）；`powershell -Command`（后面空）是用法错误、`powershell`（无参）进交互读 stdin。
+  任何东西）；`powershell -Command`（后面空）什么都不执行，`powershell`（无参 / 只有选项）读 stdin。
+- 选项缩写 = **全名的唯一前缀**（实测两 host 都认 `-comm` / `-noprof` / `-nonint` / `-window`）∪
+  **帮助文本列出的显式缩写**（不是前缀的：`-ep` `-ex` = ExecutionPolicy、`-wd` = WorkingDirectory；
+  pwsh 另有 `-cwa` `-config` `-inp` `-if` `-i` `-l` `-o` `-of` `-settings` `-sshs` `-nol`）。`/` 也是
+  选项前缀（两 host 都认 `/c` `/nop` `/?` `/f -`），对不上选项的 `/x` 是操作数。真实 host 的前缀
+  规则比这严（两 host 都拒 `-nl`，pwsh 拒 `-set` / `-cw` / `-st`）：多认的只是多审一段真实没跑的
+  脚本，少认的落到定位不到——两边都不漏。
 - 子进程用位置副本（继承调用方的位置，或 pwsh 的 `-WorkingDirectory`），外层位置与目录栈
   不变。`-WorkingDirectory` 在 5.1 与 7 行为不同——host 已知所以不分歧：`powershell` 继承、
   `pwsh` 用 dir。
 - 脚本文本的拼法与 bash 侧 `bash -c "$CMD"` 同款：逐词按"嵌套脚本模式"求值后用空格拼接
-  （未知变量保留原文、命令替换换成中性占位词——里面的命令外层已经审过）。
+  （未知变量保留原文、命令替换换成中性占位词——里面的命令外层已经审过）。占位词被子脚本按
+  **字面相对路径**处理（与 bash 侧 `sh -c "rm $X"` 同一种近似：位置在信任目录 / 临时目录里就是
+  放行，在别处就按"目录外的删除"报出来）。
 - 穿透包装命令（`sudo powershell …`、`env powershell …`）：现有包装剥离先行，零新代码。
 - 命令名归一化复用 `normalize::command_name`，归一后按名分派：`powershell` / `pwsh` /
   `pwsh-preview`。嵌套深度上限 4 层，bash → powershell → iex 全链共用一个计数。
+- PS 侧的命令名分派（实测三种写法都照常执行）：带路径分隔符且**末段有扩展名**的写法
+  （`.\build.ps1`、`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`）不做别名 /
+  cmdlet 解析——脚本文件 → 位置 `Unknown`，`powershell.exe` → host，其余 native；其余一律按名
+  解析（含带扩展名的 `powershell.exe` 与模块限定名 `Microsoft.PowerShell.Management\Remove-Item`）。
 
 ## 6. cmdlet 登记表与参数绑定
 
@@ -274,14 +292,28 @@ bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`
 **绑定规则**（`binder.rs`，按实测的 PS 绑定语义）：
 
 - `-Name value`、`-Name:value`（冒号连写；语法树里是参数后一个匿名 `:` 元素）、`-Name:$false`
-  （开关带值：`$false` / `0` 关、其余开）。`-Name=value` **不是参数语法**（`=`
-  在 wharflab 的参数 token 字符表里，整个词是一个 `command_parameter`），按位置实参处理。
+  （开关带值：`$false` / `0` 关、其余开）。`-WhatIf` 反过来——只有字面的 `$true` / `1` 才算开：
+  `-WhatIf:($false)`、`-wi:$off` 这类值真实 PS 求值后多半是关、命令照常执行，按开处理会把真实
+  会执行的动作整条压掉。`-Name=value` **不是参数语法**（`=` 在 wharflab 的参数 token
+  字符表里，整个词是一个 `command_parameter`），按位置实参处理。
 - **唯一前缀缩写**：`-dest` → `-Destination`、`-r` → `-Recurse`。缩写对照"该 cmdlet 的全部
-  参数 ∪ 通用参数"解析；不唯一（`-f` 对 `Filter` / `Force`、`-p` 对 `Path` / `PipelineVariable`，
-  实测真 PS 报"参数名有歧义"）或查无此参 → 该词忽略、不吞下一个词。
+  参数 ∪ 通用参数 ∪ 各自的别名"解析；**精确名 / 精确别名优先**（`-Type` 在 `Type` / `TypeX` 之间
+  直接绑 `Type`，`-Typ` 才算歧义；实测）。查无此参 → 该词忽略、不吞下一个词（并记下
+  `unknown_param`，见下）。不唯一时分两种：
+  候选的**是否带值一致**（`-e` → `ErrorAction` / `ErrorVariable`，都带值）→ 当成一个无名的
+  同种参数，值照常吞掉（真实 PS 报"参数名有歧义"不执行，这里是过报方向）；**带值与否也不
+  一致**（`-f` → `Filter` / `Force`）→ 那个词吞不吞下一个词定不下来（两版本各自唯一命中的
+  参数种类可能不同）→ 标记 `unresolved`，遍历器判**无法判定**。curl / wget 例外：PS 7 里它们是
+  `curl.exe` / `wget.exe`，GNU 选项在 cmdlet 的参数表上本来就对不上，交给 native 路线。
 - **位置实参**按声明顺序填空槽，**每个槽只收一个实参**；位置实参多于空槽 → 绑定失败，真实
   PS 整条命令不执行 → **不产出任何动作**（实测 `Remove-Item A B` 报"找不到接受参数 B 的
-  位置形式参数"；多路径要写 `A,B`）。
+  位置形式参数"；多路径要写 `A,B`）。这条成立的前提是**健全性约定**——"绑定失败"必须真的
+  对应"真实 PS 不执行"：(a) 登记表的参数表是两版本**全量**参数的并集（实测 `Get-Command
+  -Syntax` 逐表核对；漏一个带值参数，它的值就成了位置实参把绑定挤爆）；(b) 实参里不是实参
+  的东西——裸词形态的文件重定向（§7）——必须先剔掉；(c) 定不下来的不猜：`unresolved`（遍历器
+  在读槽位**之前**判，无论槽位绑定成没成）判无法判定；`slots()` 为 None 且出现过查无此参的
+  参数 token 时也判无法判定——在已测的两个版本上那是真实 PS 报错不执行，但分不清是不是新版本
+  加的参数吞了一个位置实参（版本漂移兜底）。
 - 逗号列表 `a, b` / `"a", "b"` / `@('a','b')` → 同一个参数的多个值。wharflab 把裸词逗号列表
   折成 `bareword_argument_list` 节点（子元素逐个求值、逐个入列表）。
 - 相邻无分隔的 token（wharflab 折成 `concatenated_command_argument` 单节点）按"一个实参、
@@ -299,7 +331,8 @@ bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`
 | `Set-Content`（`sc`）、`Add-Content`（`ac`） | `Path` `Value` | `Path` / `LiteralPath` 的每个值 → `Write` |
 | `Clear-Content`（`clc`） | `Path` | 同上 |
 | `Out-File` | `FilePath` `Encoding` | `FilePath` / `LiteralPath` → `Write` |
-| `New-Item`（`ni`）、`mkdir`、`md`（后两个是包了一层 `New-Item -Type Directory` 的函数） | `Path` | `Path` → `Write`；`-Path 目录 -Name 叶` → `Write(目录\叶)` |
+| `New-Item`（`ni`；`-Type` / `-Target` 是 `ItemType` / `Value` 的别名） | `Path` | `Path` → `Write`；`-Path 目录 -Name 叶` → `Write(目录\叶)` |
+| `mkdir`、`md`（函数，带自己的 param 块：没有 `ItemType`，独立条目） | `Path` | 同上 |
 | `Tee-Object`（`tee`） | `FilePath` | `FilePath` / `LiteralPath` → `Write` |
 | `Invoke-WebRequest`（`iwr` `curl` `wget`）、`Invoke-RestMethod`（`irm`） | — | `OutFile` → `Write`（D-5） |
 | `Set-Location`（`sl` `cd` `chdir`） | `Path` | 不产出，更新位置（§4.1） |
@@ -314,12 +347,21 @@ bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`
 
 | 形态 | 动作 |
 |---|---|
-| `>` `>>` `N>` `N>>` `*>` `*>>`（N = 1–6）落到文件 | `Write(目标)` |
+| `>` `>>` `N>` `N>>` `*>` `*>>`（N = 1–6）落到文件 | `Write(目标)`（重定向由引擎做，`-WhatIf` 不拦） |
+| 丢流：`> $null` `*> $null` `2> nul` | 不产出（实测两版本都不落文件；`> null` 会建一个叫 `null` 的文件） |
 | `N>&M` 等流合并 | 不产出 |
 | `<` | PS 的保留算子，真出现即语法错（CC 自己的分类器也这么判：`redirection_reserved`）→ `Unavailable` |
 
-语法包的一个小缺口：`1> out.txt` 被切成语义上的裸词 `1>` + `out.txt` 而不是重定向节点；
-绑定器对形态为 `N>` / `N>>` 的裸词单独处理，后面那个词当重定向目标。
+语法包的缺口（树里都没有 ERROR，真实 PS 照常执行命令并建文件）：(a) `1> out.txt` 被切成语义
+上的裸词 `1>` + `out.txt`；(b) **词首连写**的 `2>err.txt` / `>out.txt` / `6>>log.txt` 整个是一个
+`generic_token`——只有运算符后面隔着空白、或紧跟引号 / `$` 时才建重定向节点。所以实参里的裸词一律
+先按**真实词法**切开（`eval::split_redirects`）：重定向运算符**只在 token 起点认**——词首（或流合并
+之后）的 `>` / `>>`，可带流号 `1`–`6` / `*`；`2>err.txt` = 运算符 + 目标，目标取到词尾（`>a>b` 的
+目标是 `a>b`）；`2>&1` 是流合并。**token 中间的 `>` 是字面量**：`a>b`、`hi>out.txt`、`C:\x>err.txt`、
+`66>> out.txt`、`7>x` 两 host 都原样输出、不建文件（实测）。切出来的目标记 `Write`；cmdlet、native、
+host 三条路径共用这一刀。不切开的话词首连写的重定向会被当成位置实参 → 绑定溢出 → 真实会执行的
+删除整条漏判。`2>&1>err.txt`、`a>&1b`、裸词后紧跟反引号转义（`` a`>b ``、`` a`nb ``）在 wharflab
+里是 ERROR 树 → 无法判定（语法包层面的局限，吵而不漏）。
 
 ## 8. 配置
 
@@ -348,9 +390,10 @@ bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`
 
 ## 10. 测试
 
-- **语料回归**（`ps_corpus.rs` + `testdata/ps_corpus.txt`）：bake-off 的 514 条原样入库。
-  逐条断言"是否解析失败"：32 条 error（14 条语法包缺口 + 18 条真 PS 也拒绝），其余 482 条
-  必须无 error。日常语料零 error 是上线闸门。
+- **语料回归**（`ps_corpus.rs` + `testdata/ps_corpus.txt`）：bake-off 的 514 条原样入库（勘误
+  2026-12-21：现共 976 条 = 514 + 补充 463 + 重建 1 − 去重 2；原始批 4 个 ID 悬空已删、X01 按实测
+  重建、G052/G053 与 M41/M42 逐字节重复已去重）。逐条断言"是否解析失败"：51 条 error（33 条语法包
+  缺口 + 18 条真 PS 也拒绝），其余必须无 error。日常语料零 error 是上线闸门。
 - **恢复**：后半句语法错时前半句的动作保留（R01 / R11）。
 - **登记表与绑定器**：表驱动（§6 每一行 × 缩写、歧义、`-Name:value`、`-Name=$v`、逗号
   列表、相邻拼接、位置溢出、`-WhatIf`、`--%`、动态值）。
@@ -436,3 +479,13 @@ src-tauri/src/proxy/safeguards/
 | wharflab 因独立 `--` 落选 | `--` 与连写引号值用 1:1 字节预扫描修掉；语义漂移对动作提取为零 | §2.1；`f -- C:\x` / `Write-Output -- x` 等 10 项探针；两轮全语料复跑 |
 | 缺口表 7 行（airbus 视角） | 换成 wharflab 视角的 §2.2（三元 / `??` 移出缺口表） | 第二轮逐条比对 |
 | 压测只跑过 airbus | 两候选压测对齐（`func_10k` / `switch_10k` 同败，其余全过）；wharflab 树更浅（4 vs 12 层/括号） | `depth` 模式实测 |
+
+**第三轮（2026-12-20，实施中：绑定器审查 + host CLI 探针复核）**：
+
+| 第二轮结论 | 第三轮修订 | 依据 |
+|---|---|---|
+| 重定向只有"`1>` 被切成裸词"一个小缺口 | 实参里的裸词一律按真实词法切开（§7）：**词首连写**的 `2>err.txt` / `>out.txt` 整个是一个 `generic_token`，不切开就成位置实参 → 绑定溢出 → 真实会执行的删除整条漏判；token 中间的 `>` 是字面量不切；丢流目标（`$null` / `nul`）不记 `Write` | wharflab 树形 + 真实 PS 词法（`ParseInput`）+ 两 host 的落盘探针（实施中 R3 的切分器曾把 token 中间的 `>` 也切了，复审 I-1 纠正） |
+| 歧义缩写一律"忽略该词" | 分"带值与否一致 / 不一致"两种；不一致 → `unresolved` → 无法判定。补**健全性约定**（§6）：登记表是两版本全量参数的并集（`Invoke-WebRequest` 原先漏了 30+ 个）；查无此参 + 位置溢出也判无法判定 | 审查 ⚠️1 / ⚠️2；`Get-Command -Syntax`（5.1.26100 + 7.7.1）逐表核对 |
+| 开关连写值"非字面算开" | `-WhatIf` 反过来：只有字面 `$true` / `1` 才算开 | `-WhatIf:($false)` / `-wi:$off` 实测会真的执行（审查 I1） |
+| host 选项按源码 switch 表推断（`-v` 带值、`-i` 歧义、`-nl` 认） | 按 100+ 条探针 + 帮助原文重做（§5）：`-Version` / `-?` / `-h` 什么都不执行；`-File -` 读 stdin；`/` 也是选项前缀；`-s` 协议模式；缩写 = 全名唯一前缀 ∪ 帮助文本的显式缩写表 | `powershell -?` / `pwsh -h` + `host_abbrev_probe.py` / `host_probe2.py` |
+| PS 侧命令名分派只认裸名 | 带路径分隔符且末段有扩展名 = 路径形态（脚本 / native / host），否则按名解析（含 `powershell.exe`、host 全路径、模块限定名） | 审查后的计划预检；三种写法两 host 实测都照常执行 |

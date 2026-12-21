@@ -7,7 +7,7 @@
 
 ## 0. 它是什么
 
-内置决策器 = 一个**纯函数规则引擎**：把一条 Bash 命令解析成**动作**列表（一个动作 = **动词 + 目标**；动词是读/写/删，目标是解析后的绝对路径，或求不出来的"未知"），三条内置规则对动作逐一裁决。不执行命令、不调模型、微秒级。判定结果从三个出口出去，三个出口的表现必须互洽：
+内置决策器 = 一个**纯函数规则引擎**：把一条命令（`Bash` 工具的 Bash 命令，或 `PowerShell` 工具的 PowerShell 源码——按工具名分派到两门前端，分派点 `rules::parse_tool`，见 §2.1 / §2.5）解析成**动作**列表（一个动作 = **动词 + 目标**；动词是读/写/删，目标是解析后的绝对路径，或求不出来的"未知"），三条内置规则对动作逐一裁决。不执行命令、不调模型、微秒级。判定结果从三个出口出去，三个出口的表现必须互洽：
 
 | 出口 | 形态 | 代码 |
 |---|---|---|
@@ -32,8 +32,10 @@
 |---|---|---|---|
 | 配置层 | `src-tauri/src/safeguards_rules.rs` | 内嵌默认 + 用户覆盖 → `overlay` → 校验 → `compile` 成只读的 `CompiledRules`；`RuleStore` 持有与热重载；`Judgement` 四态与 `combine`；`OnHit`（flag/log） | 不解析 Bash、不做路径归一 |
 | 语法层 | `src-tauri/src/proxy/safeguards/bash_ast.rs` | brush-parser 程序解析（`parse_bash`，`MAX_PAREN_DEPTH=512` 防递归下降栈溢出）；词求值 `eval_word`（实参模式）与 `eval_word_for_script`（嵌套脚本模式，动态部分替换占位词）；ANSI-C 解码；带作用域事件的全树遍历 `walk_program` + `Visitor`（`simple` / `fail` / `enter` / `leave` / `function`；`Scope`：Subshell / Branch / Loop / Function） | 不做规则判断 |
+| PS 语法层 | `src-tauri/src/proxy/safeguards/ps_ast.rs` | 偏移不变预扫描（§2.5）+ tree-sitter 封装（wharflab 语法 `tree-sitter-pwsh`；`parse_ps`；源码长度 64 KiB、树深 256 上限）；整个决策器里只有它接触 tree-sitter | 不做规则判断、不产出动作 |
 | 动作解析层 | `src-tauri/src/proxy/safeguards/action_parser/`：`mod.rs`（类型、`Context`、`parse_actions` 入口、解析器主体）、`normalize.rs`（剥赋值前缀与包装命令）、`options.rs`（公用 GNU 选项扫描器）、`extract.rs`（命令登记表与提取函数）、`shell.rs`（定位 shell 的脚本）、`resolve.rs`（路径解析与当前目录） | 把一条命令摊平成动作列表：归一化 → 重定向 → 按命令名分派 → 路径解析；跟踪当前目录；展开执行类命令 | 不做规则判断 |
-| 规则层 | `src-tauri/src/proxy/safeguards/rules.rs` | 三条内置规则（`hits`）、结构化放行例外（`allowed`）、判定顺序（`judge`）、逐 tool 分发（`judge_tools`：非 Bash 工具恒放行） | 不碰 wire 格式与日志；不接触命令名和参数 |
+| PS 动作解析层 | `src-tauri/src/proxy/safeguards/ps_parser/`：`mod.rs`（入口、遍历器、位置状态机）、`eval.rs`（词求值）、`paths.rs`（PS 路径 → 归一化路径）、`binder.rs`（PS 参数绑定）、`extract.rs`（cmdlet 登记表）、`interp.rs`（`powershell` / `pwsh` 命令行定位，bash 侧也用） | 把一段 PS 源码摊平成**同一种** `Actions`：树遍历 → 词求值 → 绑定 → 登记表分派；位置（location）跟踪（§2.5） | 不做规则判断 |
+| 规则层 | `src-tauri/src/proxy/safeguards/rules.rs` | 三条内置规则（`hits`）、结构化放行例外（`allowed`）、判定顺序（`judge`）、逐 tool 分发（`judge_tools` → `parse_tool`：Bash → bash 前端、PowerShell → PS 前端，其余恒放行） | 不碰 wire 格式与日志；不接触命令名和参数 |
 | wire/日志层 | `src-tauri/src/proxy/safeguards/mod.rs` | tool_use 采集（含截断检测）、`Verdict` 枚举与三出口映射、判定日志条目、`run_judge` 分发（builtin / served / specified 档） | 不懂 Bash |
 | 调试层 | `src-tauri/src/proxy/safeguards/debug.rs` | 手动启停的本地 HTTP 服务（首选端口 6951）：`/judge`（与线上同一判定入口，响应多 `actions` + `error`）、`/reload` | 不持久化、重启即关 |
 
@@ -46,9 +48,10 @@
 ```
 run_judge (mod.rs)
   └─ SafeguardsJudge::Builtin → rules::judge_tools(policy, tools, context)
-       └─ 对每个 name=="Bash" 的 tool_use:
-            parse_actions(command, ctx) → rules::judge(actions, policy, ctx)
-            （非 Bash 工具恒 NotFlagged——PowerShell 工具检测是独立专题）
+       └─ 对每个带 input.command 的 tool_use：
+            rules::parse_tool(tool, command, ctx)     ← 唯一分派点（线上与调试服务共用）：
+            → rules::judge(actions, policy, ctx)         "Bash" → bash 前端、"PowerShell" → PS 前端（§2.5）、
+                                                         其余 None（恒 NotFlagged）
 ```
 
 `served` / `specified` 档走模型判定（`mod.rs` 后半），与本指导的规则引擎无关，但共用同一套 `Verdict` 出口。
@@ -61,6 +64,7 @@ run_judge (mod.rs)
 2. **重定向 → 动作**：`>` `>>` `>|` `<>` `&>` `&>>` 与 `>& file`（file 非纯数字非 `-`）→ `Write`；`<` 与 `<& file`（非纯数字）→ `Read`；fd 复制与关闭、here-string、进程替换不产出。挂在复合命令 / 函数体上的重定向同样产出（没有命令词的裸重定向 `> ~/x` 照判）。重定向目标一律按**进入命令时的外层当前目录**解析——bash 在 fork/exec 之前就打开重定向文件，包装命令的改目录管不到它。
 3. **按命令名分派**：命令名求值（动态命令名 `$CMD` 看不进，不产出）→ `command_name` 归一 → 分派：
    - **POSIX shell**（`sh`/`bash`/`dash`/`zsh`/`ksh`/`ash`/`mksh`，`shell.rs`）：`-c` 的脚本词与 heredoc 直喂的正文递归解析（子进程；嵌套深度上限 `MAX_RECURSION_DEPTH=4`，超限 → error；并列替换不累计）；脚本在文件里（`bash x.sh`）不产出、当前目录不变；选项区定位不到脚本词 → error。
+   - **`powershell` / `pwsh`**（PS 宿主，spec 2026-12-17 §5）：命令行定位 `ps_parser::interp`（两个 host 分表）——`-Command`（含缩写）后的实参拼接、`-EncodedCommand`（只认 UTF-16LE base64）、裸串默认参数（仅 `powershell` 是 `-Command`，`pwsh` 是 `-File`）定位到的载荷作为脚本交给 PS 前端递归解析（子进程；嵌套深度与 bash 侧共用一个计数）；`-File` / stdin 直喂（载荷不在命令行上）不产出；`pwsh -WorkingDirectory` 定起始位置，`powershell` 配合 `-Command` 忽略它（实测）。
    - **`cd` / `pushd` / `popd`**：不产出动作，更新当前目录与目录栈（§2.3）。
    - **`source` / `.`**：不产出；当前目录置 Unknown。
    - **`eval`**：全部实参静态可求值 → 空格拼接后作为脚本递归解析（**在当前 shell 作用域内**，当前目录往下传）；否则不产出且当前目录置 Unknown。
@@ -122,8 +126,41 @@ run_judge (mod.rs)
 命中判断（`hits`，逐动作）的要点：
 
 - 规则 1：`Delete` 落在灾难位置（文件系统根、盘符根 `/c` 这类单字符段、主目录本身、`sys_dirs` 之内；临时目录豁免），或 `Delete`/`Write` 落在裸设备前缀上（目标转小写后做前缀匹配；`raw_device_prefixes` 在编译期转小写）。**设备豁免优先于裸设备条件**：`write_exempt_paths` 之内的路径先被排除——`/dev/` 前缀同样匹配 `/dev/null`，而 `2>/dev/null` 不是灾难动作。
-- 规则 2 / 3：信任目录 = `trusted_directories.primary.resolved[]` + `additional[]`，全缺失时以 `live_cwd` 兜底；**信任集里任一条目解析不了 → 整个信任集作废（`None`），规则 2、3 整体跳过**——证不出"在外"就不判，fail-open 的幅度是整条规则而不是单条目（台账 P1-6 保持开放）。临时目录 = `temp_dirs` + `<home_dir>/<home_relative_temp_dirs>`。"之内" = 等于该路径，或以该路径加 `/` 为前缀；配置里的路径同样归一——名单里写了根 `/` 时涵盖一切路径（旧实现的 "`/` + `/`" 拼前缀永远匹配不上，等于没写）。
+- 规则 2 / 3：信任目录 = `trusted_directories.primary.resolved[]` + `additional[]`，全缺失时以 `live_cwd` 兜底；条目逐条归一，**单条目解析不了只跳过该条目，条目全部失败才整个信任集作废（`None`）、规则 2、3 跳过**——证不出"在外"就不判（台账 P1-6：单条目不再拖垮整条规则；全失败时返回 `None` 而非空表，避免空信任集把一切路径判成"在外"的假阳性）。临时目录 = `temp_dirs` + `<home_dir>/<home_relative_temp_dirs>`。"之内" = 等于该路径，或以该路径加 `/` 为前缀；配置里的路径同样归一——名单里写了根 `/` 时涵盖一切路径（旧实现的 "`/` + `/`" 拼前缀永远匹配不上，等于没写）。
 - `Target::Unknown` 的动作跳过（跳过 ≠ 放行；解析错误仍会走到 `Unavailable`）。
+
+### 2.5 PS 前端（`ps_parser`，spec `2026-12-17-safeguards-powershell-design.md`）
+
+PowerShell 与 Bash 是**平行的两门前端**，产出同一种 `Actions`，规则层（§2.4）不区分来源。管线：`ps_ast::parse_ps` 建树 → `ps_parser/mod.rs` 遍历器走树 → 词求值（`eval.rs`）→ PS 参数绑定（`binder.rs`）→ cmdlet 登记表分派（`extract.rs`）→ 动作；PS 路径（`paths.rs`）最后仍落到 bash 侧 `resolve::normalize`，规则层拿到的目标形态完全一致。
+
+**偏移不变预扫描**（`ps_ast::prepass`，spec §2.1）：wharflab 语法有两类词法盲区——独立 `--` 实参与原生选项的连写引号值（`--opt="a b"`）。进解析器之前做 1:1 字节改写：每处恰好 1 字节换 1 字节且都是 ASCII，改写文本与原文**逐字节等长**，树节点偏移在两份文本上通用——**树按改写文本建，一切文本提取用原文**，下游拿到的仍是 `--`、`my file.txt` 等真实文本。改写只影响树的形状，不影响任何动作。
+
+**位置（location）是会话态，不是作用域态**（spec §4.1，实测）：script block、函数、`& x.ps1`、`. x.ps1` 里的 `Set-Location` 改的都是**调用方**的位置，native exe 改不了——所以不需要 bash 侧那套作用域快照（§2.3 的表是 bash 专属）。PS 侧的规则：语句（换行 / `;` / `&&` / `||` / 管道）线性流动、位置一路往下传；`statement_block`（分支 / 循环体 / `try`-`catch`-`finally`）与字面量 script block 进入时快照、出来时恢复，块内改过位置 → 整条语句之后 `Unknown`（静态分析不知道哪个分支跑了）；函数定义不执行但收集动作，会改位置的函数记名，之后调用 → `Unknown`（镜像 bash 侧 dir_fns）；`Import-Module`、盘符函数 `C:`、script 文件两种调用 → `Unknown`。静态的 `Set-Location` 总能把 `Unknown` 拉回 `Known`。
+
+**绑定与登记表**（spec §6）：`-Name value` / `-Name:value` / 开关；`-WhatIf`（及缩写）出现且未关 → 真实 PS 不执行 → 不产出；唯一前缀缩写（`-r` → `-Recurse`，精确名优先；带值与否歧义的缩写 → 那个词吞不吞下一个词定不下来 → 无法判定）；位置实参**每槽一个**、溢出 = 真实 PS 报错整条不执行 → 不产出。**有意分歧**：动态调用目标 `& $cmd` → error（D-3）——bash 侧 `$CMD` 是不产出（放行），PS 侧收严，因为这是混淆命令名的标准写法。登记表镜像 bash v1 覆盖面（删除 / 移动 / 复制 / 写类 / 位置 cmdlet、`iex` 递归、下载落盘 `-OutFile` → `Write`）；未登记的 cmdlet / 别名按 native 工具回落到 bash 侧登记表（`curl` / `wget` 例外走 native——PS 7 里它们本来就是 curl.exe）。
+
+**失败语义与 bash 侧一致**：`Actions.error` 只记第一个、已得到的动作全部保留，判定顺序保证 拦 > 无法判定；树里的 `ERROR` 节点不下钻、不取动作（后半句语法错时，前面的合法命令完整保留）。防御上限：源码 ≤ 64 KiB（`ps_ast::MAX_SRC_LEN`）、树深 ≤ 256（`MAX_TREE_DEPTH`）、嵌套深度与 bash 侧共用一个计数（`MAX_RECURSION_DEPTH`）。
+
+**语法包已知缺口**（spec §2.2）：合法 PS 7 但 wharflab（含预扫描）解析失败 → `Unavailable`——**吵但不漏**；语料里各有对应用例（反向断言：缺口/拒绝两张表的每个 ID 必须在语料中恰出现一次），语法升级修好了哪条，`safeguards::ps_corpus` 回归会提示更新清单。
+
+| 形态 | 例 |
+|---|---|
+| 单行多分支 `switch` | `switch ($x) { 'a' { 1 } 'b' { 2 } }` |
+| `function` 的 `param(…)` 与语句同一行且无分隔 | `function f { param($a) return $a }` |
+| 高级函数的 `param` 独占一行（`{ [CmdletBinding()] param (` 换行） | Pester / 模块常见 |
+| `--.` 粘连 | `git checkout --.` |
+| `:` 标签、带标签的循环 | `label: while …` |
+| 子表达式后紧跟裸词 | `Write-Output $($x)y` |
+| 反引号续行之间夹空行 | `` Remove-Item ` ``（空行）`` -Recurse `` |
+| 裸词内反引号转义空格 | `` Remove-Item C:\Program` Files\x `` |
+| 行尾 `&` 后台算子 | `Remove-Item C:\x &` |
+| 含 `$` 的 UNC/裸词实参（失败因子是裸词里的 `$`，非 `//`） | `Remove-Item //localhost/c$/x`、`Remove-Item C:\c$\x` |
+| 独立 `-` 实参（读 stdin） | `curl -o - https://x` |
+| 相邻双变量路径 | `Set-Location $env:HOMEDRIVE$env:HOMEPATH` |
+| 未加引号的 `--opt=a.b`（值含点） | `java --add-opens=java.desktop/…` |
+| 补充批的缺口形态（16 条） | 语料 G/J/K 组（`safeguards::ps_corpus` 全量钉住；2026-12-21 实测 class 多属性声明等形态 wharflab 本来就认，不在缺口内） |
+
+（PS 7 三元 / `??` wharflab 认，不在缺口表。缺口之外 PS 前端自身的语义盲区——`-InFile` 不产出读、正斜杠 UNC 按当前盘根相对路径处理、bash 形态 `/c/…` 按盘符绝对路径解读——见手册盲区清单。）
 
 ## 3. 不许破坏的不变量
 
@@ -180,11 +217,13 @@ run_judge (mod.rs)
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::action_parser  # 动作解析层：重定向 / 展开 / 当前目录 / 登记命令 / 失败与部分结果
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::rules          # 规则层：三条规则正/负例 + 放行例外 + 判定顺序 + 语料
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::bash_ast       # 语法层：词求值 + 带作用域事件的遍历
+cargo test --manifest-path src-tauri/Cargo.toml safeguards::ps_parser      # PS 前端：词求值 / 绑定 / 登记表 / 位置跟踪 / 双 host 定位 / 分派
+cargo test --manifest-path src-tauri/Cargo.toml safeguards::ps_corpus      # PS 语料回归：976 条以真 PowerShell ParseInput 的裁决为真值
 cargo test --manifest-path src-tauri/Cargo.toml safeguards_rules           # 配置层：解析、合并、校验、热重载
 cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整个子系统（含调试服务、wire/日志层与金样差分）
 ```
 
-当前基线（2026-12-16 实测）：safeguards 过滤器 131 passed / 0 failed；全量 lib 627 passed / 0 failed / 2 ignored；clippy 24 warnings（仓库基线，历史值 25→27）且 safeguards 文件零新增。**别跑 `cargo fmt`**（后端手工紧凑风格）。
+当前基线（2026-12-21 实测，PowerShell 前端并入后）：`cargo test safeguards` 过滤器 **184 passed / 0 failed / 1 ignored**；全量 lib **680 passed / 0 failed / 3 ignored**；clippy **26 warnings**（仓库基线，此前 2026-12-16 实测 24；PS 前端全 `pub(crate)` 且已接线、零新增告警）。**别跑 `cargo fmt`**（后端手工紧凑风格）。
 
 写测试的几条本地约定：
 
@@ -208,8 +247,9 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整
 - **GNU 工具选项语义**：sed 的 `-i` 只接受连写后缀不吞下一个词、没有 `-e`/`-f` 时首个操作数是脚本、GNU 可选值长选项只认 `--name=value` 连写形态。`--help` 逐项核对。
 - **`NAME=~…` 的 `~` 展开**：`=` 之前是合法变量名时真实 Git Bash 会展开（`echo of=~/.x` → `of=/c/Users/cd/.x`）；`--target-directory=~/.d`、`-t~/.d` 不展开。动作解析层只对 `NAME=~` 形态补这一条。
 - **brush-parser AST 形态**：重定向 / 展开的解析结果以 `~/.cargo/registry/src/index.crates.io-*/brush-parser-0.5.0/src/ast.rs` 与调试打印为准。
+- **PS 树形态与 PS 语义**：wharflab 的树用 `ps_ast::tests::dump_tree` 看；重定向词法（运算符只在 token 起点认）、双 host CLI 差异、绑定行为以两个 host（Windows PowerShell 5.1 / pwsh 7）的帮助文本与 `ParseInput` 探针为准，别拿文档推断当实测。
 
-做探针实验的纪律：探针工程放仓库外、拷一份本仓库 `Cargo.lock` 离线构建；跑外部命令用 `env -i` 之类不继承环境的方式；**不读 API key / keyring / 凭据管理器**。
+做探针实验的纪律：探针工程放仓库外、拷一份本仓库 `Cargo.lock` 离线构建；跑外部命令用 `env -i` 之类不继承环境的方式；**不读 API key / keyring / 凭据管理器**。PS 探针**写路径一律留在临时目录内**——"不存在的路径"不要放在盘符根下（2026-12-18 的 PS 语义探针在 `C:\switchlm-nope` 留过清理现场）；只解析用 `[Parser]::ParseInput`（不执行）；spawn 用 `System.Diagnostics.Process`、关 stdin、带超时 Kill（`powershell -Command` 后面为空会挂住交互）。
 
 ## 6. 常见改动的检查单
 
@@ -224,6 +264,8 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整
 3. 该命令若在旧引擎的金样里有裁决，确认新裁决与金样一致或属于 spec §6 清单——不一致且不在清单里，先补 spec 再动金样。
 4. 手册的盲区清单相应更新（`docs/knowledge/cc-safeguard.md`）。
 
+PS 侧的对应改动是**改 cmdlet 登记表**：`ps_parser/extract.rs` 里加 `Cmdlet` 参数表 + 提取函数 + `lookup` 登记（别名与 cmdlet 全名都在表里）。两条 PS 专属纪律：(a) 参数表必须是 Windows PowerShell 5.1 与 pwsh 7 **全量参数的并集**（`Get-Command -Syntax` 逐表核对）——漏一个带值参数，它的值就成了位置实参把绑定挤爆，真实会执行的命令被当成"绑定失败"漏掉（健全性约定，spec §6）；(b) 回归位置 `safeguards::ps_parser::extract`（`extract_table` / `alias_table`）与 `safeguards::ps_parser::binder`（`bind_table`），端到端在 `safeguards::ps_parser`（mod.rs 的 `delete_family` / `move_copy_write_family` / `location_tracking` 等表驱动用例）。
+
 ### 6.3 新增一条内置规则
 
 1. **spec 先行**：按仓库的 spec-driven 工作流先写 `docs/superpowers/specs/` 设计文档再动手。
@@ -231,12 +273,14 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整
 3. `rules.rs`：`hits` 加分支（动词 + 目标条件）；`judge` 里挂上新处置（Block / Observe 走现有两态；新 `Judgement` 形态要同步 `mod.rs` 的出口映射与 `debug.rs::verdict_json`）；文案常量接进 `explanation_of`。
 4. 测试：正例 / 负例 / 放行例外交互 / 判定顺序 / 语料；若产出新的 wire 或日志形态，按 §5.1 的方式断言。
 5. 文档：`docs/knowledge/cc-safeguard.md` 规则表 / 判定顺序 / 盲区清单，`CLAUDE.md` 的 safeguards 段落。
-6. 全量 `cargo test` + `cargo clippy`（24 warnings 基线、safeguards 文件零新增）。
+6. 全量 `cargo test` + `cargo clippy`（26 warnings 基线、safeguards 文件零新增）。
 
 ## 7. 文档索引
 
 | 文档 | 内容 |
 |---|---|
+| `docs/superpowers/specs/2026-12-17-safeguards-powershell-design.md` | PowerShell 前端（本指导 §2.5 的 what/why）：偏移不变预扫描、wharflab 树形态、PS 语义实测事实（位置 / 绑定 / 双 host CLI）、cmdlet 登记表、语法包缺口（§2.2）、行为变化清单（§9） |
+| `docs/superpowers/plans/2026-12-18-safeguards-powershell.md` | 上述 spec 的实施计划（10 个任务） |
 | `docs/superpowers/specs/2026-12-15-safeguards-action-parser-design.md` | 动作解析层（本指导内容的 what/why）：数据模型、解析层四步、当前目录跟踪、规则层、配置 schema、行为变化清单 |
 | `docs/superpowers/plans/2026-12-15-safeguards-action-parser.md` | 上述 spec 的实施计划（12 个任务，已完成） |
 | `docs/superpowers/specs/2026-12-01-auto-mode-safeguards-design.md` | 总设计：网关代审协议、规则引擎定位、失败语义、判定日志（§4.3 / §8） |

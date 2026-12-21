@@ -9,6 +9,10 @@ pub(crate) mod corpus;
 pub(crate) mod golden;
 pub(crate) mod debug;
 pub(crate) mod prompt;
+pub(crate) mod ps_ast;
+#[cfg(test)]
+pub(crate) mod ps_corpus;
+pub(crate) mod ps_parser;
 pub(crate) mod rules;
 pub(crate) mod stream;
 
@@ -962,5 +966,22 @@ mod tests {
         // 无 content / 无 tool_use → 空
         assert!(collect_non_stream(&json!({"content": [{"type": "text", "text": "hi"}]})).tools.is_empty());
         assert!(collect_non_stream(&json!({})).tools.is_empty());
+    }
+
+    /// PowerShell 工具的判定日志带 tool="PowerShell"（spec §8 的 tool 字段自然区分两门）
+    #[test]
+    fn powershell_tool_is_logged_with_its_tool_name() {
+        let tools = vec![CollectedToolUse { id: "t1".into(), name: "PowerShell".into(),
+            input: json!({"command": "Remove-Item C:\\x"}) }];
+        let ctx = json!({"live_cwd": "/w", "home_dir": "/h",
+            "trusted_directories": {"primary": {"resolved": ["/w"]}, "additional": []}});
+        let vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &tools, &ctx);
+        let mut logs = String::new();
+        for _ in 0..3 {
+            logs = capture_logs(|| log_builtin_verdicts(&tools, &vs));
+            if logs.contains("tool=\"PowerShell\"") { break; }
+        }
+        let line = logs.lines().find(|l| l.contains("tool=\"PowerShell\"")).expect("日志里没有 PowerShell 工具行");
+        assert!(line.contains("outcome=\"flagged\"") && line.contains("rule=\"outside_trusted_delete\""), "{line}");
     }
 }

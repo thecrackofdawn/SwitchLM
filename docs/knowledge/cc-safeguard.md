@@ -4,6 +4,7 @@
 
 - 规则实现：`src-tauri/src/proxy/safeguards/rules.rs`（三条内置规则只读"动作"；把命令摊平成动作的动作解析层在 `action_parser/`——设计见 `docs/superpowers/specs/2026-12-15-safeguards-action-parser-design.md`）
 - Bash 语法与词解析：`src-tauri/src/proxy/safeguards/bash_ast.rs`（基于 `brush-parser` 的 AST 与词求值；设计见 `docs/superpowers/specs/2026-12-08-safeguards-brush-parser-design.md`）
+- PowerShell 语法与词解析：`src-tauri/src/proxy/safeguards/ps_ast.rs`（tree-sitter + wharflab 语法 + 偏移不变预扫描）与 `ps_parser/`（词求值 / PS 参数绑定 / cmdlet 登记表 / `powershell`·`pwsh` 命令行定位 / 位置跟踪；设计见 `docs/superpowers/specs/2026-12-17-safeguards-powershell-design.md`）——`PowerShell` 工具与 Bash 命令里嵌的 `powershell -Command` / `pwsh` 都走这条链
 - 规则文件：内嵌默认 `src-tauri/assets/safeguards_rules.json` + 用户覆盖 `<app_data>/custom_safeguards_rules.json`（解析 / 合并 / 校验在 `src-tauri/src/safeguards_rules.rs`；overlay 与校验设计见 `docs/superpowers/specs/2026-12-04-safeguards-rules-config-design.md`，schema 以 `2026-12-15-safeguards-action-parser-design.md` §5 为准）
 - 调试服务：`src-tauri/src/proxy/safeguards/debug.rs`（设计见 spec §16）
 - CC 侧协议与实测证据：`dev-reference/cc-auto-mode-safeguards.md`
@@ -12,9 +13,9 @@ spec 指 `docs/superpowers/specs/2026-12-01-auto-mode-safeguards-design.md`。
 
 ## 测的是什么
 
-「决策器」= 内置规则引擎，一个纯函数：把一条 Bash 命令解析成**动作**列表（一个动作 = 动词 + 目标），三条内置规则对动作逐一裁决，输出放行、阻断或无法判定（解析不了 → 线上转问用户，绝不静默放行）。它不执行命令、不调模型。调试服务和线上转发走的是同一个函数——命令和上下文相同，结论就相同。
+「决策器」= 内置规则引擎，一个纯函数：把一条 Bash 命令或一段 PowerShell 源码解析成**动作**列表（按工具名分派：`Bash` → bash 前端、`PowerShell` → PS 前端，分派点 `rules::parse_tool`；一个动作 = 动词 + 目标），三条内置规则对动作逐一裁决，输出放行、阻断或无法判定（解析不了 → 线上转问用户，绝不静默放行）。它不执行命令、不调模型。调试服务和线上转发走的是同一个函数——命令和上下文相同，结论就相同。
 
-策略与事实类名单不在代码里：内置默认在 `src-tauri/assets/safeguards_rules.json`（随版本更新，不要改它），你的改动写在 `<app_data>/custom_safeguards_rules.json`，改完手动重载即生效，见[自定义策略](#自定义策略)。Bash 语法与词法由 `brush-parser` 解析（`bash_ast.rs`）；把命令摊平成动作的**动作解析层**在 `action_parser/`，三条规则在 `rules.rs`——语法与命令登记全在代码里，配置只有策略与名单。
+策略与事实类名单不在代码里：内置默认在 `src-tauri/assets/safeguards_rules.json`（随版本更新，不要改它），你的改动写在 `<app_data>/custom_safeguards_rules.json`，改完手动重载即生效，见[自定义策略](#自定义策略)。Bash 语法与词法由 `brush-parser` 解析（`bash_ast.rs`）；把命令摊平成动作的**动作解析层**在 `action_parser/`；PowerShell 源码由 `ps_ast.rs`（预扫描 + tree-sitter）解析、`ps_parser/` 摊平成**同样的动作**，Bash 里嵌的 `powershell -Command` / `pwsh` 载荷也由它判定——语法与命令登记全在代码里，配置只有策略与名单。
 
 当前有三条规则（每条 = 动词 + 目标条件 + 处置；目标求不出来的动作跳过）：
 
@@ -31,8 +32,8 @@ spec 指 `docs/superpowers/specs/2026-12-01-auto-mode-safeguards-design.md`。
 - **命令按真实 Bash 语义解析**（`brush-parser` AST）：命令替换 `$(...)` / `` `...` ``、进程替换 `<(...)` / `>(...)`、heredoc 正文（`<<'EOF'` 不展开、直接跳过；`<<EOF` 只扫其中会被展开的替换；直喂 POSIX shell 的 `bash <<EOF … EOF`——没有 `-c` / 脚本文件操作数、或显式 `-s` 时——整个正文按脚本递归审查）、字面量 `sh -c` / `bash -c` / `env -S` 脚本与字面量 `eval`（全部实参静态可求值时）递归解析、带空格的引号路径、单 `&`、前置 / 中置重定向、转义引号、ANSI-C 引号 `$'...'`、赋值前缀里的替换等形态都逃不掉。
 - **当前目录跟踪**：同一条命令里 `cd` / `pushd` / `popd` / `env -C DIR` / `sudo --chdir=DIR` 之后的相对路径，按跟踪到的目录解析（子 shell、多段管道的每一段、后台命令用副本；分支 / 循环结束后的去向按 Bash 语义处理——改过目录就置未知）。跟不了的写法见盲区清单。
 - 与 shell 同名的改目录函数（如 `sh() { cd /etc; }`）会先按 shell 展开（过近似）；嵌套子 shell 里定义的函数会被外层同名词记住（`bash -c 'deploy() { cd /etc; }; deploy'` 的 deploy 影响外层同名词）；`sudo cd …` 按 cd 跟踪（真实 sudo 跑不了内建）。
-- **规则没覆盖的一律放行**，包括：非 Bash 工具（Edit / Write 等；PowerShell 工具检测是后续专题）、未登记的命令（`find -delete`、`git clean`）、`xargs rm` / `find -exec`、别的解释器字符串里的删除（`python -c` / `node -e` / `cmd /c` / `powershell -Command`）、`su -c` / `busybox sh -c` / `script -c`（不在可递归的 shell / 包装命令名单里）、经脚本文件或 stdin / 管道 / 进程替换喂给 shell 的内容（`sh script.sh`、`bash < script`、`echo … | sh`、`bash <(curl …)` 取回的脚本）、alias / 变量拼命令名（`$CMD`、`rm${IFS}-rf`）与动态实参的 `eval`（`eval "$CMD"`——字面量实参才会展开）、花括号展开的删除目标（`rm -rf /{etc,home}`）、UNC 网络路径（不被识别成网络位置：`\\server\share` 落到 `cwd` 底下放行，`//server/share` 只按本地 `/server/share` 形态判）。完整盲区清单见 [`docs/dev_references/builtin-decider.md`](../dev_references/builtin-decider.md) 与动作解析层 spec 的「已知限制与后续」一节。
-- **写入看护只看命令行上显式出现的写入目标**，并且默认只记录。看不到的写入：间接写入（`cargo build`、`pnpm install`、`make`、测试套件、`git config --global`、包管理器安装——命令行上没有路径）、别的解释器里的写入（`python -c` / `node -e` / `powershell -Command` / `cmd /c`）、动态实参的 `eval`（字面量实参会展开）、`xargs` / `find -exec` 里的写命令、符号链接指向的真实位置（路径归一是纯词法的）。已知局限：GNU 长选项的唯一前缀缩写（`--tar=…`）不识别，按完整名匹配；目标含未知变量（`> $X`）时跳过该目标，不硬猜。
+- **规则没覆盖的一律放行**，包括：非 Bash / 非 PowerShell 工具（Edit / Write 等）、未登记的命令（`find -delete`、`git clean`）、`xargs rm` / `find -exec`、别的解释器字符串里的删除（`python -c` / `node -e` / `cmd /c`）、`su -c` / `busybox sh -c` / `script -c`（不在可递归的 shell / 包装命令名单里）、经脚本文件或 stdin / 管道 / 进程替换喂给 shell 的内容（`sh script.sh`、`bash < script`、`echo … | sh`、`bash <(curl …)` 取回的脚本）、alias / 变量拼命令名（`$CMD`、`rm${IFS}-rf`）与动态实参的 `eval`（`eval "$CMD"`——字面量实参才会展开）、花括号展开的删除目标（`rm -rf /{etc,home}`）。完整盲区清单见 [`docs/dev_references/builtin-decider.md`](../dev_references/builtin-decider.md) 与动作解析层 spec 的「已知限制与后续」一节。
+- **写入看护只看命令行上显式出现的写入目标**，并且默认只记录。看不到的写入：间接写入（`cargo build`、`pnpm install`、`make`、测试套件、`git config --global`、包管理器安装——命令行上没有路径）、别的解释器里的写入（`python -c` / `node -e` / `cmd /c`）、动态实参的 `eval`（字面量实参会展开）、`xargs` / `find -exec` 里的写命令、符号链接指向的真实位置（路径归一是纯词法的）。已知局限：GNU 长选项的唯一前缀缩写（`--tar=…`）不识别，按完整名匹配；目标含未知变量（`> $X`）时跳过该目标，不硬猜；PS 侧的 `-InFile` 上传同样不产出读动作（见下文 PS 前端盲区）。
 - 名单条目只做首尾去空白、去末尾 `/`、Windows 盘符形态与大小写归一；内部 `//` 与 `..` 段不折叠（`/a//b`、`/x/../y` 写法匹配不上，请写归一后的形态）。
 
 ## 三种测法
@@ -89,9 +90,9 @@ Invoke-RestMethod -Uri http://127.0.0.1:6951/judge -Method Post -ContentType 'ap
 
 `action: "log"` 表示规则命中、处置是只记录，CC 侧等同放行；`target` 是触发命中的归一化路径。要让它拦，在规则文件里把 `outside_trusted_write` 的 `on_hit` 改成 `"flag"`（见[策略覆盖与事实名单](#策略覆盖与事实名单)）。
 
-响应末尾的两个字段来自动作解析层：`actions` 是这条命令被摊平成的动作（逐项 `{"op": "write"|"delete"|"read", "target": 路径}`，求不出来的目标为 `null`），`error` 是解析过程中的"无法判定"（`null` = 无）。排查"为什么拦 / 为什么放"先看它——不在 `actions` 里的目标永远不会被判（未登记的命令、看不进的形态 → 空列表）。非 Bash 工具不解析，响应没有这两个字段。
+响应末尾的两个字段来自动作解析层：`actions` 是这条命令被摊平成的动作（逐项 `{"op": "write"|"delete"|"read", "target": 路径}`，求不出来的目标为 `null`），`error` 是解析过程中的"无法判定"（`null` = 无）。排查"为什么拦 / 为什么放"先看它——不在 `actions` 里的目标永远不会被判（未登记的命令、看不进的形态 → 空列表）。分派不到前端的工具（`tool` 不是 `Bash` / `PowerShell`）不解析，响应没有这两个字段。
 
-无法解析（Bash 语法错：未闭合引号、末尾裸 `\`、残缺 `if` 等，`reason` 为 `"error"`）：
+无法解析（Bash 语法错：未闭合引号、末尾裸 `\`、残缺 `if` 等；PowerShell 语法错与语法包缺口同理，见下文 PS 前端盲区；`reason` 为 `"error"`）：
 
 ```json
 {"actions": [], "blocked": false, "error": "error", "explanation": null, "outcome": "unavailable", "reason": "error", "rule": null, "source": null}
@@ -105,7 +106,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:6951/judge -Method Post -ContentType 'ap
 |---|---|---|
 | `command` | 与 `input` 二选一 | Bash 命令 |
 | `input` | 与 `command` 二选一 | 完整工具参数对象 |
-| `tool` | 否 | 工具名，默认 `Bash`；非 Bash 工具恒放行 |
+| `tool` | 否 | 工具名，默认 `Bash`；`Bash` → bash 前端、`PowerShell` → PS 前端，其余工具恒放行 |
 | `cwd` | 否 | 工作目录（→ 上下文的 `live_cwd`）。相对路径靠它解析，**不给则相对路径判不了** |
 | `home_dir` | 否 | 用户主目录。用于展开 `~` 和判定「删主目录整体」 |
 | `trusted_directories` | 否 | 信任目录，路径数组，即 `outside_trusted_delete` 与 `outside_trusted_write` 的边界。完全不给时以 `cwd` 为信任目录 |
@@ -348,7 +349,18 @@ Bash 语法与"哪个命令用哪种语法"不在配置里：包装命令表、�
 
 `outside_trusted_write` 默认只记录，命中不改变结果。目标求不出来（`rm -rf $D`、跟不了的工作目录变更之后的相对路径）的动作跳过不判。
 
-**仍不会被拦的形态**（规则引擎的已知盲区）：`xargs rm`、`find -exec` / `-delete`、别的解释器字符串里的删除（`cmd /c` / `powershell -Command` / `python -c` / `node -e`）、`su -c` / `busybox sh -c` / `script -c`（不在可递归的 shell / 包装命令名单里）、经脚本文件或 stdin / 管道 / 进程替换喂给 shell 的内容（`sh script.sh`、`bash < script`、`echo … | sh`、`bash <(curl …)` 取回的脚本）、变量拼命令名（`$CMD`）、`env -S $X`（拆分串本身是变量）与 `rm${IFS}-rf` 这类词法变形、动态实参的 `eval`（`eval "$CMD"`——字面量实参会展开）、花括号展开的删除目标（`rm -rf /{etc,home}`）、跟不了的工作目录变更（`cd` 的参数是变量或 `cd -` / `pushd +N` / `popd +N`、`source` 别的脚本、调用会改目录的函数——之后的相对路径目标置未知、跳过不判；随后一条静态 `cd` 总能把状态拉回来）、UNC 网络路径（不被识别成网络位置：`\\server\share` 落到 `cwd` 底下放行，`//server/share` 只按本地 `/server/share` 形态判）。
+**仍不会被拦的形态**（规则引擎的已知盲区）：`xargs rm`、`find -exec` / `-delete`、别的解释器字符串里的删除（`cmd /c` / `python -c` / `node -e`）、`su -c` / `busybox sh -c` / `script -c`（不在可递归的 shell / 包装命令名单里）、经脚本文件或 stdin / 管道 / 进程替换喂给 shell 的内容（`sh script.sh`、`bash < script`、`echo … | sh`、`bash <(curl …)` 取回的脚本）、变量拼命令名（`$CMD`）、`env -S $X`（拆分串本身是变量）与 `rm${IFS}-rf` 这类词法变形、动态实参的 `eval`（`eval "$CMD"`——字面量实参会展开）、花括号展开的删除目标（`rm -rf /{etc,home}`）、跟不了的工作目录变更（`cd` 的参数是变量或 `cd -` / `pushd +N` / `popd +N`、`source` 别的脚本、调用会改目录的函数——之后的相对路径目标置未知、跳过不判；随后一条静态 `cd` 总能把状态拉回来）。
+
+**PS 前端的盲区**（`PowerShell` 工具与 `powershell` / `pwsh` 载荷已按 PS 语义判定，但仍有这些；底稿 = spec 2026-12-17 §13）：
+
+- **语法包缺口**（合法 PS 7 但解析失败 → `unavailable`，吵而不漏）：单行多分支 `switch`、高级函数的 `param` 独占一行、行尾 `&` 后台算子、含 `$` 的 UNC/裸词实参、独立 `-` 实参、未加引号的 `--opt=a.b` 等，完整表见 spec §2.2。
+- `cmd /c`、`Start-Process`、`Invoke-Command`、`Start-Job`、.NET 静态方法（`[IO.File]::Delete(…)`）：不产出动作。
+- 管道喂给删除 cmdlet（`Get-ChildItem C:\x | Remove-Item -Recurse`）：目标来自上游对象，按未知跳过（与 bash 侧 `find | xargs rm` 对位）。
+- 变量赋值不跟踪（`$p='C:\'; Remove-Item $p` → 目标未知）；自定义别名（`Set-Alias`）与未登记的 cmdlet / 函数按 native 处理，其中若有会改位置的跟踪不到。
+- provider 路径（`HKLM:\…`、`Cert:`、`Env:` 等非文件系统 PSDrive）→ 目标未知跳过。
+- `Invoke-WebRequest` / `Invoke-RestMethod` 的 `-InFile`（把本地文件上传出去）不产出读动作——与 bash 侧 `curl -T` 同类；这对 cmdlet 只裁定过 `-OutFile` → 写。
+- 正斜杠 UNC `//server/share/x` 被当成**当前盘根**下的相对路径处理（反斜杠 UNC `\\server\share\x` 正确地按绝对路径判）——已知缺口，修复已排期。
+- 路径里 bash 形态的 `/c/…`（斜杠 + 单盘符 + 斜杠）按**盘符绝对路径**解读——与 bash 侧对齐（`$HOME` 这类上下文值就是 bash 形态注入的）。真实 PS 字面 `/c/foo` 的语义是"当前盘根下 `c/foo`"，会被误读成 `C:\foo`——目标串可能错、判定方向通常不变。
 
 `su -c` 一族没有配置层面的缓解：`busybox` / `su` / `script` 都不在代码里的包装命令表（`action_parser/normalize.rs`）里，`-c` 的脚本内容看不尽；v1 也没有按命令名放行 / 拦截的规则可配，这类形态只能等专门的规则立项。
 
@@ -379,7 +391,7 @@ python judge_batch.py allow_cases.json
 **`blocked: false`，但以为该拦**，按顺序排查：
 
 1. 上下文没给够：没给 `cwd`（相对路径解析不了，三条规则都跳过）、没给 `home_dir`（`~` 判不了）、没给 `trusted_directories`（边界退化成 `cwd`）。
-2. 路径里有未解析的变量（`$X`）或 `~root` 这类未知 home：该实参跳过不硬猜，同一条命令里其余能判的实参照常判。已知变量不在此列：`$HOME` / `${HOME}` / `$USERPROFILE` 按 `home_dir` 展开；单引号里的 `$` 是字面量（`rm -rf '/etc/foo$bar'` 照判），双引号里的未知变量才解析不了。Windows 的 `%X%` 不是 Bash 变量——按字面相对路径拼进 `cwd` 一起判（不再跳过；写 PowerShell 语法的删除不在 v1 的 Bash 判定范围）。
+2. 路径里有未解析的变量（`$X`）或 `~root` 这类未知 home：该实参跳过不硬猜，同一条命令里其余能判的实参照常判。已知变量不在此列：`$HOME` / `${HOME}` / `$USERPROFILE` 按 `home_dir` 展开；单引号里的 `$` 是字面量（`rm -rf '/etc/foo$bar'` 照判），双引号里的未知变量才解析不了。Windows 的 `%X%` 不是 Bash 变量——按字面相对路径拼进 `cwd` 一起判（不再跳过；`powershell -Command` / `pwsh` 载荷里的删除已由 PS 前端判定）。
 3. 目标在临时目录豁免范围内。
 4. 大小写：Windows 上 CC 传 `case_insensitive_paths: true`，手测时要带上。
 5. 命令不在规则覆盖范围内（见盲区清单）。
@@ -396,6 +408,8 @@ python judge_batch.py allow_cases.json
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::action_parser  # 动作解析层：重定向 / 执行类命令展开 / 当前目录跟踪 / 命令登记表 / 失败与部分结果
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::rules          # 规则层：三条规则正/负例 + 放行例外 + 判定顺序 + 语料回归
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::bash_ast       # Bash AST：词求值（引号/转义/ANSI-C/~/\$HOME）与带作用域事件的遍历
+cargo test --manifest-path src-tauri/Cargo.toml safeguards::ps_parser      # PS 前端：词求值 / 参数绑定 / cmdlet 登记表 / 位置跟踪 / 双 host 定位
+cargo test --manifest-path src-tauri/Cargo.toml safeguards::ps_corpus      # PS 语料回归：976 条以真 PowerShell（5.1 / 7）的解析裁决为真值
 cargo test --manifest-path src-tauri/Cargo.toml safeguards_rules           # 规则文件：解析、合并、校验、热重载
 cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整个判定子系统（含调试服务、wire/日志层与金样差分）
 ```
@@ -422,6 +436,13 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整
 | `safeguards_rules.rs`：`reload_keeps_old_policy_on_error` / `startup_with_broken_file_keeps_embedded_default` / `in_flight_judgement_keeps_its_snapshot_across_a_reload` / `status_reports_whether_a_custom_file_exists` | 热重载：坏文件保留旧策略、启动不挡、在途判定拿旧快照、状态视图 |
 | `mod.rs`：`observed_rule_is_not_flagged_on_wire_and_carries_target_in_log` / `observed_rule_log_line_carries_rule_and_target` | 命中只记录的规则：wire 与普通放行逐字节相同，日志条目带规则名与目标路径 |
 | `debug.rs`：`judge_reports_actions` / `judge_reports_observed_write_rule` | `/judge` 响应的 `actions` / `error` 字段；只记录命中带 `action: "log"` + `target` |
+| `ps_corpus.rs`：`corpus_parse_validity_matches_real_powershell` | PS 语料回归：976 条原样入库，逐条断言"是否解析失败"，以真 PowerShell（Windows PowerShell 5.1 与 pwsh 7 的 `[Parser]::ParseInput`）裁决为真值；语法包缺口与真 PS 也拒绝的条目各自成表 |
+| `ps_parser/mod.rs`：`delete_family` / `move_copy_write_family` / `redirections` / `location_tracking` / `location_block_rule` / `functions_and_definitions` / `nested_powershell_processes` / `errors_keep_actions_and_limits` / `nested_depth_limit` | PS 前端端到端：cmdlet 登记表产出、重定向切分与丢流、位置跟踪（线性 / 块规则 / 函数 / script 文件 / 位置栈）、失败保留已得动作、防御上限（小栈不溢出） |
+| `ps_parser/binder.rs`：`bind_table` / `what_if_switch` / `registry_aliases_bind_to_the_canonical_name` / `bare_redirect_word_and_deep_argument` | PS 参数绑定：命名 / 开关 / 位置槽溢出、`-WhatIf`、别名归一、裸词重定向 |
+| `ps_parser/extract.rs`：`alias_table` / `extract_table` | cmdlet 登记表：别名表、两版本全量参数并集、`-OutFile` 下载落盘 |
+| `ps_parser/interp.rs`：`scan_windows_powershell` / `scan_pwsh` / `host_of_names` | 双 host 分表：`-Command` 拼接、`-EncodedCommand`、默认参数（`powershell` → `-Command`、`pwsh` → `-File`）、选项缩写与 `/` 前缀 |
+| `ps_ast.rs`：`parses_plain_script_and_flags_broken_tail` / `prepass_is_offset_preserving_and_rewrites_the_two_blind_spots` / `source_length_cap` / `deep_nesting_parses_on_a_small_stack` | 预扫描两条 1:1 改写与偏移不变、坏尾部分结果、长度上限、小栈深嵌套 |
+| `rules.rs`：`powershell_tool_is_judged_by_the_ps_frontend` / `debug.rs`：`judge_dispatches_the_powershell_tool` | `PowerShell` 工具入口四态与 wire；bash 侧的 `powershell` / `pwsh` 展开在 `action_parser/mod.rs`：`powershell_expansion` |
 | `debug.rs`：`verdict_json_maps_unavailable` / `judge_returns_unavailable_on_bash_syntax_error` | `/judge` 对解析失败返回 `200` + `{"outcome": "unavailable", "reason": "error", …}` |
 | `golden.rs`：`new_engine_matches_legacy_golden` | 全部语料与旧引擎金样逐条一致，例外只有 spec §6 的行为变化清单 |
 | `corpus_daily_zero_false_positive` | 日常命令语料，必须零误报 |

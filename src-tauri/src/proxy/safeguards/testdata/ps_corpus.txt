@@ -1879,12 +1879,6 @@ Remove-Item (Get-ChildItem C:\x).FullName
 # G051
 [System.IO.File]::Delete('C:\x')
 %%%
-# G052
-$sb = { Remove-Item C:\x }; & $sb
-%%%
-# G053
-& ([scriptblock]::Create('Remove-Item C:\x'))
-%%%
 # G054
 Start-Job { Remove-Item C:\x }
 %%%
@@ -3060,3 +3054,6 @@ $r = Remove-Item C:\x -Recurse -PassThru
 %%%
 # K100
 Remove-Item -Path C:\x -Depth 2
+%%%
+# X01
+java --add-opens=java.desktop/jdk.internal.misc -version

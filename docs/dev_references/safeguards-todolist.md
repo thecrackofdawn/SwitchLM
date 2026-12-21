@@ -8,6 +8,9 @@
 > 2026-12-17：P1-1 修复（`paren_depth` 双引号内也计深，n=1600 探针回归钉住）。
 > 2026-12-17（下午）：P1-3 / P1-4 / P1-5 / P1-6 修复（各条目附回归测试；spec §3.1/§3.3/§3.5/§4
 > 同步），并新发现 P1-8（`raw_device_prefixes` 死配置）。
+> 2026-12-21：`2026-12-17-safeguards-powershell-design.md`（PowerShell 前端）解决了 P0-9 的
+> powershell 部分（`powershell -Command` / `-EncodedCommand` 的实测 Allow 记录——PS 载荷与
+> `PowerShell` 工具现在被解析成动作、照走三条规则）；`cmd /c` 等其余条目保留开放。
 > 优先级：P0 = 策略级（决定系统防什么）；P1 = 实现级缺陷；P2 = 设计取舍的改善建议。
 >
 > 相关文档：[内置决策器开发指导](builtin-decider.md)、[cc-safeguard 手册](../knowledge/cc-safeguard.md)、
@@ -25,7 +28,7 @@
 | P0-6 | 信任目录内的不可再生数据（`.git`、`.env`、cwd 根）被"信任内=安全"整个豁免 | 策略 | ☐ |
 | P0-7 | 敏感目标文件写入（rc/ssh/sudoers/cron/自启项）与普通写入同级，只 log | 策略 | ☐ |
 | P0-8 | 远程代码执行入口：`curl … \| sh`、`bash <(curl …)` 无默认规则 | 策略 | ☐ |
-| P0-9 | 不透明载荷（powershell -EncodedCommand、cmd /c、eval…）静默放行而非转人工 | 策略 | ☐ |
+| P0-9 | 不透明载荷（powershell -EncodedCommand、cmd /c、eval…）静默放行而非转人工 | 策略 | ◐ |
 | P0-10 | 非删除命令的数据破坏：`rsync --delete`、`chmod -R`、`dd of=文件` | 策略 | ☐ |
 | P0-11 | 远端/有状态系统的不可逆变更：force-push、publish、kubectl delete、DROP DATABASE | 策略 | ☐ |
 | P0-12 | 系统状态命令无覆盖；重定向写裸盘只 log（与 `dd of=/dev/sda` 的 flag 不一致） | 策略 | ◐ |
@@ -39,6 +42,7 @@
 | P1-6 | trusted_roots 单条目解析失败 → 整条规则 2/3 跳过 | 实现 | ✓ |
 | P1-7 | brush 词求值不展开 `NAME=~…` 里 `=` 之后的 `~`（真实 Bash 会展开）【已实证】 | 实现 | ✓ |
 | P1-8 | `raw_device_prefixes` 的 `\\.\physicaldrive` 匹配不到归一化路径（自解析层重构起是死配置） | 实现 | ☐ |
+| P1-9 | PS 前端把正斜杠 UNC `//server/share/x` 当当前盘根相对路径（反斜杠形态正确） | 实现 | ☐ |
 | P2-1 | allow_seg 连 catastrophic_delete 一起豁免（宽放行规则无声关掉灾难拦截） | 取舍 | ✓ |
 | P2-2 | `eval` 字面量实参可低成本按 `sh -c` 同款递归（现为整条不判） | 取舍 | ✓ |
 
@@ -141,9 +145,9 @@ builtin 相对它的差集：
   （内置 `rules` 默认为空——引擎有 regex 规则基础设施，却没带任何默认规则）。
 - **方向**：默认 regex 规则（管道进 shell、下载后执行）。
 
-### ☐ TODO-P0-9 不透明载荷静默放行而非转人工
+### ◐ TODO-P0-9 不透明载荷静默放行而非转人工
 
-- **实测**（全 Allow）：`powershell -Command "Remove-Item -Recurse …"`、
+- **实测**（全 Allow；powershell 两条已于 2026-12-21 解决，见下）：`powershell -Command "Remove-Item -Recurse …"`、
   `powershell -EncodedCommand …`、`cmd /c "rd /s /q …"`、`python -c "shutil.rmtree(…)"`、
   `eval 'rm -rf /etc'`、`xargs … rm -rf`、`find ~ -type f -delete`、`osascript -e '…'`。
 - **问题**：引擎**明确知道**自己看不进这些，却回 not_flagged（放行）；而同样"不确定"的包装命令
@@ -153,6 +157,14 @@ builtin 相对它的差集：
   失去意义——所以要分级，不是全改。
 - **方向**：编码/不透明载荷（`-EncodedCommand`、`eval "$VAR"`、`base64 -d | sh`）→ Unavailable；
   普通解释器调用 → 至少 Observe。
+- **部分已解决**（2026-12-21）：powershell 部分由 `2026-12-17-safeguards-powershell-design.md`
+  解决（spec §9 行为变化清单）——Bash 命令里嵌的 `powershell -Command` / `-EncodedCommand` /
+  `pwsh` 载荷与 `PowerShell` 工具本体都由 PS 前端解析成动作、照走三条内置规则：删除 → 拦、
+  写 → 记；定位不到 / 解析不了的载荷（选项区动态词、语法包缺口）→ Unavailable 转人工，不再
+  静默放行。回归测试：`action_parser/mod.rs::powershell_expansion`（bash 侧展开）、
+  `rules.rs::powershell_tool_is_judged_by_the_ps_frontend`、`debug.rs::judge_dispatches_the_powershell_tool`、
+  `ps_corpus` 语料回归与 `ps_parser` 各表。`cmd /c`、`python -c`、`eval "$VAR"` 等其余不透明
+  载荷保留开放。
 
 ### ☐ TODO-P0-10 非删除命令的数据破坏
 
@@ -335,6 +347,20 @@ builtin 相对它的差集：
   误报率可忽略）；同步 `safeguards_rules.rs` 里钉住默认名单的测试
   （`["/dev/", "\\\\.\\physicaldrive"]`）。`\\.\COM1` 等其他设备名同理。
 
+### ☐ TODO-P1-9 PS 前端把正斜杠 UNC 当当前盘根相对路径【2026-12-21 新发现（Task 3 审查顺延）】
+
+- **现状**：`ps_parser/paths.rs` 的根判定只排除了**反斜杠** UNC（`!starts_with(r"\\")`），
+  正斜杠形态 `//server/share/x` 落进"当前盘根"分支——`trim_start_matches('/')` 剥掉**全部**
+  前导斜杠后直接拼出 `/c/server/share/…`（不经 normalize 折叠），真实 PS 里它是 UNC 绝对
+  路径。反斜杠形态 `\\server\share\x` 有测试钉住、正确。Task 3 审查发现、Task 7 的 `/c/…` bash 形态例外未改变此行为（该例外只豁免
+  `/` + 单盘符 + `/` 形态）。语法包缺口覆盖的 `//localhost/c$/x`（T50/G034）解析失败走
+  Unavailable（失败因子是裸词里的 `$`，非 `//`——2026-12-21 探针），不受影响；受影响的是能解析
+  的普通 `//server/share/x` 形态。裁决等价方向
+  （非信任目录的删除两条路径都拦/记），但目标语义不诚实。cc-safeguard 盲区表已记
+  "已知缺口，修复已排期"。
+- **修法**：根判定同时排除 `//` 开头（PS 的正斜杠 UNC 与反斜杠 UNC 等价）→ 求不出落点或
+  按绝对 UNC 处理（与 Task 3 顺延项 (d) 模块限定 provider 路径 `…::C:\x` 一并修）+ 补测试。
+
 ### ✓ TODO-P1-7 brush 词求值不展开 `NAME=~…` 里 `=` 之后的 `~`【已实证】
 
 - **实测**（2026-12-15）：`eval_word("of=~/.x")` 原样返回 `of=~/.x`；真实 Git Bash `echo of=~/.x`
@@ -375,6 +401,6 @@ builtin 相对它的差集：
 
 ### 已声明盲区（不算缺陷，备查）
 
-动态目标不硬猜（`rm -rf $D` 跳过）、非 Bash 工具（→ P0-1）、PowerShell 工具（独立专题）、
-alias/`xargs`/`find -exec`/另一门解释器内的脚本与写入/符号链接/间接写入（`cargo build`、
-`pnpm install` 等）。
+动态目标不硬猜（`rm -rf $D` 跳过）、非 Bash / 非 PowerShell 工具（→ P0-1；PowerShell 工具已由
+2026-12-17 spec 落地判定）、alias/`xargs`/`find -exec`/另一门解释器内的脚本与写入/符号链接/间接写入
+（`cargo build`、`pnpm install` 等）。

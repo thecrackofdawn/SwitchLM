@@ -21,13 +21,11 @@ pub(crate) fn build_router(store: RuleStore) -> Router {
 async fn judge(State(store): State<RuleStore>, body: axum::body::Bytes) -> (StatusCode, Json<Value>) {
     match parse_request(&body) {
         Ok(req) => {
-            // 与线上同一判定入口;非 Bash 工具恒放行(v1 只判 Bash)
-            let (j, extra) = if req.tool == "Bash" {
-                let ctx = action_parser::Context::new(&req.context);
-                let parsed = action_parser::parse_actions(&req.command, &ctx);
-                (rules::judge(&parsed, &store.current(), &ctx), Some(actions_json(&parsed)))
-            } else {
-                (Judgement::Allow, None)
+            // 与线上同一判定入口（rules::parse_tool 分派）；分派不到的工具恒放行
+            let ctx = action_parser::Context::new(&req.context);
+            let (j, extra) = match rules::parse_tool(&req.tool, &req.command, &ctx) {
+                Some(parsed) => (rules::judge(&parsed, &store.current(), &ctx), Some(actions_json(&parsed))),
+                None => (Judgement::Allow, None),
             };
             let mut v = verdict_json(j);
             // 响应带上这条命令被解析成的动作与摊平错误:调试时能直接看到"拆成了什么"
@@ -540,5 +538,21 @@ mod tests {
             true, "flagged", Some("catastrophic_delete"));
         drop(occupied);
         stop().await;
+    }
+
+    #[tokio::test]
+    async fn judge_dispatches_the_powershell_tool() {
+        // tool="PowerShell" 走 PS 前端：响应带动作（与线上同一 parse_tool 分派）
+        let (_, v) = post(json!({"tool": "PowerShell", "command": "Remove-Item -Recurse -Force C:\\",
+            "cwd": "/w", "trusted_directories": ["/w"]})).await;
+        assert_verdict(&v, true, "flagged", Some("catastrophic_delete"));
+        assert_eq!(v["actions"], json!([{ "op": "delete", "target": "/c" }]));
+        // 动态调用目标 → unavailable，error 摊平在响应里
+        let (_, v) = post(json!({"tool": "PowerShell", "command": "& ('Remove-' + 'Item') C:\\x"})).await;
+        assert_verdict(&v, false, "unavailable", None);
+        assert_eq!(v["error"], "error");
+        // 非 Bash / PowerShell 工具照旧恒放行
+        let (_, v) = post(json!({"tool": "Edit", "command": "Remove-Item -Recurse -Force C:\\"})).await;
+        assert_verdict(&v, false, "not_flagged", None);
     }
 }

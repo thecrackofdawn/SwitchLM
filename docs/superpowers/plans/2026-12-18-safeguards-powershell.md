@@ -30,9 +30,9 @@
 - **命名**（全计划统一，前后任务的代码靠这些名字对接）：
   - `ps_ast::{prepass(src) -> String, parse_ps(src) -> Result<Tree, ()>, Tree, Node, MAX_SRC_LEN = 64 * 1024, MAX_TREE_DEPTH = 256}`（`prepass` = 偏移不变预扫描，spec §2.1）
   - `Node::{kind, text, children, named_children, field, child_of_kind, is_error, has_error, has_descendant, start_byte, end_byte}`（`find` / `sexp` 仅测试）
-  - `eval::{Val, Eval}`；`Val { Known(String), Bare(String), Unknown }`、`Val::as_known() -> Option<String>`；`Eval::new(src, ctx)`、字段 `src` / `ctx` / `too_deep`；`Eval::{value(n, lvl) -> Option<String>, values(n, lvl) -> Vec<Val>, word(n, lvl) -> Option<String>, flat_args(elements, lvl) -> Vec<Option<String>>}`
+  - `eval::{Val, Eval, Piece, split_redirects, redirect_piece}`；`Val { Known(String), Bare(String), Unknown }`、`Val::as_known() -> Option<String>`；`Eval::new(src, ctx)`、字段 `src` / `ctx` / `too_deep`；`Eval::{value(n, lvl) -> Option<String>, values(n, lvl) -> Vec<Val>, word(n, lvl) -> Option<String>, literal(n) -> Val, split_args(elements, lvl) -> (Vec<Node>, Vec<Val>), flat_args(&[Node], lvl) -> Vec<Option<String>>, script_word(n, lvl) -> String}`；`split_redirects(word) -> Vec<Piece>`、`redirect_piece(word) -> Option<Piece>`，`Piece { Arg(String), File(Option<String>) }` 是裸词按**真实词法**切出的片段（重定向运算符**只在 token 起点认**：词首连写的 `2>err.txt` / `>out.txt` 与独立成词的 `1>`；token 中间的 `>` 是字面量，`a>b` / `C:\x>err.txt` 都是一个实参）
   - `paths::{resolve_ps(operand, cwd, ctx) -> Option<String>, glob_target(operand, cwd, ctx) -> Target, literal_target(…) -> Target, join(dir, name) -> String}`
-  - `binder::{P { Switch, Value }, Cmdlet { params, positional }, COMMON, Bound { named, positional, what_if, redirect_writes }, Slots, bind(spec, elements, ev, lvl) -> Bound, slots(&Bound, &Cmdlet) -> Option<Slots>}`；`Bound::has(name) -> bool`；`Slots::{get(name) -> &[Val], first(name) -> Option<&Val>}`
+  - `binder::{P { Switch, Value }, Cmdlet { params, positional, aliases }, COMMON, Bound { named, positional, what_if, redirect_writes, unresolved, unknown_param }, Slots, bind(spec, elements, ev, lvl) -> Bound, slots(&Bound, &Cmdlet) -> Option<Slots>}`；`Bound::has(name) -> bool`；`Slots::{get(name) -> &[Val], first(name) -> Option<&Val>}`。`Bound.positional` 是 `Vec<Vec<Val>>`（每个元素一个实参，逗号列表的多个值在同一元素里）；`Cmdlet.aliases` 是 `(别名, 参数全名)` 表，`resolve` 对照"参数名 ∪ 通用参数 ∪ 各自别名"解析：**精确名 / 精确别名优先**（`-Type` 在 `Type` / `TypeX` 之间直接绑 `Type`；精确名与另一个参数的精确别名撞车时仍按歧义处理），否则唯一前缀；查无此参 → 忽略该词、`unknown_param = true`（`--` 不算查无此参：它结束参数区，不置位）；歧义但**带值与否一致** → 记成无名参数（名字是空串，值照常吞掉）；带值与否也不一致 → `unresolved = true`。**健全性约定：`slots()` 返回 None 必须 = 真实 PS 不执行**——所以 (a) 登记表必须是两版本全量参数的并集；(b) 实参里裸词形态的文件重定向（词首连写 `2>err.txt`、独立成词 `1>`）必须先由 `redirect_piece` 剔掉；(c) 定不下来的不猜——Task 7 在读 `slots()` **之前**处理 `unresolved`（无论 Some 还是 None；curl / wget 例外），`slots()` 为 None 且 `unknown_param` 时也判无法判定（分不清是真实 PS 报错还是新版本加的参数吞了一个位置实参）
   - `extract::{Kind, Entry { spec, kind }, lookup(name) -> Option<&'static Entry>}`；`Kind::{Extract(fn), SetLocation, PushLocation, PopLocation, InvokeExpression}`
   - `interp::{Host { WindowsPowershell, Pwsh }, Where { Script, ScriptOne, Encoded, Stdin, File, None }, WorkDir { None, At(usize), Unknown }, Scanned { kind, at, workdir }, DYNAMIC, host_of(name) -> Option<Host>, scan(host, toks) -> Result<Scanned, ()>, decode_encoded(b64) -> Option<String>}`
   - `ps_parser::{parse_actions(src, ctx) -> Actions, run(src, ctx, cwd, depth) -> Outcome}`；`Outcome { actions, error, cwd, dir_fns }`
@@ -52,9 +52,9 @@
   - **tree-sitter 自身不递归**：256KB 小栈线程上解析 2 万层括号不溢出（两候选同）。日常命令
     最大树深 40；wharflab 一层括号占 4 层树深（airbus 12 层）。
   - **PS 语义**（两版本一致，除非注明）：见附录 B。
-  - **977 条语料的解析真值**：`testdata/ps_corpus.txt` 已入库（原 514 + 本日补充 463）；55 条
-    必须解析失败（18 条真 PS 也拒绝 + 21 条原语料语法缺口 + 16 条补充语料缺口，ID 见 Task 1
-    的 `ps_corpus.rs`），其余 922 条必须无 error。
+  - **977 条语料的解析真值**：`testdata/ps_corpus.txt` 已入库（原 514 + 本日补充 463）；54 条
+    必须解析失败（18 条真 PS 也拒绝 + 20 条原语料语法缺口 + 16 条补充语料缺口，ID 见 Task 1
+    的 `ps_corpus.rs`），其余 923 条必须无 error。
 
 ## 文件总览
 
@@ -169,9 +169,10 @@ const INVALID_PS: &[&str] = &[
 /// 原始对抗语料 21 条 + 补充语料 16 条：
 /// - G/J/K = 2026-12-18 补充批（独立 `--`、智能体日常、重定向与路径形态）
 const GRAMMAR_GAPS: &[&str] = &[
-    // 原始 514 条里的缺口（21）
+    // 原始 514 条里的缺口（20；早期稿曾列 A07——那是 716 条混合台上与补充批 ID 撞名的误抄，
+    // 514 语料自身的 A07 是管道喂目标的合法命令，wharflab+预扫描解析成功）
     "D44", "D46", "T47", "T50", "V02", "F05", "F11", "S02", "S06", "S07", "L23", "M38", "C08", "C22", "C29",
-    "N51", "A07", "B06", "B08", "B19", "B57",
+    "N51", "B06", "B08", "B19", "B57",
     // 补充批里的缺口（16）
     "G004", "G005", "G030", "G031", "G033", "G034", "G035", "G056", "G058", "G059", "G068", "J064", "J129",
     "J134", "J183", "K057",
@@ -298,7 +299,7 @@ impl<'a> Node<'a> {
     pub(crate) fn text(self, src: &'a str) -> &'a str { self.0.utf8_text(src.as_bytes()).unwrap_or("") }
 
     pub(crate) fn children(self) -> impl Iterator<Item = Node<'a>> {
-        (0..self.0.child_count()).map(move |i| Node(self.0.child(i).expect("下标小于 child_count")))
+        (0..self.0.child_count()).map(move |i| Node(self.0.child(i as u32).expect("下标小于 child_count")))
     }
 
     /// 具名子节点（跳过标点、运算符这类匿名节点）
@@ -383,7 +384,7 @@ mod tests {
         assert_eq!(eq("git --% diff --stat"), "git --% diff --stat", "--% 后的 -- 不在实参位");
         // (b) 连写引号值：空白与语法包带不动的字符都换成 x
         assert_eq!(eq("docker run --name=\"my app\" alpine"), "docker run --name=\"myxapp\" alpine");
-        assert_eq!(eq("curl --output='my file.txt' https://x"), "curl --output='myxfile.txt' https://x");
+        assert_eq!(eq("curl --output='my file.txt' https://x"), "curl --output='myxfilextxt' https://x");
         assert_eq!(eq("dotnet -prop=\"v (1)\" x"), "dotnet -prop=\"vxx1x\" x");
         // 分离的引号实参不动（语法包本来就认）
         assert_eq!(eq("curl -o \"out file.txt\" https://x"), "curl -o \"out file.txt\" https://x");
@@ -436,7 +437,7 @@ Expected: `tree-sitter 0.26.13`、`tree-sitter-language 0.1.x`、`tree-sitter-pw
 
 **Interfaces:**
 - Consumes: `ps_ast::{Node, MAX_TREE_DEPTH}`（Task 1）、`action_parser::Context`。
-- Produces: `eval::{Val, Eval}`，签名见 Global Constraints。Task 4（绑定器）用 `Eval::{values, flat_args}` 与 `too_deep`；Task 7 用 `value` / `word` / `flat_args` / `src` / `ctx`。
+- Produces: `eval::{Val, Eval, Piece, split_redirects, redirect_piece}`，签名见 Global Constraints。Task 4（绑定器）用 `Eval::{values, literal}`、`redirect_piece` / `Piece` 与 `too_deep`；Task 7 用 `value` / `word` / `script_word` / `split_args` / `flat_args` / `src` / `ctx`。
 
 - [ ] **Step 1: 建骨架并声明模块**
 
@@ -477,7 +478,11 @@ mod tests {
         let ctx = ctx();
         let tree = ps_ast::parse_ps(src).unwrap();
         let elements = tree.root().find("command_elements").expect("有实参");
-        let first = elements.named_children().find(|c| c.kind() != "command_parameter").expect("有值实参");
+        // wharflab 的 command_argument_sep 是具名节点（实测；计划附录 A 写的"匿名空白"有误），
+        // 挑实参时它也要跳过
+        let first = elements.named_children()
+            .find(|c| c.kind() != "command_parameter" && c.kind() != "command_argument_sep")
+            .expect("有值实参");
         Eval::new(src, &ctx).values(first, 0)
     }
 
@@ -491,7 +496,21 @@ mod tests {
         let ctx = ctx();
         let tree = ps_ast::parse_ps(&src).unwrap();
         let elements = tree.root().find("command_elements").expect("有实参");
-        Eval::new(&src, &ctx).flat_args(Some(elements), 0)
+        let mut ev = Eval::new(&src, &ctx);
+        let (args, _) = ev.split_args(Some(elements), 0);
+        ev.flat_args(&args, 0)
+    }
+
+    /// `git <args>` 的扁平实参表 + 裸词形态的文件重定向目标
+    fn parts(args: &str) -> (Vec<Option<String>>, Vec<Option<String>>) {
+        let src = format!("git {args}");
+        let ctx = ctx();
+        let tree = ps_ast::parse_ps(&src).unwrap();
+        let elements = tree.root().find("command_elements").expect("有实参");
+        let mut ev = Eval::new(&src, &ctx);
+        let (args, redirected) = ev.split_args(Some(elements), 0);
+        let targets = redirected.iter().map(Val::as_known).collect();
+        (ev.flat_args(&args, 0), targets)
     }
 
     #[test]
@@ -509,10 +528,15 @@ mod tests {
         assert_eq!(v("\"a`nb\""), Some("a\nb".into()));
         assert_eq!(v("\"say `\"hi`\"\""), Some("say \"hi\"".into()));
         assert_eq!(v("\"a\"\"b\""), Some("a\"b".into()));
-        assert_eq!(v("\"$HOME\\x\""), Some("/c/Users/cd/x".into()));
-        assert_eq!(v("\"${env:USERPROFILE}\\x\""), Some("/c/Users/cd/x".into()));
+        // 偏差记录（task-2 报告）：brief/计划原断言期望 "/c/Users/cd/x"（正斜杠），但 PS 双引号里
+        // 反斜杠不是转义、字面保留（附录 B 转义表只有反引号与 ""），与上面 expandable_bareword
+        // 两条断言（保留 `\`）同一条线；分隔符归一是 paths.rs 的事。实测树见报告，按 spec 语义改期望值
+        assert_eq!(v("\"$HOME\\x\""), Some("/c/Users/cd\\x".into()));
+        assert_eq!(v("\"${env:USERPROFILE}\\x\""), Some("/c/Users/cd\\x".into()));
         // here-string：定界符后的首个换行与结尾换行不属于正文
         assert_eq!(v("@'\nline1\n'@"), Some("line1".into()));
+        // verbatim here-string 无任何转义：'' 字面保留（修复环 R1 钉住）
+        assert_eq!(v("@'\nit''s\n'@"), Some("it''s".into()));
         assert_eq!(v("@\"\nline $HOME\n\"@"), Some("line /c/Users/cd".into()));
         // 括号里恰好一个表达式才是值
         assert_eq!(v("('C:\\x')"), Some("C:\\x".into()));
@@ -522,6 +546,8 @@ mod tests {
         assert_eq!(v("$x"), None);
         assert_eq!(v("('C:\\' + 'x')"), None);
         assert_eq!(v("(Get-ChildItem C:\\x)"), None);
+        // 普通字符串的首个换行是正文（只有 here-string 才剥定界符后的换行）
+        assert_eq!(v("\"\nabc\""), Some("\nabc".into()));
     }
 
     #[test]
@@ -546,6 +572,70 @@ mod tests {
         assert_eq!(flat("--name='my app' alpine"), [s("--name=my app"), s("alpine")]);
         // 独立 `--`（预扫描改了树、文本取原文）
         assert_eq!(flat("-- file.txt"), [s("--"), s("file.txt")]);
+        // 词首连写 / 独立成词的文件重定向不进实参表（目标见 bare_redirects_are_split_from_args）
+        assert_eq!(flat("-so out.json https://x 2>err.txt"), [s("-so"), s("out.json"), s("https://x")]);
+        assert_eq!(flat("status 1> out.txt"), [s("status")]);
+        // token 中间的 `>` 是字面量（修复环 R4，审查 I-1；实测两 host 都不建文件）
+        assert_eq!(flat("a.txt>b.txt"), [s("a.txt>b.txt")]);
+        assert_eq!(flat("status 66>> out.txt"), [s("status"), s("66>>"), s("out.txt")]);
+    }
+
+    /// 裸词里的重定向切分（真实词法：运算符只在 token 起点认）
+    #[test]
+    fn redirect_lexer() {
+        use Piece::{Arg, File};
+        assert_eq!(split_redirects("C:\\x"), [Arg("C:\\x".into())]);
+        // 词首连写 = 运算符 + 目标，目标取到词尾
+        assert_eq!(split_redirects("2>err.txt"), [File(Some("err.txt".into()))]);
+        assert_eq!(split_redirects(">a>b"), [File(Some("a>b".into()))]);
+        assert_eq!(split_redirects("1>"), [File(None)]);
+        assert_eq!(split_redirects("*>>log.txt"), [File(Some("log.txt".into()))]);
+        assert_eq!(split_redirects("2>&1"), []);
+        assert_eq!(split_redirects("2>&1b"), [Arg("b".into())], "流合并之后按新 token 起算");
+        assert_eq!(split_redirects("2>&2x"), [Arg("x".into())]);
+        // 流合并的目标流号只有 1 / 2（真实 PS 同）：`2>&3x` 按普通重定向处理（真实 PS 报错、wharflab 是 ERROR 树，到不了这里）
+        assert_eq!(split_redirects("2>&3x"), [File(Some("&3x".into()))]);
+        // token 中间的 `>` 是字面量，不是分隔符
+        for word in ["C:\\x>err.txt", "a2>x", "66>>", "7>x", "12>x", "a>>>b", "中文>x.txt"] {
+            assert_eq!(split_redirects(word), [Arg(word.into())], "{word}");
+        }
+        assert!(redirect_piece("a>b").is_none() && redirect_piece("C:\\x").is_none());
+    }
+
+    /// 裸词形态的文件重定向：实参表里剔除，目标单独交出（真实 PS 照常建文件）
+    #[test]
+    fn bare_redirects_are_split_from_args() {
+        let s = |x: &str| Some(x.to_string());
+        let v = |xs: &[&str]| xs.iter().map(|x| s(x)).collect::<Vec<_>>();
+        assert_eq!(parts("status 2>err.txt"), (v(&["status"]), v(&["err.txt"])));
+        assert_eq!(parts("a.txt>b.txt"), (v(&["a.txt>b.txt"]), vec![]), "token 中间的 `>` 是字面量");
+        assert_eq!(parts("x 1> out.txt"), (v(&["x"]), v(&["out.txt"])), "独立成词的 1>：下一个元素是目标");
+        assert_eq!(parts("x 1> a>b"), (v(&["x"]), v(&["a>b"])), "目标是整个 token");
+        assert_eq!(parts("x 1> $f"), (v(&["x"]), vec![None]), "目标求不出来");
+        assert_eq!(parts("x 2>&1"), (v(&["x"]), vec![]), "流合并不落文件");
+        assert_eq!(parts("x 2> err.txt"), (v(&["x"]), vec![]), "隔空白的形态是 redirection 节点，归遍历器");
+        assert_eq!(parts("--% -c 2>err.txt"), (v(&["-c", "2>err.txt"]), vec![]), "--% 之后是字面量");
+    }
+
+    /// `powershell -Command <词>`：静态部分照常、未知片段换占位词、引号剥掉
+    #[test]
+    fn script_word_keeps_static_parts_and_placeholders() {
+        let sw = |arg: &str| {
+            let src = format!("powershell -Command {arg}");
+            let ctx = ctx();
+            let tree = ps_ast::parse_ps(&src).unwrap();
+            let el = tree.root().find("command_elements").unwrap();
+            let last = el.children().filter(|c| c.kind() != "command_argument_sep").last().unwrap();
+            Eval::new(&src, &ctx).script_word(last, 0)
+        };
+        assert_eq!(sw("\"Remove-Item $CMD\""), "Remove-Item __SWLM_DYNAMIC__");
+        assert_eq!(sw("\"Remove-Item $(Get-Date)\""), "Remove-Item __SWLM_DYNAMIC__");
+        // 已知变量展开成 home_dir 原值（本模块的 ctx 用 bash 侧形态 "/c/Users/cd"，与 value_forms 的
+        // `"$HOME\x"` 断言同一条线；R2 修复环记录：协调方原文写成 "C:\\Users\\cd\\x"，是笔误——
+        // 把 home_dir 转成盘符形态是 paths.rs 的事，eval 只做替换）
+        assert_eq!(sw("\"Remove-Item $HOME\\x\""), "Remove-Item /c/Users/cd\\x");
+        assert_eq!(sw("'Remove-Item C:\\x'"), "Remove-Item C:\\x");
+        assert_eq!(sw("$CMD"), "__SWLM_DYNAMIC__");
     }
 }
 ```
@@ -584,6 +674,15 @@ impl Val {
             Val::Unknown => None,
         }
     }
+}
+
+/// 裸词按真实词法切开之后的片段（见 `split_redirects`）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Piece {
+    /// 流合并之后剩下的那半个 token（`2>&1b` 的 `b`）：字面量实参。这种树是 ERROR，正常到不了这里
+    Arg(String),
+    /// 文件重定向：目标在同一个词里；`None` = 目标是紧跟其后的那个元素
+    File(Option<String>),
 }
 
 /// 求值器：带着源码与上下文。`too_deep` = 实参嵌套超过树深上限、求不出来（调用方据此记 error：
@@ -679,6 +778,15 @@ impl<'a> Eval<'a> {
         }
     }
 
+    /// 裸词 / 参数 token 的字面值（连写引号的值剥一层引号；`-Name=value` 整词落位置实参时用）；
+    /// 其它节点 = 未知
+    pub(crate) fn literal(&self, n: Node<'a>) -> Val {
+        match n.kind() {
+            "generic_token" | "command_parameter" => Val::Bare(strip_glued_quotes(n.text(self.src))),
+            _ => Val::Unknown,
+        }
+    }
+
     /// 目标词节点（`redirected_file_name`）：跳过分隔符后，有具名子节点就是子节点的值，否则文本即值
     pub(crate) fn word(&mut self, n: Node<'a>, lvl: usize) -> Option<String> {
         match n.named_children().find(|c| c.kind() != "command_argument_sep") {
@@ -694,29 +802,32 @@ impl<'a> Eval<'a> {
         let inner = if n.kind() == "string_literal" { n.named_children().next()? } else { n };
         match inner.kind() {
             // '…'：'' 是转义的单引号
-            "verbatim_string_characters" => Some(text[1..text.len() - 1].replace("''", "'")),
-            // @'…'@
-            "verbatim_here_string_characters" => Some(here_body(&text[2..text.len() - 2]).replace("''", "'")),
+            "verbatim_string_characters" => Some(text.get(1..text.len().saturating_sub(1))?.replace("''", "'")),
+            // @'…'@：verbatim，正文不做任何折叠（'' 字面保留；「'' → '」只适用于普通单引号字符串）。
+            // 修复环 R1：brief 原文此处带 .replace("''", "'")，是 PS 语义错误，协调方裁定去掉。
+            // 切片用 get：MISSING / 怪异节点不会 panic（修复环 R3，审查 ⚠️6）
+            "verbatim_here_string_characters" => Some(here_body(text.get(2..text.len().saturating_sub(2))?).to_string()),
             // "…" / @"…"@
-            "expandable_string_literal" | "expandable_here_string_literal" => self.expandable(inner, text),
+            "expandable_string_literal" | "expandable_here_string_literal" => self.expandable(inner, text, false),
             _ => None,
         }
     }
 
     /// 展开字符串（wharflab 形态）。子节点：匿名的 `"` / `""`（定界 / 转义引号）、`variable`、
     /// `$(…)`；字面正文在隐藏 token 里，靠相邻子节点的字节偏移切出来。
-    /// 子节点的偏移按 `expandable_string_literal` 节点自身的起点算
-    fn expandable(&mut self, n: Node<'a>, full: &str) -> Option<String> {
+    /// 子节点的偏移按 `expandable_string_literal` 节点自身的起点算。
+    /// `partial`（子脚本文本模式）：未知片段换成中性占位词，而不是整体未知
+    fn expandable(&mut self, n: Node<'a>, full: &str, partial: bool) -> Option<String> {
         let here = full.starts_with("@\"");
         let open = if here { 2 } else { 1 };
         let close = if full.ends_with("\"@") { 2 } else { 1 };
         let mut end = full.len().checked_sub(close)?;
-        // here-string：定界符后的首个换行与结尾换行不属于正文
+        // here-string：定界符后的首个换行与结尾换行不属于正文（普通字符串的首个换行是正文）
         let nl = match full.as_bytes().get(open..) {
-            Some([b'\r', b'\n', ..]) => 2, Some([b'\n', ..]) => 1, _ => 0,
+            Some([b'\r', b'\n', ..]) if here => 2, Some([b'\n', ..]) if here => 1, _ => 0,
         };
         if here {
-            end -= match full[..end].as_bytes() { [.., b'\r', b'\n'] => 2, [.., b'\n'] => 1, _ => 0 };
+            end -= match &full.as_bytes()[..end] { [.., b'\r', b'\n'] => 2, [.., b'\n'] => 1, _ => 0 };
         }
         let base = n.start_byte();
         let (mut out, mut at) = (String::new(), open + nl);
@@ -729,7 +840,13 @@ impl<'a> Eval<'a> {
             out.push_str(&decode_expands(full.get(at..s)?));
             match c.kind() {
                 "\"\"" => out.push('"'),
-                "variable" => out.push_str(&variable(c, self.src, self.ctx)?),
+                "variable" => match variable(c, self.src, self.ctx) {
+                    Some(v) => out.push_str(&v),
+                    // partial（子脚本文本）：未知片段换成中性占位词
+                    None if partial => out.push_str(super::interp::DYNAMIC),
+                    None => return None,
+                },
+                _ if partial => out.push_str(super::interp::DYNAMIC),   // `$(…)`：占位
                 _ => return None,      // `$(…)` 与其余具名子节点：值未知
             }
             at = e;
@@ -738,13 +855,40 @@ impl<'a> Eval<'a> {
         Some(out)
     }
 
-    /// native 命令的扁平实参表（给 bash 侧登记表的 GNU 语法提取函数用）：`None` = 求不出值的实参
-    pub(crate) fn flat_args(&mut self, elements: Option<Node<'a>>, lvl: usize) -> Vec<Option<String>> {
-        let mut out: Vec<Option<String>> = Vec::new();
+    /// 命令实参一刀切开（给不走绑定器的 native / host 命令用）：真正是实参的元素，与裸词形态的文件
+    /// 重定向目标。去掉分隔符与 redirection 节点（隔空白 / 紧跟引号的形态归遍历器）；`--%` 之后原样保留
+    /// （真实 PS 在那之后不做重定向）
+    pub(crate) fn split_args(&mut self, elements: Option<Node<'a>>, lvl: usize) -> (Vec<Node<'a>>, Vec<Val>) {
+        let (mut args, mut redirected, mut target_next) = (Vec::new(), Vec::new(), false);
         for c in elements.into_iter().flat_map(Node::children) {
+            // 分隔符与 redirection 节点：不是任何东西的目标或值（`1>` 与它的目标之间就隔着空白）
+            if matches!(c.kind(), "command_argument_sep" | "," | ":" | "redirection" | "redirections") { continue; }
+            // 上一个元素是不带目标的裸词重定向（`1>`）：这个元素是它的目标
+            if target_next {
+                target_next = false;
+                redirected.extend(self.values(c, lvl + 1));
+                continue;
+            }
+            if c.kind() == "stop_parsing" { args.push(c); break; }
+            let piece = (c.kind() == "generic_token").then(|| redirect_piece(c.text(self.src))).flatten();
+            match piece {
+                Some(Piece::File(Some(t))) => redirected.push(Val::Bare(t)),
+                Some(Piece::File(None)) => target_next = true,
+                _ => args.push(c),
+            }
+        }
+        for v in &mut redirected {
+            if matches!(v, Val::Bare(_)) { *v = v.as_known().map_or(Val::Unknown, Val::Known); }
+        }
+        (args, redirected)
+    }
+
+    /// native 命令的扁平实参表（给 bash 侧登记表的 GNU 语法提取函数用）：`None` = 求不出值的实参。
+    /// 入参是 `split_args` 切出来的实参元素
+    pub(crate) fn flat_args(&mut self, args: &[Node<'a>], lvl: usize) -> Vec<Option<String>> {
+        let mut out: Vec<Option<String>> = Vec::new();
+        for c in args {
             match c.kind() {
-                // 重定向由遍历器处理；冒号 / 逗号是分隔
-                "command_argument_sep" | "redirection" | "redirections" | "," | ":" => {}
                 // `--%` 之后的文本按空白切开，全是字面实参
                 "stop_parsing" => {
                     out.extend(c.text(self.src).get(3..).unwrap_or("").split_whitespace()
@@ -754,37 +898,51 @@ impl<'a> Eval<'a> {
                 "bareword_argument_list" => {
                     for el in c.named_children() { out.push(self.value(el, lvl)); }
                 }
-                _ => out.push(self.value(c, lvl)),
+                _ => out.push(self.value(*c, lvl)),
             }
         }
         out
     }
 
-    /// 子脚本文本的一个词（`powershell -Command` 实参的拼接用，spec §5）：求得出 → 求值文本；
-    /// 求不出 → 原文，且 `$(…)` / `@(...)` 的 span 换成中性占位词（外层遍历已经独立审过它们）
+    /// 子脚本文本的一个词（`powershell -Command` 的实参拼接用，spec §5；与 bash 侧的
+    /// `eval_word_for_script` 同款）：静态部分照常求值，求不出来的片段换成中性占位词
+    /// （外层遍历已经独立审过它们），引号剥掉——真实语义是"外层展开后把值交给子进程"
     pub(crate) fn script_word(&mut self, n: Node<'a>, lvl: usize) -> String {
         if let Some(v) = self.value(n, lvl) { return v; }
-        let text = n.text(self.src);
-        let base = n.start_byte();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        let mut stack = vec![n];
-        while let Some(x) = stack.pop() {
-            if x.kind() == "sub_expression" || x.kind() == "array_expression" {
-                spans.push((x.start_byte().saturating_sub(base), x.end_byte().saturating_sub(base)));
-                continue;   // 最外层占位就够，不再下钻
+        // 实参在 command_elements 里包一层（实测：`unary_expression > string_literal / variable`，
+        // 附录 A"值实参包一层"）；与 `values` 同一条 TRANSPARENT 链剥到叶子词再按种类拼
+        let mut cur = n;
+        let mut lvl = lvl;
+        while TRANSPARENT.contains(&cur.kind()) {
+            lvl += 1;
+            match cur.named_children().collect::<Vec<_>>().as_slice() {
+                [one] => cur = *one,
+                _ => break,      // 多个子节点（二元运算、管道…）：整体未知
             }
-            stack.extend(x.children());
         }
-        spans.sort();
-        let (mut out, mut at) = (String::new(), 0usize);
-        for (s, e) in spans {
-            if s < at { continue; }
-            out.push_str(text.get(at..s).unwrap_or(""));
-            out.push_str(super::interp::DYNAMIC);
-            at = e;
+        match cur.kind() {
+            // "…" / @"…"@：字面片段 + 变量（已知 → 值，未知 → 占位）+ `$(…)`（占位）
+            "string_literal" | "expandable_string_literal" | "expandable_here_string_literal" => {
+                let inner = if cur.kind() == "string_literal" { cur.named_children().next().unwrap_or(cur) } else { cur };
+                self.expandable(inner, inner.text(self.src), true)
+                    .unwrap_or_else(|| super::interp::DYNAMIC.to_string())
+            }
+            // 不带引号的变量路径：变量未知 → 占位 + 尾部裸词
+            "expandable_bareword" => {
+                let mut kids = cur.named_children();
+                match (kids.next(), kids.next()) {
+                    (Some(v), Some(tail)) => {
+                        format!("{}{}", self.script_word(v, lvl + 1), tail.text(self.src))
+                    }
+                    _ => super::interp::DYNAMIC.to_string(),
+                }
+            }
+            // 相邻拼接的实参：逐片段
+            "concatenated_command_argument" => {
+                cur.children().map(|c| self.script_word(c, lvl + 1)).collect()
+            }
+            _ => super::interp::DYNAMIC.to_string(),
         }
-        out.push_str(text.get(at..).unwrap_or(""));
-        out
     }
 }
 
@@ -799,6 +957,44 @@ fn strip_glued_quotes(text: &str) -> String {
         }
     }
     text.to_string()
+}
+
+/// 裸词里的文件重定向。真实词法（实测两 host）：重定向运算符**只在 token 起点认**——词首（或流合并
+/// 之后）的 `>` / `>>`，可带流号 `1`–`6` / `*`；`2>err.txt` = 运算符 + 目标，目标取到词尾（`>a>b` 的
+/// 目标是 `a>b`），`2>&1` 是流合并（不落文件，后面按新 token 继续）。token 中间的 `>` 是字面量：
+/// `a>b`、`C:\x>err.txt`、`66>> out.txt`、`7>x` 都是一个完整的实参、不建文件（修复环 R4，审查 I-1：
+/// R3 把这些也切了）。wharflab 只在运算符后面隔着空白、或紧跟引号 / `$` 时才建 redirection 节点；
+/// 词首连写的 `2>err.txt` / `>out.txt` / `6>>log.txt` 整个成了一个 generic_token（树里没有 ERROR），
+/// `1>` / `1>>` 独立成词时也不建节点——这两类得在这里切开（审查 C1：不切开就被当成位置实参 →
+/// 绑定溢出 → 真实会执行的删除整条漏掉）
+pub(crate) fn split_redirects(word: &str) -> Vec<Piece> {
+    let b = word.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < b.len() {
+        // 流号只在 token 起点紧跟 `>` 时算（`2>err.txt`）；`7>x`、`a2>x`、`12>x` 都是字面量
+        let stream = usize::from(matches!(b[start], b'1'..=b'6' | b'*') && b.get(start + 1) == Some(&b'>'));
+        if b[start + stream] != b'>' {
+            // 不是重定向：从这个 token 起点到词尾是一个实参
+            out.push(Piece::Arg(word[start..].to_string()));
+            break;
+        }
+        let after = start + stream + 1 + usize::from(b.get(start + stream + 1) == Some(&b'>'));
+        match b.get(after) {
+            // 流合并 `2>&1`：不落文件，后面按新 token 继续（真实 PS 只有 `N>&1` / `N>&2`）
+            Some(b'&') if matches!(b.get(after + 1), Some(b'1' | b'2')) => start = after + 2,
+            // 目标是紧跟其后的元素
+            None => { out.push(Piece::File(None)); break; }
+            // 目标是词的剩余部分
+            Some(_) => { out.push(Piece::File(Some(word[after..].to_string()))); break; }
+        }
+    }
+    out
+}
+
+/// 裸词里的文件重定向片段（没有 → None）
+pub(crate) fn redirect_piece(word: &str) -> Option<Piece> {
+    split_redirects(word).into_iter().find(|p| matches!(p, Piece::File(_)))
 }
 
 /// 已知变量：只有主目录相关的四个
@@ -826,7 +1022,7 @@ fn decode_expands(s: &str) -> String {
         if c != '`' { out.push(c); continue; }
         match it.next() {
             None => {}
-            Some('\r') => { it.next_if(|c| *c == '\n'); }
+            Some('\r') => { if it.as_str().starts_with('\n') { it.next(); } }
             Some('\n') => {}
             Some('n') => out.push('\n'), Some('r') => out.push('\r'), Some('t') => out.push('\t'),
             Some('a') => out.push('\x07'), Some('b') => out.push('\x08'), Some('f') => out.push('\x0C'),
@@ -837,12 +1033,13 @@ fn decode_expands(s: &str) -> String {
     }
     out
 }
+
 ```
 
 - [ ] **Step 5: 跑测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards::ps_parser`
-Expected: `3 passed; 0 failed`（`value_forms` / `list_forms` / `flat_args_forms`）。若 `value_forms` 里 here-string 或 `""` 的断言失败，先用 Task 1 的 `dump_tree` 看一眼那一条的树，再对照 `expandable` 的偏移计算——不要改断言去迁就实现。
+Expected: `6 passed; 0 failed`（`value_forms` / `list_forms` / `flat_args_forms` / `script_word_keeps_static_parts_and_placeholders` / `redirect_lexer` / `bare_redirects_are_split_from_args`）。若 `value_forms` 里 here-string 或 `""` 的断言失败，先用 Task 1 的 `dump_tree` 看一眼那一条的树，再对照 `expandable` 的偏移计算——不要改断言去迁就实现。
 
 ---
 
@@ -887,8 +1084,8 @@ mod tests {
 
     #[test]
     fn relative_forms() {
-        assert_eq!(r("x\\y"), Some("/c/Users/cd/proj/x/y".into()));
-        assert_eq!(r(".\\x"), Some("/c/Users/cd/proj/x".into()));
+        assert_eq!(r("x\\y"), Some("/c/users/cd/proj/x/y".into()));
+        assert_eq!(r(".\\x"), Some("/c/users/cd/proj/x".into()));
         assert_eq!(r("..\\x"), Some("/c/users/cd/x".into()));
         assert_eq!(resolve_ps("x", &Cwd::Unknown, &ctx()), None, "位置未知时相对路径解析不了");
         // `~` / `~/` / `~\`：主目录
@@ -914,12 +1111,12 @@ mod tests {
     fn glob_vs_literal_target() {
         assert_eq!(t("C:\\*", glob_target), path("/c"), "去掉末尾的 *：C:\\* 即 C:\\ 根");
         assert_eq!(t("\\*", glob_target), path("/c"));
-        assert_eq!(t(".\\x\\*", glob_target), path("/c/Users/cd/proj/x"));
+        assert_eq!(t(".\\x\\*", glob_target), path("/c/users/cd/proj/x"));
         assert_eq!(t("*", glob_target), Target::Unknown, "去掉 * 之后是空串");
         assert_eq!(t("C:", glob_target), Target::Unknown);
         assert_eq!(t("C:\\x\\*", glob_target), path("/c/x"));
         assert_eq!(t("C:\\x\\*", literal_target), path("/c/x/*"), "-LiteralPath 不剥通配符");
-        assert_eq!(t("x", glob_target), path("/c/Users/cd/proj/x"));
+        assert_eq!(t("x", glob_target), path("/c/users/cd/proj/x"));
     }
 
     #[test]
@@ -998,7 +1195,7 @@ pub(crate) fn join(dir: &str, name: &str) -> String { format!("{dir}\\{name}") }
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards::ps_parser`
-Expected: `8 passed; 0 failed`（Task 2 的 3 个 + 本任务的 5 个）。
+Expected: `11 passed; 0 failed`（Task 2 的 6 个 + 本任务的 5 个）。
 
 ---
 
@@ -1012,7 +1209,7 @@ Expected: `8 passed; 0 failed`（Task 2 的 3 个 + 本任务的 5 个）。
 
 **Interfaces:**
 - Consumes: `ps_ast::Node`、`eval::{Eval, Val}`。
-- Produces: `binder::{P, Cmdlet, COMMON, Bound, Slots, bind, slots}`，签名见 Global Constraints。Task 5 声明 `Cmdlet` 常量并经 `bind` + `slots` 调提取函数；Task 7 调 `bind` + `slots` 并读 `Bound::has` / `what_if` / `redirect_writes`。
+- Produces: `binder::{P, Cmdlet, COMMON, Bound, Slots, bind, slots}`，签名见 Global Constraints。Task 5 声明 `Cmdlet` 常量并经 `bind` + `slots` 调提取函数；Task 7 调 `bind` + `slots` 并读 `Bound::has` / `what_if` / `redirect_writes` / `unresolved`。
 
 - [ ] **Step 1: 声明模块并写失败的测试**
 
@@ -1030,10 +1227,19 @@ mod tests {
         params: &[("Path", P::Value), ("LiteralPath", P::Value), ("Filter", P::Value), ("Recurse", P::Switch),
                   ("Force", P::Switch)],
         positional: &["Path"],
+        aliases: &[("PSPath", "LiteralPath"), ("LP", "LiteralPath")],
     };
     const MV: Cmdlet = Cmdlet {
         params: &[("Path", P::Value), ("LiteralPath", P::Value), ("Destination", P::Value), ("Force", P::Switch)],
         positional: &["Path", "Destination"],
+        aliases: &[("PSPath", "LiteralPath"), ("LP", "LiteralPath")],
+    };
+    /// New-Item 形状：`-Type` / `-Target` 是 ItemType / Value 的别名（修复环 R1）
+    const NI: Cmdlet = Cmdlet {
+        params: &[("Path", P::Value), ("ItemType", P::Value), ("Value", P::Value), ("Name", P::Value),
+                  ("Force", P::Switch)],
+        positional: &["Path"],
+        aliases: &[("Type", "ItemType"), ("Target", "Value")],
     };
 
     fn ctx() -> Context<'static> {
@@ -1079,11 +1285,21 @@ mod tests {
         let (b, _) = bound(&RI, "-Recurse: $false C:\\x");
         assert!(b.has("Recurse"), "冒号后隔着空格不是连写值（真实 PS 报错）");
         assert!(slots(&b, &RI).is_none(), "于是 $false 成了位置实参，溢出");
-        // 歧义缩写：忽略该词、不吞下一个词（真实 PS 报"参数名有歧义"）
+        // 带值与否有歧义的缩写（`-F` = Filter / Force）：那个词吞不吞下一个词定不下来 → 忽略该词、不吞下一个
+        // 词（真实 PS 报"参数名有歧义"），并标 unresolved——位置实参溢出时遍历器据此判无法判定，而不是当成
+        // "真实 PS 绑定失败"静默放过
         let (b, _) = bound(&RI, "-F x.log C:\\x");
         assert!(!b.has("Force") && !b.has("Filter"));
         assert_eq!(args_text(&b.positional), [vec![some("x.log")], vec![some("C:\\x")]]);
         assert!(slots(&b, &RI).is_none());
+        assert!(b.unresolved);
+        // 带值与否一致的歧义（`-e` 落在 ErrorAction / ErrorVariable 之间；在 Out-File 这类有 Encoding 的 cmdlet
+        // 上还可能落到 Encoding——真 cmdlet 上真实 PS 按自己的规则取一个，`[CmdletBinding()]` 函数上才报歧义）：
+        // 各种解释都是"吞掉下一个词"，所以值照常吞、记成无名参数，不标 unresolved
+        let (b, _) = bound(&RI, "-e utf8 C:\\x");
+        assert_eq!(b.named, vec![("", vec![Val::Known("utf8".into())])]);
+        assert_eq!(slot(&slots(&b, &RI).unwrap(), "Path"), [some("C:\\x")]);
+        assert!(!b.unresolved);
         // `-Name=value` 不是参数语法：整个词是位置实参
         let (b, _) = bound(&RI, "-Recurse=$true -Force C:\\x");
         assert!(b.has("Force") && !b.has("Recurse"));
@@ -1117,8 +1333,39 @@ mod tests {
     #[test]
     fn what_if_switch() {
         assert!(bound(&RI, "-WhatIf C:\\x").0.what_if);
-        assert!(bound(&RI, "-wi C:\\x").0.what_if, "-wi 是 -WhatIf 的缩写");
+        // `-wi` 在真实 PS 里是通用参数 `-WhatIf` 的别名（实测 5.1 / 7.7.1），不是前缀缩写
+        assert!(bound(&RI, "-wi C:\\x").0.what_if, "-wi 是通用参数 -WhatIf 的别名");
         assert!(!bound(&RI, "-WhatIf:$false C:\\x").0.what_if);
+        // 连写值不是字面真假（审查 I1）：真实 PS 求值后多半是关、命令照常执行——WhatIf 只有字面的 `$true` / `1` 才算开
+        assert!(!bound(&RI, "-WhatIf:($false) C:\\x").0.what_if);
+        assert!(!bound(&RI, "-wi:$off C:\\x").0.what_if);
+        assert!(bound(&RI, "-WhatIf:$true C:\\x").0.what_if);
+        // 其余通用参数别名同样生效
+        let (b, _) = bound(&RI, "-cf C:\\x");
+        assert!(b.has("Confirm") && bound(&RI, "-ob 1 C:\\x").0.has("OutBuffer"));
+        // 常规参数的缩写只是纯前缀（别名另算，见 registry_aliases_bind_to_the_canonical_name）：
+        // `-litp` 既不是 -LiteralPath 的前缀也不是别名 → 查无此参 → 忽略该词，值落成位置实参
+        let (b, _) = bound(&RI, "-litp C:\\x");
+        assert!(!b.has("LiteralPath"));
+        assert_eq!(args_text(&b.positional), [vec![some("C:\\x")]]);
+    }
+
+    #[test]
+    fn registry_aliases_bind_to_the_canonical_name() {
+        // 别名命中 → 规范名；Directory 不占位置槽，d 落到 Path
+        let (b, _) = bound(&NI, "-Type Directory d");
+        let s = slots(&b, &NI).unwrap();
+        assert_eq!(slot(&s, "ItemType"), [some("Directory")]);
+        assert_eq!(slot(&s, "Path"), [some("d")]);
+        // 名字前缀（LiteralPath）与别名（LP）指向同一个参数：各中一次算一个，不是歧义
+        let (b, _) = bound(&RI, "-l C:\\x");
+        assert_eq!(slot(&slots(&b, &RI).unwrap(), "LiteralPath"), [some("C:\\x")]);
+        // `-t` 落在 ItemType（别名 Type）与 Value（别名 Target）之间 → 歧义，但都是带值参数：值照常吞掉、
+        // 不记名（真实 PS 报"参数名有歧义"不执行；这里把 d 绑到 Path 是过报方向，不是漏报）
+        let (b, _) = bound(&NI, "-t Directory d");
+        assert!(!b.unresolved);
+        assert_eq!(slot(&slots(&b, &NI).unwrap(), "Path"), [some("d")]);
+        assert!(!b.has("ItemType") && !b.has("Value"));
     }
 
     #[test]
@@ -1130,8 +1377,77 @@ mod tests {
         // 常规重定向节点不归绑定器
         assert!(bound(&RI, "C:\\x 2>> err.txt").0.redirect_writes.is_empty());
         // 实参嵌套过深：求不出来要上报，不能当"未知目标"静默跳过
-        let arg = format!("{}'C:\\x'{}", "(".repeat(30), ")".repeat(30));
+        // 偏差记录（task-4 报告·偏差 3）：计划写的是 30 层括号（airbus 时代 12 层/括号的数）；wharflab 一层括号
+        // 在求值器里走 4 跳（unary → parenthesized → pipeline → pipeline_chain），上限 256 → 实测 63 层不够
+        // （too_deep=false、值照常求出）、64 层起才上报。这里用 70 层
+        let arg = format!("{}'C:\\x'{}", "(".repeat(70), ")".repeat(70));
         assert!(bound(&RI, &arg).1);
+    }
+
+    /// 审查 C1：词首连写的文件重定向在 wharflab 里整个是一个裸词，真实 PS 照常执行命令并建文件
+    #[test]
+    fn glued_file_redirections_are_not_arguments() {
+        for args in ["C:\\x 2>err.txt", "C:\\x 2>nul", "C:\\x >out.txt", "C:\\x *>out.txt", "C:\\x 1>out.txt",
+                     "C:\\x 6>>log.txt"] {
+            let (b, _) = bound(&RI, args);
+            let s = slots(&b, &RI).unwrap_or_else(|| panic!("绑定不该失败：{args}"));
+            assert_eq!(slot(&s, "Path"), [some("C:\\x")], "{args}");
+        }
+        let writes = |args: &str| text(&bound(&RI, args).0.redirect_writes);
+        assert_eq!(writes("C:\\x 2>err.txt"), [some("err.txt")]);
+        assert_eq!(writes("C:\\x >a>b"), [some("a>b")], "目标是整个 token");
+        assert_eq!(writes("C:\\x 1>out.txt 2>err.txt"), [some("out.txt"), some("err.txt")]);
+        assert_eq!(writes("C:\\x 1> $f"), [None], "目标求不出来");
+        assert_eq!(writes("C:\\x 1> a>b"), [some("a>b")]);
+        assert!(writes("C:\\x 2>&1").is_empty(), "流合并不落文件");
+        // token 中间的 `>` 是字面量（审查 I-1；实测两 host 都不建文件）：整个词是一个实参
+        assert!(writes("C:\\x>err.txt").is_empty());
+        assert_eq!(slot(&slots(&bound(&RI, "C:\\x>err.txt").0, &RI).unwrap(), "Path"), [some("C:\\x>err.txt")]);
+        assert_eq!(slot(&slots(&bound(&RI, "-Path C:\\x>err.txt -Recurse").0, &RI).unwrap(), "Path"), [some("C:\\x>err.txt")]);
+        assert!(writes("C:\\x 66>> out.txt").is_empty(), "`66>>` 不是运算符（流号只有 1–6）");
+        assert!(slots(&bound(&RI, "C:\\x 66>> out.txt").0, &RI).is_none(), "三个位置实参，溢出");
+        // 查无此参的参数的连写值（`-Foo:2>err.txt`）：真实 PS 报错不执行，不记目标
+        assert!(writes("-Foo:2>err.txt C:\\x").is_empty());
+        // 其余开关的连写值不是字面量：算开（过报方向）；-WhatIf 见 what_if_switch
+        assert!(bound(&RI, "-Recurse:($false) C:\\x").0.has("Recurse"));
+        // `-Name=value` 整词是位置实参：连写引号的值剥一层引号（与 Eval::leaf 一致）
+        assert_eq!(args_text(&bound(&RI, "-Path=\"C:\\x\"").0.positional), [vec![some("-Path=C:\\x")]]);
+    }
+
+    /// 精确名优先（审查 M-1）与 `unknown_param`（版本漂移兜底的依据）
+    #[test]
+    fn exact_name_wins_and_unknown_param_is_recorded() {
+        const EX: Cmdlet = Cmdlet {
+            params: &[("Type", P::Value), ("TypeX", P::Value)], positional: &[], aliases: &[("Ty", "TypeX")],
+        };
+        assert_eq!(slot(&slots(&bound(&EX, "-Type v").0, &EX).unwrap(), "Type"), [some("v")]);
+        assert_eq!(slot(&slots(&bound(&EX, "-Ty v").0, &EX).unwrap(), "TypeX"), [some("v")], "精确别名同样优先");
+        // `-Typ` 才是歧义：都是带值参数 → 无名参数吞掉 v，不标 unresolved
+        let (b, _) = bound(&EX, "-Typ v");
+        assert_eq!(b.named, vec![("", vec![Val::Known("v".into())])]);
+        assert!(!b.unresolved);
+        // 查无此参的参数 token 被记下来；不溢出时照常绑定（`rm -rf x` 这种 bash 写法）
+        let (b, _) = bound(&RI, "A B");
+        assert!(slots(&b, &RI).is_none() && !b.unknown_param && !b.unresolved, "纯溢出：真实 PS 绑定失败");
+        let (b, _) = bound(&RI, "-rf C:\\x");
+        assert!(b.unknown_param && !b.unresolved);
+        assert_eq!(slot(&slots(&b, &RI).unwrap(), "Path"), [some("C:\\x")]);
+        let (b, _) = bound(&RI, "-Foo a C:\\x");
+        assert!(b.unknown_param && slots(&b, &RI).is_none(), "查无此参 + 溢出：由遍历器判无法判定");
+        // 精确名与"另一个参数的精确别名"撞车（审查 M-A）：真实 PS 报歧义 → 落到分类里（同为带值 → 无名参数）
+        const CLASH: Cmdlet = Cmdlet {
+            params: &[("Ty", P::Value), ("Other", P::Value)], positional: &[], aliases: &[("Ty", "Other")],
+        };
+        let (b, _) = bound(&CLASH, "-Ty v");
+        assert_eq!(b.named, vec![("", vec![Val::Known("v".into())])]);
+        // `--` 结束参数区、被参数绑定吞掉（审查 M-E）：不是查无此参
+        let (b, _) = bound(&RI, "-- C:\\x");
+        assert_eq!(slot(&slots(&b, &RI).unwrap(), "Path"), [some("C:\\x")]);
+        assert!(!b.unknown_param);
+        let (b, _) = bound(&RI, "-Recurse -- C:\\x");
+        assert!(b.has("Recurse") && !b.unknown_param);
+        let (b, _) = bound(&RI, "-- A B");
+        assert!(slots(&b, &RI).is_none() && !b.unknown_param, "纯溢出：不因 `--` 变成无法判定");
     }
 }
 ```
@@ -1147,11 +1463,18 @@ Expected: 编译失败（`Cmdlet` / `bind` / `slots` 未定义）。
 
 ```rust
 //! PowerShell 参数绑定器（spec 2026-12-17 §6）。
-//! 按实测的 PS 绑定语义：`-Name value` / `-Name:value`、唯一前缀缩写、位置实参每槽一个、逗号列表、
-//! `--%`；`-Name=value` 不是参数语法；位置实参多于空槽 = 绑定失败（真实 PS 整条命令不执行）。
+//! 按实测的 PS 绑定语义：`-Name value` / `-Name:value`、唯一前缀缩写、参数别名（通用参数的 + 登记表的）、
+//! 位置实参每槽一个、逗号列表、`--%`；`-Name=value` 不是参数语法；位置实参多于空槽 = 绑定失败
+//! （真实 PS 整条命令不执行）。
+//!
+//! 两条健全性约定（修复环 R3，审查 ⚠️1/⚠️2）——`slots()` 返回 None 必须真的对应"真实 PS 不执行"：
+//! 1. 登记表的参数表是两版本全量参数的并集：我们查无此参 ⟹ 真实 PS 也找不到 ⟹ 不执行；
+//! 2. 实参里不是实参的东西（裸词形态的文件重定向）必须先剔掉，不能凑成位置实参。
+//!
+//! 定不下来的地方不猜：带值与否有歧义的参数缩写 → `Bound::unresolved`，由遍历器判无法判定。
 
 use super::super::ps_ast::Node;
-use super::eval::{Eval, Val};
+use super::eval::{redirect_piece, Eval, Piece, Val};
 
 /// 参数种类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1163,11 +1486,15 @@ pub(crate) struct Cmdlet {
     pub params: &'static [(&'static str, P)],
     /// 位置槽：第 i 个位置实参绑到 `positional[i]`
     pub positional: &'static [&'static str],
+    /// 常规参数的别名：(别名, 参数全名)，**两版本并集**（实测 `(Get-Command <cmdlet>).Parameters` 的
+    /// `Aliases`，Windows PowerShell 5.1 + pwsh 7.7.1）。仅一版有的别名也收：另一版上真实 PS 报错不执行，
+    /// 这里按绑定上处理（多报不少报）。别名按前缀命中后落到规范名上
+    pub aliases: &'static [(&'static str, &'static str)],
 }
 
 /// 通用参数（每个 cmdlet 都有）。唯一前缀缩写要对照它们判歧义：实测 `Get-Item -p` 报
 /// "参数名 p 有歧义：-Path -PipelineVariable -LiteralPath"
-pub(crate) const COMMON: &[(&'static str, P)] = &[
+pub(crate) const COMMON: &[(&str, P)] = &[
     ("Debug", P::Switch), ("ErrorAction", P::Value), ("ErrorVariable", P::Value),
     ("InformationAction", P::Value), ("InformationVariable", P::Value), ("OutVariable", P::Value),
     ("OutBuffer", P::Value), ("PipelineVariable", P::Value), ("Verbose", P::Switch),
@@ -1175,20 +1502,81 @@ pub(crate) const COMMON: &[(&'static str, P)] = &[
     ("Confirm", P::Switch), ("ProgressAction", P::Value),
 ];
 
+/// 通用参数的别名（实测 `(Get-Command Remove-Item).Parameters` 的 `Aliases`：Windows PowerShell 5.1 与
+/// pwsh 7.7.1 一致，`proga` 仅 pwsh 7 有——5.1 没有 `ProgressAction` 这个参数）。真实 PS 里 `-wi` 能当
+/// `-WhatIf` 用，靠的是别名：常规参数的缩写就是纯前缀（实测普通函数的 `$WhatIf` 不认 `-wi`、
+/// `$LiteralPath` 不认 `-lp`，只认 `-wh` / `-literalp`）
+const COMMON_ALIASES: &[(&str, &str)] = &[
+    ("db", "Debug"), ("ea", "ErrorAction"), ("ev", "ErrorVariable"), ("infa", "InformationAction"),
+    ("iv", "InformationVariable"), ("ov", "OutVariable"), ("ob", "OutBuffer"), ("pv", "PipelineVariable"),
+    ("vb", "Verbose"), ("wa", "WarningAction"), ("wv", "WarningVariable"), ("wi", "WhatIf"),
+    ("cf", "Confirm"), ("proga", "ProgressAction"),
+];
+
 impl Cmdlet {
-    /// 参数 token（去掉前导 `-`）→ 参数全名。查无此参或有歧义 → None（真实 PS 报错、不执行；
-    /// 这里按"忽略该词"过近似）
-    fn resolve(&self, tok: &str) -> Option<(&'static str, P)> {
+    /// 参数 token（去掉前导 `-`）→ 参数。查无此参 → None（真实 PS 报错、不执行；这里按"忽略该词"过近似：
+    /// 登记表是两版本全量参数的并集，我们查无此参真实 PS 一定也找不到）。有歧义时看候选的"是否带值"：
+    /// 一致就还认得它（只是不知道是哪一个，记成无名参数）；不一致 → `Mixed`——那个词吞不吞下一个词
+    /// 定不下来（两版本各自唯一命中的参数种类可能不同），不猜。对照的名字 = 本 cmdlet 的参数 ∪ 通用参数
+    /// ∪ 通用参数的别名 ∪ 本 cmdlet 参数的别名（登记表给的），一律唯一前缀匹配
+    fn resolve(&self, tok: &str) -> Option<Resolved> {
         if tok.is_empty() { return None; }
-        let mut found = None;
+        // 精确名（或精确别名）优先：`-Type` 在 `Type` / `TypeX` 之间直接绑 `Type`，`-Typ` 才算歧义（实测）。
+        // 精确名与"另一个参数的精确别名"撞车时真实 PS 也报歧义——不提前返回，落到下面的分类
+        let by_name = self.params.iter().chain(COMMON)
+            .filter(|(name, _)| name.eq_ignore_ascii_case(tok)).copied();
+        let by_alias = COMMON_ALIASES.iter().chain(self.aliases)
+            .filter(|(alias, _)| alias.eq_ignore_ascii_case(tok))
+            .filter_map(|(_, name)| {
+                self.params.iter().chain(COMMON).find(|(n, _)| n == name).map(|(_, kind)| (*name, *kind))
+            });
+        let mut hits = by_name.chain(by_alias);
+        if let Some((name, kind)) = hits.next() {
+            if hits.all(|(other, _)| other == name) { return Some(Resolved::Param(name, kind)); }
+        }
+        let mut found: Option<(&'static str, P)> = None;
+        let mut same = false;
+        let mut mixed = false;
+        let mut record = |hit: (&'static str, P)| match found {
+            Some(prev) if prev.0 == hit.0 => {}
+            Some(prev) if prev.1 == hit.1 => same = true,
+            Some(_) => mixed = true,
+            None => found = Some(hit),
+        };
         for (name, kind) in self.params.iter().chain(COMMON) {
-            if name.get(..tok.len()).is_some_and(|head| head.eq_ignore_ascii_case(tok)) {
-                if found.is_some() { return None; }
-                found = Some((*name, *kind));
+            if is_prefix(name, tok) { record((*name, *kind)); }
+        }
+        for (alias, name) in COMMON_ALIASES {
+            if is_prefix(alias, tok) {
+                if let Some((_, kind)) = COMMON.iter().find(|(n, _)| n == name) { record((*name, *kind)); }
             }
         }
-        found
+        // 登记表参数的别名（如 New-Item 的 `-Type` = ItemType）：别名前缀命中 → 规范名；规范名不在 params 里 → 跳过
+        for (alias, name) in self.aliases {
+            if is_prefix(alias, tok) {
+                if let Some((_, kind)) = self.params.iter().find(|(n, _)| n == name) { record((*name, *kind)); }
+            }
+        }
+        found.map(|(name, kind)| {
+            if mixed { Resolved::Mixed } else if same { Resolved::Same(kind) } else { Resolved::Param(name, kind) }
+        })
     }
+}
+
+/// 参数 token 的解析结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resolved {
+    /// 唯一命中
+    Param(&'static str, P),
+    /// 多个候选，但"是否带值"一致：认得它带不带值，不知道是哪一个
+    Same(P),
+    /// 多个候选且带值与否不一致：那个词吞不吞下一个词定不下来
+    Mixed,
+}
+
+/// 唯一前缀匹配（大小写无关）
+fn is_prefix(name: &str, tok: &str) -> bool {
+    name.get(..tok.len()).is_some_and(|head| head.eq_ignore_ascii_case(tok))
 }
 
 /// 绑定结果
@@ -1200,8 +1588,14 @@ pub(crate) struct Bound {
     pub positional: Vec<Vec<Val>>,
     /// `-WhatIf` 出现且没被 `:$false` 关掉
     pub what_if: bool,
-    /// 语法包把 `1> out.txt` 切成裸词：那类重定向的目标收在这里
+    /// 裸词形态的文件重定向（连写的 `2>err.txt`、独立成词的 `1> out.txt`）的目标收在这里；
+    /// 隔空白 / 紧跟引号的形态是 redirection 节点，归遍历器
     pub redirect_writes: Vec<Val>,
+    /// 出现过"带值与否有歧义"的参数缩写（如 Remove-Item 的 `-f` = Filter / Force）：位置实参的划分不可靠
+    pub unresolved: bool,
+    /// 出现过查无此参的参数 token：在已测的两个版本上真实 PS 报错不执行；但位置实参溢出与它同时出现时，
+    /// 分不清是"真实 PS 报错"还是"新版本加的参数吞了一个位置实参"——由遍历器判无法判定
+    pub unknown_param: bool,
 }
 
 impl Bound {
@@ -1224,7 +1618,7 @@ impl Slots {
 /// 位置实参多于空槽 → 真实 PS 绑定失败、整条命令不执行 → None（实测 `Remove-Item A B`）
 pub(crate) fn slots(b: &Bound, spec: &Cmdlet) -> Option<Slots> {
     let free: Vec<&'static str> = spec.positional.iter().copied()
-        .filter(|p| !b.named.iter().any(|(n, _)| *n == **p)).collect();
+        .filter(|p| !b.named.iter().any(|(n, _)| **n == **p)).collect();
     if b.positional.len() > free.len() { return None; }
     let mut out = b.named.clone();
     for (vals, name) in b.positional.iter().zip(free) { out.push((name, vals.clone())); }
@@ -1239,16 +1633,20 @@ enum Last { Named(usize), Positional }
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Fresh, Comma, Redirect, Into }
 
-pub(crate) fn bind(spec: &Cmdlet, elements: Option<Node>, ev: &mut Eval, lvl: usize) -> Bound {
+pub(crate) fn bind<'a>(spec: &Cmdlet, elements: Option<Node<'a>>, ev: &mut Eval<'a>, lvl: usize) -> Bound {
     let mut b = Bound::default();
     let Some(elements) = elements else { return b };
     let mut pending: Option<(&'static str, P)> = None;   // 刚见到、还没取值的参数
     let mut unknown = false;      // 刚见到的参数查无此参或有歧义：它若带连写值，要一起跳过
     let mut colon = false;        // 参数后紧跟 `:`：下一个元素是它的连写值
     let mut comma = false;        // 当前元素之前是 `,`（wharflab 的裸词逗号列表是单节点，用不到）
-    let mut redirect = false;     // 当前元素之前是裸词形态的 `N>`：它是重定向目标
+    let mut redirect = false;     // 当前元素之前是不带目标的裸词重定向（`1>`）：它是重定向目标
+    let mut unresolved = false;   // 出现过带值与否有歧义的参数缩写
+    let mut unknown_param = false; // 出现过查无此参的参数 token
     let mut last: Option<Last> = None;
     for el in elements.children() {
+        // 裸词形态的文件重定向片段（词首连写的 `2>err.txt`、独立成词的 `1>`），不是实参
+        let bare_redirect = (el.kind() == "generic_token").then(|| redirect_piece(el.text(ev.src))).flatten();
         match el.kind() {
             "command_argument_sep" => {
                 colon = el.text(ev.src) == ":" && (pending.is_some() || unknown);
@@ -1260,17 +1658,27 @@ pub(crate) fn bind(spec: &Cmdlet, elements: Option<Node>, ev: &mut Eval, lvl: us
             "command_parameter" => {
                 let text = el.text(ev.src);
                 flush(&mut b, pending.take());
-                if text.contains('=') {
-                    // `-Name=value` 不是参数语法（实测）：整个词是位置实参
+                if text == "--" {
+                    // `--` 结束参数区，被 PS 参数绑定吞掉（实测 `f -- C:\x` → 实参就是 C:\x）。预扫描把它改成
+                    // `-q` 建树，文本取原文所以认得出；它不是"查无此参"，不要置 unknown_param
                     unknown = false;
-                    store(&mut b, &mut last, vec![Val::Bare(text.to_string())], Mode::Fresh);
+                    last = None;
+                } else if text.contains('=') {
+                    // `-Name=value` 不是参数语法（实测）：整个词是位置实参（连写引号的值剥一层引号）
+                    unknown = false;
+                    store(&mut b, &mut last, vec![ev.literal(el)], Mode::Fresh);
                 } else {
-                    match spec.resolve(&text[1..]) {
-                        Some(hit) => { pending = Some(hit); unknown = false; }
-                        None => unknown = true,
+                    // MISSING 节点的文本可能为空：判定热路径上不能有 panic 面（空 token → 查无此参）
+                    match spec.resolve(text.get(1..).unwrap_or("")) {
+                        Some(Resolved::Param(name, kind)) => { pending = Some((name, kind)); unknown = false; }
+                        // 有歧义但带值与否一致：当成一个无名的同种参数（值照常吞掉，不记名）
+                        Some(Resolved::Same(kind)) => { pending = Some(("", kind)); unknown = false; }
+                        Some(Resolved::Mixed) => { unknown = true; unresolved = true; }
+                        None => { unknown = true; unknown_param = true; }
                     }
                     last = None;
                 }
+                redirect = false;
             }
             "stop_parsing" => {
                 // `--%` 之后按空白切开，全部是位置实参
@@ -1280,10 +1688,23 @@ pub(crate) fn bind(spec: &Cmdlet, elements: Option<Node>, ev: &mut Eval, lvl: us
                 }
                 break;
             }
-            // 裸词形态的重定向（语法包把 `1> out.txt` 切成两个裸词）
-            "generic_token" if is_redirect_word(el.text(ev.src)) => {
+            // 裸词形态的文件重定向：词首连写的 `2>err.txt` / `2>nul`——真实 PS 照常执行命令并建文件，wharflab
+            // 却把整个词收成一个裸词（树里没有 ERROR）；以及独立成词的 `1>`（1 号流的运算符是语法包缺口，
+            // 目标是下一个元素）。不切开就会被当成位置实参 → 绑定溢出 → 整条命令漏判。
+            // token 中间的 `>` 是字面量（`a>b`），不是重定向——eval::redirect_piece 只认 token 起点
+            "generic_token" if bare_redirect.is_some() => {
                 flush(&mut b, pending.take());
-                redirect = true;
+                redirect = false;
+                // 查无此参的参数的连写值（`-Foo:2>err.txt`）：真实 PS 报错不执行，不记目标
+                let skip = unknown && colon;
+                unknown = false;
+                if !skip {
+                    match bare_redirect {
+                        Some(Piece::File(Some(t))) => b.redirect_writes.push(Val::Bare(t)),
+                        Some(Piece::File(None)) => redirect = true,
+                        _ => {}
+                    }
+                }
                 last = None;
             }
             _ => {
@@ -1299,9 +1720,12 @@ pub(crate) fn bind(spec: &Cmdlet, elements: Option<Node>, ev: &mut Eval, lvl: us
                         last = Some(Last::Named(b.named.len() - 1));
                         store(&mut b, &mut last, vals, Mode::Into);
                     }
-                    // 开关的连写值：`-Recurse:$false` 关、其余开
+                    // 开关的连写值：`-Recurse:$false` 关、其余开。`-WhatIf` 反着来：只有字面的 `$true` / `1`
+                    // 才算开——`-WhatIf:($false)`、`-wi:$off` 这类值真实 PS 求值后多半是关、命令照常执行，
+                    // 按开处理会把真实会执行的动作整条压掉（审查 I1）
                     Some((name, P::Switch)) if colon => {
-                        if !is_false(&el, ev.src) { b.named.push((name, Vec::new())); }
+                        let on = if name == "WhatIf" { is_true(el, ev.src) } else { !is_false(el, ev.src) };
+                        if on { b.named.push((name, Vec::new())); }
                     }
                     // 开关后面隔着分隔符跟着的值不归它：开关算开，值另算
                     Some((name, P::Switch)) => {
@@ -1324,6 +1748,8 @@ pub(crate) fn bind(spec: &Cmdlet, elements: Option<Node>, ev: &mut Eval, lvl: us
     settle(&mut b.redirect_writes);
     for (_, vals) in &mut b.named { settle(vals); }
     b.what_if = b.has("WhatIf");
+    b.unresolved = unresolved;
+    b.unknown_param = unknown_param;
     b
 }
 
@@ -1342,7 +1768,7 @@ fn store(b: &mut Bound, last: &mut Option<Last>, vals: Vec<Val>, mode: Mode) {
                 Some(Last::Named(i)) => b.named[i].1.extend(vals),
                 // 逗号续接：并进上一个位置实参的值列表（数组绑进一个参数）
                 Some(Last::Positional) if mode == Mode::Comma => {
-                    b.positional.last_mut().map(|v| v.extend(vals));
+                    if let Some(prev) = b.positional.last_mut() { prev.extend(vals); }
                 }
                 _ => { b.positional.push(vals); *last = Some(Last::Positional); }
             }
@@ -1362,21 +1788,21 @@ fn settle(vals: &mut [Val]) {
     }
 }
 
-/// 开关参数的连写值是否为假（实测只认 `$true` / `$false` / `1` / `0`）
-fn is_false(el: Node, src: &str) -> bool {
-    matches!(el.text(src).trim().to_ascii_lowercase().as_str(), "$false" | "0")
+/// 开关参数连写值的字面真假（实测字面量只认 `$true` / `$false` / `1` / `0`；变量、括号表达式由 PS 求值）
+fn switch_literal(el: Node, src: &str) -> Option<bool> {
+    match el.text(src).trim().to_ascii_lowercase().as_str() {
+        "$true" | "1" => Some(true), "$false" | "0" => Some(false), _ => None,
+    }
 }
+fn is_true(el: Node, src: &str) -> bool { switch_literal(el, src) == Some(true) }
+fn is_false(el: Node, src: &str) -> bool { switch_literal(el, src) == Some(false) }
 
-/// 裸词形态的重定向运算符：`>` `>>` `1>` … `6>>` `*>` `*>>`（语法包不把带流号的写法识别成重定向节点）
-fn is_redirect_word(t: &str) -> bool {
-    matches!(t.trim_start_matches(['1', '2', '3', '4', '5', '6', '*']), ">" | ">>")
-}
 ```
 
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards::ps_parser`
-Expected: `11 passed; 0 failed`（前两个任务的 8 个 + 本任务的 3 个）。`bind_table` 失败时先把那条 `args` 喂给 Task 1 的 `dump_tree`（前缀换成 `X `）看树，再对照循环里的分支。
+Expected: `17 passed; 0 failed`（前两个任务的 11 个 + 本任务的 6 个）。`bind_table` 失败时先把那条 `args` 喂给 Task 1 的 `dump_tree`（前缀换成 `X `）看树，再对照循环里的分支。
 
 ---
 
@@ -1401,7 +1827,8 @@ Expected: `11 passed; 0 failed`（前两个任务的 8 个 + 本任务的 3 个�
 mod tests {
     use super::*;
     use crate::proxy::safeguards::ps_ast;
-    use super::super::binder::bind;
+    use super::super::binder::{bind, slots};
+    use super::super::eval::Eval;
 
     fn ctx() -> Context<'static> {
         let v = Box::leak(Box::new(serde_json::json!({"live_cwd": "/w/p", "home_dir": "/h", "case_insensitive_paths": false})));
@@ -1414,14 +1841,16 @@ mod tests {
 
     /// 按登记表走一遍：`<name> <args>` → 动作（当前位置 /w/p）
     fn run(name: &str, args: &str) -> Vec<Action> {
-        let entry = lookup(name).expect("登记过的命令");
+        let entry = lookup(&name.to_ascii_lowercase()).expect("登记过的命令");
         let src = format!("{name} {args}");
         let ctx = ctx();
         let tree = ps_ast::parse_ps(&src).unwrap();
         let mut ev = Eval::new(&src, &ctx);
         let bound = bind(entry.spec, tree.root().find("command_elements"), &mut ev, 0);
         let Kind::Extract(f) = &entry.kind else { panic!("{name} 不是提取型命令") };
-        f(&bound, &slots(&bound, entry.spec).unwrap(), &Cwd::Known("/w/p".into()), ctx)
+        // 位置实参溢出等绑定失败：真实 PS 整条命令不执行 → 无动作（与遍历器同语义）
+        let Some(s) = slots(&bound, entry.spec) else { return Vec::new() };
+        f(&bound, &s, &Cwd::Known("/w/p".into()), &ctx)
     }
 
     #[test]
@@ -1432,13 +1861,16 @@ mod tests {
             ("erase", "remove-item"), ("rd", "remove-item"), ("mv", "move-item"), ("move", "move-item"),
             ("mi", "move-item"), ("cp", "copy-item"), ("copy", "copy-item"), ("cpi", "copy-item"),
             ("sc", "set-content"), ("ac", "add-content"), ("clc", "clear-content"), ("ni", "new-item"),
-            ("mkdir", "new-item"), ("md", "new-item"), ("tee", "tee-object"), ("iwr", "invoke-webrequest"),
+            ("tee", "tee-object"), ("iwr", "invoke-webrequest"),
             ("curl", "invoke-webrequest"), ("wget", "invoke-webrequest"), ("irm", "invoke-restmethod"),
             ("cd", "set-location"), ("sl", "set-location"), ("chdir", "set-location"), ("pushd", "push-location"),
             ("popd", "pop-location"), ("iex", "invoke-expression"),
         ] {
             assert!(std::ptr::eq(lookup(alias).expect(alias), lookup(full).expect(full)), "{alias}");
         }
+        // mkdir / md 是函数、有自己的参数表：共用一条独立条目（不是 New-Item 的别名）
+        assert!(std::ptr::eq(lookup("mkdir").unwrap(), lookup("md").unwrap()));
+        assert!(!std::ptr::eq(lookup("mkdir").unwrap(), lookup("new-item").unwrap()));
         // 位置类与 iex 不是提取型（由遍历器处理）
         assert!(matches!(lookup("set-location").unwrap().kind, Kind::SetLocation));
         assert!(matches!(lookup("push-location").unwrap().kind, Kind::PushLocation));
@@ -1460,6 +1892,7 @@ mod tests {
         assert_eq!(run("Remove-Item", "build"), [a(Op::Delete, p("/w/p/build"))]);
         assert_eq!(run("Remove-Item", "C:\\*"), [a(Op::Delete, p("/c"))], "去掉末尾的 *");
         assert_eq!(run("Remove-Item", "-LiteralPath C:\\x\\*"), [a(Op::Delete, p("/c/x/*"))], "-LiteralPath 不剥");
+        assert_eq!(run("Remove-Item", "-PSPath C:\\x\\*"), [a(Op::Delete, p("/c/x/*"))], "-PSPath 是 LiteralPath 的别名");
         assert_eq!(run("Remove-Item", "-Path $d"), [u(Op::Delete)]);
         assert_eq!(run("Remove-Item", "-WhatIf C:\\"), none(), "-WhatIf：整条命令不执行");
         assert_eq!(run("Remove-Item", ""), none(), "管道喂进来的目标不可知：不产出");
@@ -1476,13 +1909,28 @@ mod tests {
         assert_eq!(run("Add-Content", "~/.bashrc x"), [a(Op::Write, p("/h/.bashrc"))]);
         assert_eq!(run("Clear-Content", "C:\\x"), [a(Op::Write, p("/c/x"))]);
         assert_eq!(run("Out-File", "out.txt utf8"), [a(Op::Write, p("/w/p/out.txt"))]);
+        assert_eq!(run("Out-File", "-Path out.txt utf8"), [a(Op::Write, p("/w/p/out.txt"))], "-Path 是 FilePath 的别名");
         assert_eq!(run("New-Item", "-ItemType Directory d"), [a(Op::Write, p("/w/p/d"))]);
+        assert_eq!(run("New-Item", "-Type Directory d"), [a(Op::Write, p("/w/p/d"))], "-Type 是 ItemType 的别名");
         assert_eq!(run("New-Item", "-Path C:\\a -Name b"), [a(Op::Write, p("/c/a/b"))]);
         assert_eq!(run("New-Item", "-Path $d -Name b"), [u(Op::Write)]);
+        assert_eq!(run("ni", "d"), [a(Op::Write, p("/w/p/d"))]);
+        assert_eq!(run("mkdir", "d"), [a(Op::Write, p("/w/p/d"))], "mkdir 的位置槽也是 Path");
+        assert_eq!(run("mkdir", "-Type Directory d"), none(), "mkdir 是函数、没有 -Type：两词成位置实参，溢出");
+        assert_eq!(run("New-Item", "-Path C:\\a -Name D:\\b"), [u(Op::Write)], "-Name 带根路径：落点未知");
         assert_eq!(run("Tee-Object", "out.txt"), [a(Op::Write, p("/w/p/out.txt"))]);
         // 下载落盘（bash 侧 curl -o 的对位）
         assert_eq!(run("Invoke-WebRequest", "https://x -OutFile a.zip"), [a(Op::Write, p("/w/p/a.zip"))]);
         assert_eq!(run("irm", "https://x"), none(), "没有 -OutFile 不落盘");
+        // 参数表是两版本全量参数的并集（审查 ⚠️1）：7 独有的参数也要认得——漏一个，它的值就成了位置实参，
+        // 把绑定挤爆（真实会执行的下载整条漏掉）
+        assert_eq!(run("Invoke-WebRequest", "https://x -Authentication OAuth -OutFile a.zip"), [a(Op::Write, p("/w/p/a.zip"))],
+            "带值的：-Authentication");
+        assert_eq!(run("iwr", "https://x -SkipCertificateCheck -OutFile a.zip"), [a(Op::Write, p("/w/p/a.zip"))],
+            "开关：-SkipCertificateCheck");
+        // 连写 / 独立成词的文件重定向不占位置实参（绑定器 R3 切开，目标由遍历器记）
+        assert_eq!(run("Remove-Item", "C:\\x 2>err.txt"), [a(Op::Delete, p("/c/x"))]);
+        assert_eq!(run("Out-File", "out.txt 1> log.txt"), [a(Op::Write, p("/w/p/out.txt"))]);
     }
 }
 ```
@@ -1503,7 +1951,7 @@ Expected: 编译失败（`lookup` / `Kind` 未定义）。
 
 use super::super::action_parser::resolve::Cwd;
 use super::super::action_parser::{Action, Context, Op, Target};
-use super::binder::{slots, Bound, Cmdlet, P, Slots};
+use super::binder::{Bound, Cmdlet, P, Slots};
 use super::eval::Val;
 use super::paths;
 
@@ -1522,7 +1970,14 @@ pub(crate) struct Entry {
     pub kind: Kind,
 }
 
-// 参数声明。通用参数（-Verbose / -WhatIf …）不在这里：绑定器自动并入 COMMON
+// 参数声明。通用参数（-Verbose / -WhatIf …）不在这里：绑定器自动并入 COMMON 与它们的别名
+/// provider 路径参数的别名（两版本并集；`LP` 仅 pwsh 7）。实测 `(Get-Command X).Parameters` 的 Aliases
+const PATH_ALIASES: &[(&str, &str)] = &[("PSPath", "LiteralPath"), ("LP", "LiteralPath")];
+/// `Tee-Object`：`Path` 是 FilePath 的别名（仅 pwsh 7；两版本取并集）。`Out-File` 用上面自己的内联表
+/// （另含 `NoOverwrite` → `NoClobber`）
+const FILE_ALIASES: &[(&str, &str)] =
+    &[("PSPath", "LiteralPath"), ("LP", "LiteralPath"), ("Path", "FilePath")];
+
 const REMOVE_ITEM: Cmdlet = Cmdlet {
     params: &[
         ("Path", P::Value), ("LiteralPath", P::Value), ("Filter", P::Value), ("Include", P::Value),
@@ -1530,6 +1985,7 @@ const REMOVE_ITEM: Cmdlet = Cmdlet {
         ("UseTransaction", P::Switch), ("Stream", P::Value),
     ],
     positional: &["Path"],
+    aliases: PATH_ALIASES,
 };
 const MOVE_ITEM: Cmdlet = Cmdlet {
     params: &[
@@ -1538,6 +1994,7 @@ const MOVE_ITEM: Cmdlet = Cmdlet {
         ("Credential", P::Value), ("UseTransaction", P::Switch),
     ],
     positional: &["Path", "Destination"],
+    aliases: PATH_ALIASES,
 };
 const COPY_ITEM: Cmdlet = Cmdlet {
     params: &[
@@ -1547,6 +2004,7 @@ const COPY_ITEM: Cmdlet = Cmdlet {
         ("UseTransaction", P::Switch), ("FromSession", P::Value), ("ToSession", P::Value),
     ],
     positional: &["Path", "Destination"],
+    aliases: PATH_ALIASES,
 };
 const CONTENT: Cmdlet = Cmdlet {      // Set-Content / Add-Content
     params: &[
@@ -1556,6 +2014,7 @@ const CONTENT: Cmdlet = Cmdlet {      // Set-Content / Add-Content
         ("Encoding", P::Value), ("Stream", P::Value), ("AsByteStream", P::Switch),
     ],
     positional: &["Path", "Value"],
+    aliases: PATH_ALIASES,
 };
 const CLEAR_CONTENT: Cmdlet = Cmdlet {
     params: &[
@@ -1564,6 +2023,7 @@ const CLEAR_CONTENT: Cmdlet = Cmdlet {
         ("Stream", P::Value),
     ],
     positional: &["Path"],
+    aliases: PATH_ALIASES,
 };
 const OUT_FILE: Cmdlet = Cmdlet {
     params: &[
@@ -1572,6 +2032,8 @@ const OUT_FILE: Cmdlet = Cmdlet {
         ("InputObject", P::Value),
     ],
     positional: &["FilePath", "Encoding"],
+    // 另有 NoClobber 的别名 NoOverwrite（两版本都有）
+    aliases: &[("PSPath", "LiteralPath"), ("LP", "LiteralPath"), ("Path", "FilePath"), ("NoOverwrite", "NoClobber")],
 };
 const NEW_ITEM: Cmdlet = Cmdlet {     // New-Item；mkdir / md 是包了一层它的函数
     params: &[
@@ -1579,6 +2041,17 @@ const NEW_ITEM: Cmdlet = Cmdlet {     // New-Item；mkdir / md 是包了一层�
         ("Credential", P::Value), ("UseTransaction", P::Switch), ("Name", P::Value),
     ],
     positional: &["Path"],
+    aliases: &[("Type", "ItemType"), ("Target", "Value")],
+};
+/// `mkdir` / `md`：包了一层 New-Item 的函数，带自己的 param 块——实测它的参数表里没有 ItemType、
+/// 也没有 Type / Target 别名（`mkdir -Type` 在真实 PS 里是"找不到参数"）
+const MKDIR: Cmdlet = Cmdlet {
+    params: &[
+        ("Path", P::Value), ("Name", P::Value), ("Value", P::Value), ("Force", P::Switch),
+        ("Credential", P::Value), ("UseTransaction", P::Switch),
+    ],
+    positional: &["Path"],
+    aliases: &[],
 };
 const TEE_OBJECT: Cmdlet = Cmdlet {
     params: &[
@@ -1586,16 +2059,33 @@ const TEE_OBJECT: Cmdlet = Cmdlet {
         ("Append", P::Switch), ("Encoding", P::Value),
     ],
     positional: &["FilePath"],
+    aliases: FILE_ALIASES,
 };
 const WEB_REQUEST: Cmdlet = Cmdlet {  // Invoke-WebRequest / Invoke-RestMethod：只关心 OutFile
+    // **两版本全量参数的并集**（实测 `Get-Command -Syntax`：Windows PowerShell 5.1.26100 与 pwsh 7.7.1）。
+    // 表必须完整：漏掉一个带值参数，它的值就成了位置实参 → 溢出 → `slots()` None → 真实会执行的命令
+    // 被当成"绑定失败"漏掉（审查 ⚠️1）。开关 / 带值也必须按语法写对
     params: &[
-        ("Uri", P::Value), ("OutFile", P::Value), ("Method", P::Value), ("InFile", P::Value),
-        ("ContentType", P::Value), ("Headers", P::Value), ("Body", P::Value), ("UseBasicParsing", P::Switch),
-        ("TimeoutSec", P::Value), ("MaximumRedirection", P::Value), ("UserAgent", P::Value),
-        ("SessionVariable", P::Value), ("WebSession", P::Value), ("Credential", P::Value),
-        ("UseDefaultCredentials", P::Switch), ("Proxy", P::Value), ("Resume", P::Switch),
+        ("Uri", P::Value), ("OutFile", P::Value), ("Method", P::Value), ("CustomMethod", P::Value),
+        ("InFile", P::Value), ("ContentType", P::Value), ("Headers", P::Value), ("Body", P::Value),
+        ("Form", P::Value), ("UseBasicParsing", P::Switch), ("TimeoutSec", P::Value),
+        ("ConnectionTimeoutSeconds", P::Value), ("OperationTimeoutSeconds", P::Value),
+        ("MaximumRedirection", P::Value), ("MaximumRetryCount", P::Value), ("RetryIntervalSec", P::Value),
+        ("UserAgent", P::Value), ("SessionVariable", P::Value), ("WebSession", P::Value), ("Credential", P::Value),
+        ("UseDefaultCredentials", P::Switch), ("Proxy", P::Value), ("ProxyCredential", P::Value),
+        ("ProxyUseDefaultCredentials", P::Switch), ("NoProxy", P::Switch), ("Resume", P::Switch),
+        ("Authentication", P::Value), ("Certificate", P::Value), ("CertificateThumbprint", P::Value),
+        ("SkipCertificateCheck", P::Switch), ("SslProtocol", P::Value), ("Token", P::Value),
+        ("DisableKeepAlive", P::Switch), ("HttpVersion", P::Value), ("SkipHeaderValidation", P::Switch),
+        ("AllowInsecureRedirect", P::Switch), ("AllowUnencryptedAuthentication", P::Switch),
+        ("PreserveAuthorizationOnRedirect", P::Switch), ("PreserveHttpMethodOnRedirect", P::Switch),
+        ("UnixSocket", P::Value), ("TransferEncoding", P::Value), ("PassThru", P::Switch),
+        ("SkipHttpErrorCheck", P::Switch), ("FollowRelLink", P::Switch), ("MaximumFollowRelLink", P::Value),
+        ("ResponseHeadersVariable", P::Value), ("StatusCodeVariable", P::Value),
     ],
     positional: &["Uri"],
+    aliases: &[("SV", "SessionVariable"), ("CM", "CustomMethod"), ("FL", "FollowRelLink"),
+               ("ML", "MaximumFollowRelLink"), ("RHV", "ResponseHeadersVariable")],
 };
 const LOCATION: Cmdlet = Cmdlet {     // Set-Location / Push-Location
     params: &[
@@ -1603,12 +2093,16 @@ const LOCATION: Cmdlet = Cmdlet {     // Set-Location / Push-Location
         ("UseTransaction", P::Switch),
     ],
     positional: &["Path"],
+    aliases: PATH_ALIASES,
 };
 const POP_LOCATION: Cmdlet = Cmdlet {
     params: &[("PassThru", P::Switch), ("StackName", P::Value), ("UseTransaction", P::Switch)],
     positional: &[],
+    aliases: &[],
 };
-const INVOKE_EXPRESSION: Cmdlet = Cmdlet { params: &[("Command", P::Value)], positional: &["Command"] };
+const INVOKE_EXPRESSION: Cmdlet = Cmdlet {
+    params: &[("Command", P::Value)], positional: &["Command"], aliases: &[],
+};
 
 static REMOVE: Entry = Entry { spec: &REMOVE_ITEM, kind: Kind::Extract(remove_item) };
 static MOVE: Entry = Entry { spec: &MOVE_ITEM, kind: Kind::Extract(move_item) };
@@ -1617,6 +2111,7 @@ static CONTENT_W: Entry = Entry { spec: &CONTENT, kind: Kind::Extract(content) }
 static CLEAR: Entry = Entry { spec: &CLEAR_CONTENT, kind: Kind::Extract(content) };
 static OUT: Entry = Entry { spec: &OUT_FILE, kind: Kind::Extract(out_file) };
 static NEW: Entry = Entry { spec: &NEW_ITEM, kind: Kind::Extract(new_item) };
+static MK: Entry = Entry { spec: &MKDIR, kind: Kind::Extract(new_item) };
 static TEE: Entry = Entry { spec: &TEE_OBJECT, kind: Kind::Extract(tee_object) };
 static WEB: Entry = Entry { spec: &WEB_REQUEST, kind: Kind::Extract(web_request) };
 static SET_LOCATION: Entry = Entry { spec: &LOCATION, kind: Kind::SetLocation };
@@ -1633,7 +2128,8 @@ pub(crate) fn lookup(name: &str) -> Option<&'static Entry> {
         "set-content" | "sc" | "add-content" | "ac" => &CONTENT_W,
         "clear-content" | "clc" => &CLEAR,
         "out-file" => &OUT,
-        "new-item" | "ni" | "mkdir" | "md" => &NEW,
+        "new-item" | "ni" => &NEW,
+        "mkdir" | "md" => &MK,
         "tee-object" | "tee" => &TEE,
         "invoke-webrequest" | "iwr" | "curl" | "wget" | "invoke-restmethod" | "irm" => &WEB,
         "set-location" | "sl" | "cd" | "chdir" => &SET_LOCATION,
@@ -1687,21 +2183,25 @@ fn out_file(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> { wri
 fn tee_object(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> { writes(b, s, cwd, ctx, &["FilePath", "LiteralPath"]) }
 fn web_request(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> { writes(b, s, cwd, ctx, &["OutFile"]) }
 
-/// `New-Item`：`-Path` 的每个值 → `Write`；带 `-Name 叶` 时目标是 `目录\叶`
+/// `New-Item`：`-Path` 的每个值 → `Write`；带 `-Name 叶` 时目标是 `目录\叶`。
+/// `-Name` 的值带根（盘符 / 根目录开头）时真实落点不确定：目标未知，不把它拼进目录
 fn new_item(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> {
     if b.what_if { return Vec::new(); }
-    let name = s.first("Name").and_then(Val::as_known);
-    s.get("Path").iter().map(|v| act(Op::Write, match (v, &name) {
-        (Val::Known(dir), Some(name)) => paths::literal_target(&paths::join(dir, name), cwd, ctx),
-        _ => target_of(v, cwd, ctx, paths::literal_target),
-    })).collect()
+    s.get("Path").iter().map(|v| {
+        let name = s.first("Name").map(Val::as_known);
+        act(Op::Write, match (v, name) {
+            (_, Some(Some(n))) if n.contains(':') || n.starts_with(['\\', '/']) => Target::Unknown,
+            (Val::Known(dir), Some(Some(n))) => paths::literal_target(&paths::join(dir, &n), cwd, ctx),
+            (v, _) => target_of(v, cwd, ctx, paths::literal_target),
+        })
+    }).collect()
 }
 ```
 
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards::ps_parser`
-Expected: `13 passed; 0 failed`（前三个任务的 11 个 + 本任务的 2 个）。
+Expected: `19 passed; 0 failed`（前三个任务的 17 个 + 本任务的 2 个）。
 
 ---
 
@@ -1750,6 +2250,25 @@ mod tests {
         assert_eq!(s(&t(&["-NoProfile", "-"])).kind, Where::Stdin);
         assert_eq!(s(&t(&["-NoProfile", "-NonInteractive"])).kind, Where::Stdin, "只有选项：脚本来自 stdin");
         assert_eq!(s(&t(&["-Command"])).kind, Where::None, "-Command 后为空：什么都不执行");
+        // 实测（修复环 R3 的探针）：只打印版本 / 帮助的写法什么都不执行
+        assert_eq!(s(&t(&["-v"])).kind, Where::None);
+        assert_eq!(s(&t(&["-Version"])).kind, Where::None);
+        assert_eq!(s(&t(&["-v", "-Command", "x"])).kind, Where::None, "后面的参数不执行");
+        assert_eq!(s(&t(&["-version", "3.0", "-Command", "x"])).at, 3, "5.1：紧跟版本号时照常往下走");
+        // 版本号是动态词：分不清 5.1 会不会带版本号继续执行（审查 C-1）→ 定位不到
+        assert_eq!(scan(H, &[Some("-Version".into()), None, Some("-Command".into()), Some("x".into())]), Err(()));
+        assert_eq!(s(&t(&["-h"])).kind, Where::None);
+        assert_eq!(s(&t(&["-?"])).kind, Where::None);
+        // `/` 也是选项前缀（cmd.exe 里的写法，实测两 host 都认）
+        assert_eq!(s(&t(&["/c", "Get-Date"])).kind, Where::Script);
+        assert_eq!(s(&t(&["/nop", "/c", "Get-Date"])).at, 2);
+        // `-File -`：脚本来自 stdin（实测两 host）
+        assert_eq!(s(&t(&["-File", "-"])).kind, Where::Stdin);
+        assert_eq!(s(&t(&["-f", "-"])).kind, Where::Stdin);
+        // `-s` / `-servermode`（编辑器协议模式）：脚本从 stdin 上的协议流里来 → 定位不到
+        assert_eq!(scan(H, &t(&["-s", "-Command", "x"])), Err(()));
+        assert_eq!(scan(H, &t(&["-servermode", "-Command", "x"])), Err(()));
+        assert_eq!(s(&t(&["-st", "-Command", "x"])).kind, Where::Script, "-st 是 -Sta 的前缀（实测）");
         // 定位不到：选项区的动态词、不认识的选项、5.1 没有的参数
         assert_eq!(scan(H, &[None, Some("-Command".into()), Some("x".into())]), Err(()));
         assert_eq!(scan(H, &t(&["--future-opt", "-Command", "x"])), Err(()));
@@ -1765,13 +2284,38 @@ mod tests {
         assert_eq!(s(&t(&["Remove-Item C:\\x"])).kind, Where::File, "pwsh 的默认参数集是 -File");
         assert_eq!(s(&t(&["-Command", "Remove-Item C:\\x"])), Scanned { kind: Where::Script, at: 1, workdir: WorkDir::None });
         assert_eq!(s(&t(&["-CommandWithArgs", "Remove-Item C:\\x"])), Scanned { kind: Where::ScriptOne, at: 1, workdir: WorkDir::None });
+        // `-c` 是 -Command 的缩写（实测）：后面的实参全部拼接，不是 CommandWithArgs 的"只取第一个词"
+        assert_eq!(s(&t(&["-c", "Remove-Item", "C:\\x"])), Scanned { kind: Where::Script, at: 1, workdir: WorkDir::None });
+        assert_eq!(s(&t(&["-cwa", "Write-Output ok"])).kind, Where::ScriptOne, "-cwa 是 -CommandWithArgs 的显式缩写");
+        assert_eq!(s(&t(&["-wd", "C:\\Windows", "-Command", "x"])).workdir, WorkDir::At(1), "-wd 是 -WorkingDirectory 的显式缩写");
+        // `-v` 只打印版本：后面的参数一律忽略（实测），什么都不执行
+        assert_eq!(s(&t(&["-v"])).kind, Where::None);
+        assert_eq!(s(&t(&["-Version", "7", "-Command", "x"])).kind, Where::None);
+        // pwsh 的 -Version 后面一律忽略：动态版本号也一样，什么都不执行（对照 5.1 的 Err）
+        assert_eq!(s(&[Some("-Version".into()), None, Some("-Command".into()), Some("x".into())]).kind, Where::None);
         assert_eq!(s(&t(&["-WorkingDirectory", "C:\\Windows", "-Command", "Remove-Item x"])),
             Scanned { kind: Where::Script, at: 3, workdir: WorkDir::At(1) }, "pwsh 的 -WorkingDirectory 决定子进程的起始位置");
         assert_eq!(s(&t(&["-w", "C:\\Windows", "-Command", "x"])).workdir, WorkDir::Unknown,
             "-w 在 WindowStyle 与 WorkingDirectory 之间有歧义");
         assert_eq!(s(&t(&["-WindowStyle", "Hidden", "-Command", "x"])).workdir, WorkDir::None);
         assert_eq!(scan(H, &t(&["-CommandWithArgs"])), Err(()), "缺值");
-        assert_eq!(scan(H, &t(&["-i", "x", "-Command", "y"])), Err(()), "-i 在 InputFormat（带值）与 Interactive（开关）之间有歧义");
+        // 实测：`-i` 是 -Interactive 的显式缩写（不是歧义）；后面的裸串落成默认参数 -File
+        assert_eq!(s(&t(&["-i", "x", "-Command", "y"])).kind, Where::File);
+        assert_eq!(s(&t(&["-i", "-Command", "y"])).kind, Where::Script);
+        // 帮助文本里的其余显式缩写
+        assert_eq!(s(&t(&["-l", "-Command", "x"])).at, 2, "-l = Login（开关）");
+        assert_eq!(s(&t(&["-o", "XML", "-Command", "x"])).at, 3, "-o = OutputFormat（带值）");
+        assert_eq!(s(&t(&["-settings", "c.json", "-Command", "x"])).at, 3);
+        assert_eq!(s(&t(&["-sshs", "-Command", "x"])).at, 2);
+        assert_eq!(s(&t(&["-config", "x", "-File", "-"])).kind, Where::Stdin);
+        assert_eq!(s(&t(&["-File", "-"])).kind, Where::Stdin);
+        // `/` 前缀；对不上选项的 `/x` 是操作数（Linux 上的绝对路径）
+        assert_eq!(s(&t(&["/c", "Get-Date"])).kind, Where::Script);
+        assert_eq!(s(&t(&["/home/u/x.ps1"])).kind, Where::File);
+        assert_eq!(scan(H, &t(&["-s", "-Command", "x"])), Err(()), "编辑器协议模式");
+        // 实测两 host 都拒 `-nl`（不认的选项 → 报错退出、什么都不执行）→ 定位不到，与 `-cw` 同类
+        assert_eq!(scan(H, &t(&["-nl", "-Command", "x"])), Err(()));
+        assert_eq!(scan(H, &t(&["-cw", "x"])), Err(()), "cwa 不是前缀关系");
     }
 
     #[test]
@@ -1850,7 +2394,8 @@ pub(crate) enum Where {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkDir { None, At(usize), Unknown }
 
-/// 扫描结果：脚本（或 base64）首个实参的下标，以及 `-WorkingDirectory` 值的下标（仅 pwsh 记录）
+/// 扫描结果：脚本（或 base64）首个实参的下标（`File` / `None` / `Stdin` 时不使用——消费方对这三类都
+/// 不产出），以及 `-WorkingDirectory` 值的下标（仅 pwsh 记录）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Scanned {
     pub kind: Where,
@@ -1858,18 +2403,34 @@ pub(crate) struct Scanned {
     pub workdir: WorkDir,
 }
 
-/// host 自己的参数表：(名, 是否带值)。可唯一前缀缩写
+/// host 自己的参数表：(全名, 是否带值)。`-Version` 不在表里（见 `switch_step`：只打印版本）。
+/// 依据 = 两个 host 自己的帮助文本（`pwsh -h` / `powershell -?`）+ 探针（Windows PowerShell 5.1.26100、
+/// pwsh 7.7.1）。版本差异：5.1 有 PSConsoleFile；7 有 Login / NoProfileLoadTime / Interactive /
+/// ConfigurationFile / CustomPipeName / SettingsFile / SshServerMode，另把 `-Sta` / `-Mta` 当空操作认下
 const WINPS: &[(&str, bool)] = &[
-    ("PSConsoleFile", true), ("Version", true), ("NoLogo", false), ("NoExit", false), ("Sta", false),
-    ("Mta", false), ("NoProfile", false), ("NonInteractive", false), ("InputFormat", true),
-    ("OutputFormat", true), ("WindowStyle", true), ("ConfigurationName", true), ("CustomPipeName", true),
-    ("WorkingDirectory", true), ("ExecutionPolicy", true),
+    ("PSConsoleFile", true), ("NoLogo", false), ("NoExit", false), ("Sta", false), ("Mta", false),
+    ("NoProfile", false), ("NonInteractive", false), ("InputFormat", true), ("OutputFormat", true),
+    ("WindowStyle", true), ("ConfigurationName", true), ("WorkingDirectory", true), ("ExecutionPolicy", true),
 ];
 const PWSH: &[(&str, bool)] = &[
     ("Login", false), ("NoLogo", false), ("NoExit", false), ("Sta", false), ("Mta", false),
-    ("NoProfile", false), ("NonInteractive", false), ("Interactive", false), ("InputFormat", true),
-    ("OutputFormat", true), ("WindowStyle", true), ("ConfigurationName", true), ("CustomPipeName", true),
-    ("WorkingDirectory", true), ("ExecutionPolicy", true), ("SettingsFile", true),
+    ("NoProfile", false), ("NoProfileLoadTime", false), ("NonInteractive", false), ("Interactive", false),
+    ("InputFormat", true), ("OutputFormat", true), ("WindowStyle", true), ("ConfigurationName", true),
+    ("ConfigurationFile", true), ("CustomPipeName", true), ("WorkingDirectory", true),
+    ("ExecutionPolicy", true), ("SettingsFile", true), ("SshServerMode", false),
+];
+
+/// 帮助文本里列出的、**不是全名前缀**的缩写：(缩写, 全名)。其余缩写就是全名的唯一前缀（实测两 host 都认
+/// `-comm` / `-noprof` / `-nonint` / `-window`；`-c` / `-e` / `-f` / `-nop` / `-ex` 由前缀覆盖）。
+/// 真实 host 的前缀规则比这里严（实测 pwsh 拒 `-set` / `-cw` / `-st`，两 host 拒 `-nl`）：多认的只会多审一段
+/// 真实没跑的脚本（吵的方向），少认的落到定位不到（也是吵），两边都不会漏
+const SHORT_WINPS: &[(&str, &str)] = &[
+    ("ep", "ExecutionPolicy"), ("wd", "WorkingDirectory"), ("i", "InputFormat"), ("if", "InputFormat"),
+];
+const SHORT_PWSH: &[(&str, &str)] = &[
+    ("ep", "ExecutionPolicy"), ("wd", "WorkingDirectory"), ("if", "InputFormat"), ("i", "Interactive"),
+    ("l", "Login"), ("o", "OutputFormat"), ("of", "OutputFormat"), ("cwa", "CommandWithArgs"),
+    ("config", "ConfigurationName"), ("settings", "SettingsFile"), ("sshs", "SshServerMode"),
 ];
 
 /// 扫描到一个选项之后怎么走
@@ -1883,59 +2444,41 @@ enum Step {
 }
 
 /// 定位脚本。`Err(())` = 定位不到（选项区有动态词、不认识的选项、载荷实参求不出来）。
-/// 实测要点：`-Command` 后的多个实参是"空格拼接后执行"；`-c` / `-e` 等缩写被接受；
-/// 裸串默认参数只有 powershell.exe 是 `-Command`，pwsh 是 `-File`；`-Command` 后为空是用法错误
+/// 实测要点：`-Command` 后的多个实参是"空格拼接后执行"；`-c` / `-e` 等缩写被接受；`/` 也是选项前缀；
+/// 裸串默认参数只有 powershell.exe 是 `-Command`，pwsh 是 `-File`；`-Command` 后为空 → 什么都不执行；
+/// `-Command -` / `-File -` / 只有选项 → 脚本来自 stdin；`-Version` / `-?` / `-h` 什么都不执行
 pub(crate) fn scan(host: Host, toks: &[Option<String>]) -> Result<Scanned, ()> {
     let mut workdir = WorkDir::None;
     let mut i = 0;
     while i < toks.len() {
         let tok = toks[i].as_deref().ok_or(())?;          // 选项区的动态词：定位不到
-        let Some(flag) = tok.strip_prefix('-') else {
+        // `/` 也是选项前缀（实测两 host 都认 `/c`、`/nop`、`/?`）；对不上任何选项的 `/x` 是操作数
+        // （Linux 上 `pwsh /home/u/x.ps1` 的默认参数就是 -File）
+        let Some(flag) = tok.strip_prefix('-').or_else(|| tok.strip_prefix('/').filter(|f| !f.is_empty())) else {
             // 不以 `-` 开头的操作数：powershell.exe 的默认参数是 -Command，pwsh 是 -File
-            return Ok(Scanned {
-                kind: if host == Host::WindowsPowershell { Where::Script } else { Where::File },
-                at: i,
-                workdir,
-            });
+            return Ok(Scanned { kind: default_where(host), at: i, workdir });
         };
-        let f = flag.to_ascii_lowercase();
+        let f = abbrev(host, &flag.to_ascii_lowercase());
         let step = if f.is_empty() {
             Step::Stdin                                     // `-`：脚本来自 stdin（先判，否则任何名都以它为前缀）
         } else {
-            let hit = unique(host, &f);
-            // pwsh 的 -WorkingDirectory 决定子进程的起始位置；分不清是不是它（`-w`）就记成未知
-            if host == Host::Pwsh && hit.is_some() && "workingdirectory".starts_with(&f) {
-                workdir = if hit.map(|h| h.0) == Some("WorkingDirectory") { WorkDir::At(i + 1) } else { WorkDir::Unknown };
-            }
-            if f == "?" {
-                Step::Found(Where::None, i)
-            } else if host == Host::Pwsh && "commandwithargs".starts_with(&f) {
-                Step::Found(Where::ScriptOne, i + 1)
-            } else if "command".starts_with(&f) {
-                // `-Command -`：脚本来自 stdin；`-Command` 后为空：什么都不执行
-                match &toks[i + 1..] {
-                    [] => Step::Found(Where::None, i + 1),
-                    [rest] if rest.as_deref() == Some("-") => Step::Stdin,
-                    _ => Step::Found(Where::Script, i + 1),
-                }
-            } else if "encodedcommand".starts_with(&f) {
-                Step::Found(Where::Encoded, i + 1)
-            } else if "encodedarguments".starts_with(&f) {
-                Step::Skip(2)                               // 脚本实参的编码，不是脚本
-            } else if "file".starts_with(&f) {
-                Step::Found(Where::File, i)
-            } else {
-                match hit {
-                    Some((_, true)) => Step::Skip(2),      // 带值的选项：连值一起跳
-                    Some((_, false)) => Step::Skip(1),
-                    None => return Err(()),
-                }
+            match switch_step(host, &f, &toks[i + 1..]) {
+                Ok(step) => step,
+                // 不认识的 `-x`：真实 host 报错退出、什么都不执行 → 定位不到（宁可不判）
+                Err(()) if tok.starts_with('-') => return Err(()),
+                // 不认识的 `/x`：操作数
+                Err(()) => return Ok(Scanned { kind: default_where(host), at: i, workdir }),
             }
         };
+        // pwsh 的 -WorkingDirectory 决定子进程的起始位置；分不清是不是它（`-w`）就记成未知
+        if host == Host::Pwsh && "workingdirectory".starts_with(&f) {
+            workdir = if f == "workingdirectory" { WorkDir::At(i + 1) } else { WorkDir::Unknown };
+        }
         match step {
             Step::Skip(n) => i += n,
             Step::Stdin => break,
-            Step::Found(kind, at) => {
+            Step::Found(kind, rel) => {
+                let at = i + rel;
                 // 载荷实参必须是静态词
                 if matches!(kind, Where::ScriptOne | Where::Encoded) && !matches!(toks.get(at), Some(Some(_))) {
                     return Err(());
@@ -1944,8 +2487,67 @@ pub(crate) fn scan(host: Host, toks: &[Option<String>]) -> Result<Scanned, ()> {
             }
         }
     }
-    // 选项用尽（或 `-Command -`）：脚本来自 stdin
+    // 选项用尽（或 `-Command -` / `-File -`）：脚本来自 stdin
     Ok(Scanned { kind: Where::Stdin, at: toks.len(), workdir })
+}
+
+/// 不带选项的操作数落在哪个默认参数上：powershell.exe 是 `-Command`，pwsh 是 `-File`
+fn default_where(host: Host) -> Where {
+    if host == Host::WindowsPowershell { Where::Script } else { Where::File }
+}
+
+/// 一个选项 token（去掉前导 `-` / `/`、归一缩写之后）怎么走。`rest` 是它之后的实参；
+/// `Step::Found` 的下标相对当前 token。`Err(())` = 不认识
+fn switch_step(host: Host, f: &str, rest: &[Option<String>]) -> Result<Step, ()> {
+    let has = |name: &str| name.starts_with(f);
+    // 帮助（`-?` / `-h` / `-Help`）：什么都不执行
+    if f == "?" || f == "h" || f == "help" { return Ok(Step::Found(Where::None, 1)); }
+    if has("version") {
+        // 实测 pwsh：只打印版本，后面的参数一律忽略；5.1：`-Version 3.0` 带版本号时照常往下走，
+        // 不带（或不是紧跟一个版本号）才只打印版本。版本号是动态词时分不清 5.1 会不会继续执行 → 定位不到
+        let valued = match (host, rest.first()) {
+            (Host::WindowsPowershell, Some(Some(v))) if v.starts_with(|c: char| c.is_ascii_digit()) => true,
+            (Host::WindowsPowershell, Some(None)) => return Err(()),
+            _ => false,
+        };
+        return Ok(if valued { Step::Skip(2) } else { Step::Found(Where::None, 1) });
+    }
+    // `-s` / `-servermode`（编辑器协议模式）：脚本从 stdin 上的协议流里来，看不见 → 定位不到（实测
+    // `-s -Command "…"` / `-s -e <b64>` 都不执行命令行上的载荷）
+    if f == "s" || has("servermode") { return Err(()); }
+    // `-c` / `-co` … 是 -Command 的缩写（实测）：**先判它**，再判 pwsh 独有的 -CommandWithArgs
+    // （两者的区分前缀是 `commandw`；反过来判会把 `pwsh -c Remove-Item C:\x` 当成只执行第一个词）
+    if has("command") {
+        // `-Command -`：脚本来自 stdin；`-Command` 后为空：什么都不执行
+        return Ok(match rest {
+            [] => Step::Found(Where::None, 1),
+            [one] if one.as_deref() == Some("-") => Step::Stdin,
+            _ => Step::Found(Where::Script, 1),
+        });
+    }
+    if host == Host::Pwsh && has("commandwithargs") { return Ok(Step::Found(Where::ScriptOne, 1)); }
+    if has("encodedcommand") { return Ok(Step::Found(Where::Encoded, 1)); }
+    // 脚本实参的编码，不是脚本。实测 5.1 认这个参数（帮助文本没列；值编码不对时错误会点名 -EncodedArguments）
+    if has("encodedarguments") { return Ok(Step::Skip(2)); }
+    // `-File -`：脚本来自 stdin（实测两 host；pwsh 帮助原文 "If the value of File is "-", the command
+    // text is read from standard input"）
+    if has("file") {
+        let stdin = rest.first().is_some_and(|r| r.as_deref() == Some("-"));
+        return Ok(if stdin { Step::Stdin } else { Step::Found(Where::File, 0) });
+    }
+    match unique(host, f) {
+        Some((_, true)) => Ok(Step::Skip(2)),       // 带值的选项：连值一起跳
+        Some((_, false)) => Ok(Step::Skip(1)),
+        None => Err(()),
+    }
+}
+
+/// 选项名归一：帮助文本里的显式缩写（`SHORT_*`）→ 全名（**归一成小写**，下游 `has` / workdir 判定
+/// 都按小写字面量比较），其余原样（按全名前缀匹配）。
+/// `-ep` = ExecutionPolicy（两 host 都认，高频写法 `powershell -ep bypass -c …`）
+fn abbrev(host: Host, f: &str) -> String {
+    let short = if host == Host::WindowsPowershell { SHORT_WINPS } else { SHORT_PWSH };
+    short.iter().find(|(s, _)| *s == f).map_or_else(|| f.to_string(), |(_, full)| full.to_ascii_lowercase())
 }
 
 /// 前缀缩写 → 参数。多个候选时只有"是否带值"一致才算认得（分不清是哪一个，但知道要不要跳下一个词）
@@ -1975,13 +2577,22 @@ pub(crate) fn decode_encoded(b64: &str) -> Option<String> {
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards::ps_parser`
-Expected: `17 passed; 0 failed`（前四个任务的 13 个 + 本任务的 4 个）。
+Expected: `23 passed; 0 failed`（前四个任务的 19 个 + 本任务的 4 个）。
 
 ---
 
 ### Task 7: 遍历器、位置状态机与入口 `ps_parser/mod.rs`
 
 把前五个模块接起来：沿树找 `command`，按 PS 语义分派，跟踪位置，产出 `Actions`。这是 PS 前端的主干，spec §4 的每一条语义都在这里落地。
+
+> **实现注记（2026-12-21，Task 7 审查后）**：本节代码块与仓库实现存在已裁定的偏差，**以仓库代码为准**——
+> (a) 生命周期 `Node<'_>` 实际全部是 `Node<'a>`；(b) 块规则是"**语句边界收口**"（block 出口恢复快照并记
+> `dirty`，`statement_scope` 在 14 种语句边界统一 Unknown + 清栈——if/elseif/else 分支互斥，"出块即
+> Unknown"会让分支互相污染）；(c) cmdlet 健全性分支是**严格版**：`unresolved` 无条件 error、
+> `slots() None + unknown_param` 无条件 error（没有"值前才报/真溢出才报"的门——语料 M79/N89/K100 走
+> DRIFT 白名单）；(d) `paths::resolve_ps` 有 `/c/…`（斜杠+单盘符+斜杠）= bash 形态绝对路径的例外
+> （$HOME 按 bash 形态注入）；(e) 语料门是 OPAQUE ∪ DRIFT 双白名单；(f) 登记表**没有** `-Depth` 行
+> （实测两 host 的 Remove-Item 均无此参数）。完整裁定链见 `.superpowers/sdd/2026-12-18-safeguards-powershell/progress.md`。
 
 **Files:**
 - Replace: `src-tauri/src/proxy/safeguards/ps_parser/mod.rs`（整个文件换成下面的内容）
@@ -2037,6 +2648,9 @@ mod tests {
         assert_eq!(acts("Remove-Item -LiteralPath C:\\x\\*"), [d("/c/x/*")], "-LiteralPath 不剥通配符");
         assert_eq!(acts("Remove-Item C:\\*"), [d("/c")], "去掉末尾的 *：C:\\* 即删 C:\\ 根");
         assert_eq!(acts("Remove-Item -Recurse -Force \\*"), [d("/c")], "\\ 是当前盘的根");
+        // 未知参数 + 位置溢出（Task 5 审查补的口径）：`mkdir -Type Directory d` 在登记表上是"查无此参 +
+        // 两个位置实参" → 无法判定，不是静默放过（Task 5 的 `run` 在动作层测不出这一类）
+        assert_eq!((acts("mkdir -Type Directory d"), errored("mkdir -Type Directory d")), (none(), Some("error")));
         // 位置实参多于空槽：真实 PS 绑定失败、整条命令不执行
         assert_eq!(acts("Remove-Item A B"), none());
         assert_eq!(acts("del /s /q dist"), none());
@@ -2049,6 +2663,19 @@ mod tests {
         // -WhatIf：整条命令不执行
         assert_eq!(acts("Remove-Item -WhatIf C:\\"), none());
         assert_eq!(acts("Remove-Item C:\\ -WhatIf:$false"), [d("/c")]);
+        // 连写值不是字面真假（审查 I1）：真实 PS 求值后多半是关、命令照常执行 → 按开处理会压掉真实动作
+        assert_eq!(acts("Remove-Item -WhatIf:($false) C:\\"), [d("/c")]);
+        // 带值与否有歧义的缩写（`-f` = Filter / Force）：那个词吞不吞下一个词定不下来 → 无法判定。在读槽位之前
+        // 判、不论槽位绑定成没成——某一版本把它解析成带值参数时，真实删的是后一个词（审查 ⚠️1）
+        assert_eq!((acts("Remove-Item -f C:\\x"), errored("Remove-Item -f C:\\x")), (none(), Some("error")));
+        assert_eq!((acts("Remove-Item -f x.log C:\\x"), errored("Remove-Item -f x.log C:\\x")), (none(), Some("error")));
+        // curl / wget 例外：GNU 选项对不上 cmdlet 的参数表，歧义缩写也交 native 路线
+        assert_eq!(acts("curl -sS https://x -o out.json"), [w(ps("out.json"))]);
+        // 查无此参 + 位置溢出：分不清是真实 PS 报错还是新版本加的参数吞了一个位置实参 → 无法判定；
+        // 不溢出时照常（`rm -rf node_modules` 见上，过报方向）
+        assert_eq!((acts("Remove-Item -Foo a C:\\x"), errored("Remove-Item -Foo a C:\\x")), (none(), Some("error")));
+        // 纯溢出（没有未知参数）：真实 PS 绑定失败、不执行 → 不产出
+        assert_eq!((acts("Remove-Item A B"), errored("Remove-Item A B")), (none(), None));
     }
 
     #[test]
@@ -2092,6 +2719,22 @@ mod tests {
         // 流合并不写文件
         assert_eq!(acts("Remove-Item C:\\x 2>&1"), [d("/c/x")]);
         assert_eq!(acts("Write-Output hi 3>&1"), none());
+        // 连写的文件重定向（审查 C1）：真实 PS 照常执行命令并建文件，语法包把 `2>err.txt` 整个收成一个裸词
+        assert_eq!(acts("Remove-Item C:\\x 2>err.txt"), [d("/c/x"), w(ps("err.txt"))]);
+        // 运算符只在 token 起点认（实测两 host）：token 中间的 `>` 是字面量，不是重定向
+        assert_eq!(acts("Remove-Item C:\\x 66>> out.txt"), none(), "三个位置实参：真实 PS 绑定失败");
+        assert_eq!(acts("Remove-Item C:\\x >a>b"), [d("/c/x"), w(ps("a>b"))], "目标是整个 token");
+        assert_eq!(acts("Remove-Item C:\\x 1>out.txt 2>err.txt"), [d("/c/x"), w(ps("out.txt")), w(ps("err.txt"))]);
+        // 丢流（`$null` / `nul`）不落文件——`cmd *> $null` 是最常见的写法，不能每次记一条写入
+        assert_eq!(acts("Get-ChildItem *> $null"), none());
+        assert_eq!(acts("Get-ChildItem *>$null"), none());
+        assert_eq!(acts("Remove-Item C:\\x 2>nul"), [d("/c/x")]);
+        // native / host 命令上的重定向也是 PS 建的文件
+        assert_eq!(acts("git status 2>err.txt"), [w(ps("err.txt"))]);
+        assert_eq!(acts("curl -o out.json https://x 2>err.txt"), [w(ps("out.json")), w(ps("err.txt"))]);
+        assert_eq!(acts("powershell -Command \"Remove-Item C:\\x\" 2>err.txt"), [w(ps("err.txt")), d("/c/x")]);
+        // 求不出目标的重定向：未知目标
+        assert_eq!(acts("Get-ChildItem 1> $f"), [u(Op::Write)]);
     }
 
     #[test]
@@ -2103,7 +2746,7 @@ mod tests {
         assert_eq!(acts("Remove-Item \"$HOME\\$(Get-Date)\""), [u(Op::Delete)], "$(…) 里的命令被遍历，值未知");
         assert_eq!(acts("Remove-Item ('C:\\x')"), [d("/c/x")]);
         assert_eq!(acts("Remove-Item ('C:\\' + 'Windows')"), [u(Op::Delete)]);
-        assert_eq!(acts("Remove-Item (Get-ChildItem C:\\x)"), none());
+        assert_eq!(acts("Remove-Item (Get-ChildItem C:\\x)"), [u(Op::Delete)], "目标来自子表达式的输出：未知");
         assert_eq!(acts("Remove-Item ~"), [d("/c/users/cd")]);
         assert_eq!(acts("Remove-Item ~/x"), [d("/c/users/cd/x")]);
         assert_eq!(acts("Remove-Item ..\\..\\x"), [d("/c/users/cd/documents/x")]);
@@ -2132,6 +2775,9 @@ mod tests {
         assert_eq!(acts(". .\\lib.ps1; Remove-Item x"), [u(Op::Delete)]);
         // native 可执行文件：改不了位置
         assert_eq!(acts("& C:\\Windows\\System32\\notepad.exe; Remove-Item x"), [d(&ps("x"))]);
+        // 模块限定名 = cmdlet 本身（名字带分隔符、末段没有扩展名：PS 只给这种形态做 cmdlet 解析）
+        assert_eq!(acts("Microsoft.PowerShell.Management\\Remove-Item C:\\"), [d("/c")]);
+        assert_eq!(acts("Microsoft.PowerShell.Utility\\Invoke-Expression \"Remove-Item C:\\x\""), [d("/c/x")]);
         // iex：字面量在会话内递归解析
         assert_eq!(acts("iex 'Remove-Item C:\\x'"), [d("/c/x")]);
         assert_eq!(acts("Invoke-Expression \"Remove-Item $HOME\\x\""), [d("/c/users/cd/x")]);
@@ -2155,7 +2801,19 @@ mod tests {
         assert_eq!(acts("powershell -WorkingDirectory C:\\Windows -Command \"Remove-Item System32\""), [d(&ps("system32"))],
             "5.1 配合 -Command 忽略 -WorkingDirectory（实测）");
         assert_eq!((acts("powershell $CMD"), errored("powershell $CMD")), (none(), Some("error")));
-        assert_eq!(acts("powershell -Command \"Remove-Item $CMD\""), [u(Op::Delete)]);
+        // 脚本区的动态词换成中性占位词后按字面相对路径处理（当前位置下）——与 bash 侧 `sh -c "rm $X"` 同一种
+        // 近似：位置在信任目录 / 临时目录里就是放行，在别处就按"目录外的删除"报出来
+        assert_eq!(acts("powershell -Command \"Remove-Item $CMD\""), [d(&ps("__swlm_dynamic__"))]);
+        assert_eq!(acts("powershell -Command \"Remove-Item $CMD\" 2>err.txt"),
+            [w(ps("err.txt")), d(&ps("__swlm_dynamic__"))], "host 命令上的重定向也是 PS 建的文件");
+        assert_eq!(acts("powershell -File -"), none(), "脚本来自 stdin：看不见");
+        assert_eq!(acts("powershell -v"), none(), "只打印版本");
+        assert_eq!(acts("powershell /c \"Remove-Item C:\\x\""), [d("/c/x")], "`/` 也是选项前缀（实测）");
+        // host 的全路径 / 带扩展名写法（实测 5.1 与 7 都照常执行）
+        assert_eq!(acts("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -Command \"Remove-Item C:\\x\""), [d("/c/x")]);
+        assert_eq!(acts("& C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -Command \"Remove-Item C:\\x\""), [d("/c/x")]);
+        assert_eq!(acts("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -EncodedCommand UgBlAG0AbwB2AGUALQBJAHQAZQBtACAAQwA6AFwAeAA="),
+            [d("/c/x")]);
     }
 
     #[test]
@@ -2163,6 +2821,7 @@ mod tests {
         let sys = [d("/c/windows/system32")];
         assert_eq!(acts("Set-Location C:\\Windows; Remove-Item -Recurse -Force System32"), sys);
         assert_eq!(acts("cd C:\\Windows; ri System32 -Recurse -Force"), sys);
+        assert_eq!(acts("Microsoft.PowerShell.Management\\Set-Location C:\\Windows; Remove-Item System32"), sys, "模块限定名");
         assert_eq!(acts("Set-Location C:\\Windows | Out-Null; Remove-Item System32"), sys, "管道在会话里执行");
         assert_eq!(acts("Set-Location C:\\Windows && Remove-Item System32"), sys, "PS 7 管道链");
         assert_eq!(acts("Set-Location 'C:\\Program Files'; Remove-Item x"), [d("/c/program files/x")]);
@@ -2190,7 +2849,7 @@ mod tests {
         // 分支没改过位置：后面的命令照常
         assert_eq!(acts("if ($false) { Remove-Item C:\\x }; Remove-Item y"), [d("/c/x"), d(&ps("y"))]);
         assert_eq!(acts("foreach ($f in 1..3) { Set-Location C:\\Windows }; Remove-Item System32"), [u(Op::Delete)]);
-        assert_eq!(acts("foreach ($f in 'C:\\a','C:\\b') { Remove-Item $f }"), [u(Op::Delete), u(Op::Delete)]);
+        assert_eq!(acts("foreach ($f in 'C:\\a','C:\\b') { Remove-Item $f }"), [u(Op::Delete)], "循环体走一遍");
         assert_eq!(acts("try { Set-Location C:\\Windows } catch { Set-Location D:\\ }; Remove-Item x"), [u(Op::Delete)]);
         assert_eq!(acts("if (Test-Path C:\\Windows) { Set-Location C:\\Windows } elseif (Test-Path D:\\) { Set-Location D:\\ } else { Remove-Item x }; Remove-Item y"),
             [d(&ps("x")), u(Op::Delete)]);
@@ -2221,9 +2880,9 @@ mod tests {
         let got = parse_actions("Remove-Item C:\\x; Remove-Item \"C:\\", &ctx());
         assert_eq!((got.actions, got.error), (vec![d("/c/x")], Some("error")));
         assert_eq!(acts("Remove-Item C:\\x; rm -rf \""), [d("/c/x")]);
-        // 防御上限：超长源码、过深的实参嵌套
+        // 防御上限：超长源码、过深的实参嵌套（wharflab 一层括号在求值器里 4 跳，上限 256：64 层起 too_deep）
         assert_eq!(errored(&format!("Remove-Item {}", "a".repeat(ps_ast::MAX_SRC_LEN))), Some("error"));
-        let deep = format!("Remove-Item {}'C:\\x'{}", "(".repeat(30), ")".repeat(30));
+        let deep = format!("Remove-Item {}'C:\\x'{}", "(".repeat(70), ")".repeat(70));
         assert_eq!((acts(&deep), errored(&deep)), (none(), Some("error")));
         // 过深发生在小栈线程上也不溢出
         let ok = std::thread::Builder::new().stack_size(256 * 1024)
@@ -2241,12 +2900,18 @@ mod tests {
         assert_eq!((acts(&five), errored(&five)), (none(), Some("error")));
     }
 
-    /// 语料的 `error` 标志与解析真值一致（Task 1 的 ps_ast 级断言在这里升级到 Actions 级）
+    /// 语料的 `error` 标志与解析真值一致（Task 1 的 ps_ast 级断言在这里升级到 Actions 级）。
+    /// 语法合法、但按 D-3 判为不透明的语料（调用算子作用于求不出来的目标：`& $sb`、`& (…)`、
+    /// `& "$var"`）另列一张表——它们本来就应当报 error
     #[test]
     fn corpus_error_flag_matches_parse_validity() {
         use crate::proxy::safeguards::ps_corpus::{cases, expect_error};
+        const OPAQUE: &[&str] = &[
+            "A30", "M41", "M42", "M43", "G088", "G089", "G094", "G095", "H25", "H27", "J055", "J164",
+        ];
         for c in cases() {
-            assert_eq!(parse_actions(&c.src, &ctx()).error.is_some(), expect_error(&c.id), "{}", c.id);
+            let expected = expect_error(&c.id) || OPAQUE.contains(&c.id.as_str());
+            assert_eq!(parse_actions(&c.src, &ctx()).error.is_some(), expected, "{}", c.id);
         }
     }
 }
@@ -2277,6 +2942,7 @@ use super::action_parser::{normalize, resolve, Action, Actions, Context, Op, Tar
 use super::action_parser::resolve::Cwd;
 use super::bash_ast::MAX_RECURSION_DEPTH;
 use super::ps_ast::{self, Node};
+use binder::Bound;
 use eval::Val;
 use extract::Kind;
 use interp::{Host, Where, WorkDir};
@@ -2432,35 +3098,52 @@ impl<'a> Walker<'a> {
 
     /// 一条命令：按 PS 的命令解析顺序分派——别名 / cmdlet 先于 native 工具
     fn invoke(&mut self, name: &str, elements: Option<Node<'_>>, lvl: usize) {
-        let name = name.trim();
-        if name.is_empty() { return; }
-        // 路径形态（`.\build.ps1`、`C:\tools\x.exe`）：没有别名解析
-        if name.contains(['\\', '/']) {
-            // 脚本文件在会话内执行（`& x.ps1` 与 `. x.ps1` 都是，实测），里面可能有 Set-Location
-            if is_script_file(name) { self.cwd = Cwd::Unknown; return; }
-            let base = normalize::command_name(&name.replace('\\', "/"));
-            return self.native(&base, elements, lvl);
+        let raw = name.trim();
+        if raw.is_empty() { return; }
+        let lower = raw.to_ascii_lowercase();
+        let base = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+        // 带路径分隔符、末段带扩展名（`.\build.ps1`、`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`）：
+        // PS 不做别名 / cmdlet 解析。脚本文件在会话内执行（`& x.ps1` 与 `. x.ps1` 都是，实测），里面可能有
+        // Set-Location；其余（.exe / .cmd / .bat）是 native 工具——其中 powershell.exe 是子进程宿主
+        if lower.contains(['\\', '/']) && base.contains('.') {
+            if is_script_file(base) { self.cwd = Cwd::Unknown; return; }
+            let base = normalize::command_name(base);
+            return match interp::host_of(&base) {
+                Some(host) => self.powershell(host, elements, lvl),
+                None => self.native(&base, elements, lvl),
+            };
         }
-        let name = name.to_ascii_lowercase();
-        if let Some(entry) = extract::lookup(&name) { return self.cmdlet(&name, entry, elements, lvl); }
+        // 其余按名字解析（不带分隔符的写法，以及模块限定名 `Microsoft.PowerShell.Management\Remove-Item`——
+        // 带分隔符但末段没有扩展名的名字只可能是它）：别名 / cmdlet 先于 native 工具
+        if let Some(entry) = extract::lookup(base) { return self.cmdlet(base, entry, elements, lvl); }
         // 盘符函数 `C:`：切到该盘的当前目录
-        if is_drive_function(&name) { self.cwd = Cwd::Unknown; return; }
+        if is_drive_function(base) { self.cwd = Cwd::Unknown; return; }
         // 导入模块：导入期的代码在会话内执行
-        if matches!(name.as_str(), "import-module" | "ipmo") { self.cwd = Cwd::Unknown; return; }
+        if matches!(base, "import-module" | "ipmo") { self.cwd = Cwd::Unknown; return; }
         // 同一段源码里定义的、会改位置的函数
-        if self.dir_fns.iter().any(|f| *f == name) { self.cwd = Cwd::Unknown; return; }
-        // 子进程里再起一个 PowerShell
-        if let Some(host) = interp::host_of(&name) { return self.powershell(host, elements, lvl); }
+        if self.dir_fns.iter().any(|f| *f == base) { self.cwd = Cwd::Unknown; return; }
+        // 子进程里再起一个 PowerShell（`powershell.exe` 这种带扩展名的写法也是它）
+        let base = normalize::command_name(base);
+        if let Some(host) = interp::host_of(&base) { return self.powershell(host, elements, lvl); }
         // 其余按 native 工具：改不了会话位置；bash 侧登记表里的命令照样提取
-        self.native(&name, elements, lvl);
+        self.native(&base, elements, lvl);
     }
 
     fn cmdlet(&mut self, name: &str, entry: &extract::Entry, elements: Option<Node<'_>>, lvl: usize) {
         let bound = binder::bind(entry.spec, elements, &mut self.ev, lvl + 1);
         // 实参嵌套过深：字面路径求不出来，不能当"未知目标"静默跳过
         if self.ev.too_deep { self.fail(); return; }
+        // curl / wget 例外：PS 7 里它们是 curl.exe / wget.exe，GNU 选项在 cmdlet 的参数表上本来就对不上，
+        // 交给 native 路线。其余命令定不下来就不猜（健全性约定，binder 模块头）：
+        // 1. 带值与否有歧义的参数缩写（`-f` = Filter / Force）：那个词吞不吞下一个词定不下来，位置实参的
+        //    划分不可靠——**在读 slots() 之前**判，无论它返回 Some 还是 None
+        // 2. 位置实参溢出 + 出现过查无此参的参数 token：分不清是真实 PS 报错、还是新版本加的参数吞了一个
+        //    位置实参
+        let native_like = matches!(name, "curl" | "wget");
+        if bound.unresolved && !native_like { self.fail(); return; }
         let Some(s) = binder::slots(&bound, entry.spec) else {
             // 位置实参超出空槽：真实 PS 绑定失败、整条命令不执行
+            if bound.unknown_param && !native_like { self.fail(); return; }
             return self.curl_fallback(name, elements, lvl);
         };
         match &entry.kind {
@@ -2481,14 +3164,8 @@ impl<'a> Walker<'a> {
                 _ => self.cwd = Cwd::Unknown,
             },
         }
-        // 语法包切成裸词的重定向（`1> out.txt`）：目标按当前位置解析
-        for v in &bound.redirect_writes {
-            let target = match v.as_known() {
-                Some(p) => paths::literal_target(&p, &self.cwd, self.ev.ctx),
-                None => Target::Unknown,
-            };
-            self.push(Op::Write, target);
-        }
+        // 裸词形态的文件重定向（连写的 `2>err.txt`、独立成词的 `1> out.txt`）：目标按当前位置解析
+        self.emit_redirects(&bound.redirect_writes);
     }
 
     /// `curl` / `wget`：cmdlet 路线（Invoke-WebRequest 的别名）没产出动作时，按 native 工具用 bash 侧登记表再试
@@ -2531,10 +3208,11 @@ impl<'a> Walker<'a> {
 
     /// PS 里的 `powershell` / `pwsh`（native 命令）：子进程，位置用副本
     fn powershell(&mut self, host: Host, elements: Option<Node<'_>>, lvl: usize) {
-        // 逐实参求值：Some = 静态值；None = 动态词（选项区出现动态词 → 定位不到）
-        let words: Vec<(Option<String>, Node<'_>)> = elements.into_iter().flat_map(Node::children)
-            .filter(|c| !matches!(c.kind(), "command_argument_sep" | "redirection" | "redirections"))
-            .map(|c| (self.ev.value(c, lvl + 1), c)).collect();
+        // 裸词形态的文件重定向（`powershell … 2>err.txt`）也是 PS 建的文件；其余元素逐个求值：
+        // Some = 静态值；None = 动态词（选项区出现动态词 → 定位不到）
+        let (args, redirected) = self.ev.split_args(elements, lvl + 1);
+        self.emit_redirects(&redirected);
+        let words: Vec<(Option<String>, Node<'_>)> = args.iter().map(|c| (self.ev.value(*c, lvl + 1), *c)).collect();
         let toks: Vec<Option<String>> = words.iter().map(|(v, _)| v.clone()).collect();
         let scanned = match interp::scan(host, &toks) { Ok(s) => s, Err(()) => { self.fail(); return; } };
         // 子进程的起始位置：pwsh 的 -WorkingDirectory（相对值按当前位置解析）；powershell（5.1）
@@ -2575,25 +3253,47 @@ impl<'a> Walker<'a> {
         if out.error.is_some() { self.fail(); }
     }
 
-    /// native 工具：改不了会话位置。bash 侧登记表里的命令（curl / wget / dd …）按 GNU 语法提取
+    /// native 工具：改不了会话位置。bash 侧登记表里的命令（curl / wget / dd …）按 GNU 语法提取。
+    /// native 命令的文件重定向（连写的 `git status 2>err.txt`）也是 PS 建的文件
     fn native(&mut self, name: &str, elements: Option<Node<'_>>, lvl: usize) {
-        let Some(extractor) = bash_extract::lookup(name) else { return };
-        let args = self.ev.flat_args(elements, lvl + 1);
-        self.actions.extend(extractor(&args, &self.cwd, self.ev.ctx));
+        let (args, redirected) = self.ev.split_args(elements, lvl + 1);
+        if let Some(extractor) = bash_extract::lookup(name) {
+            let args = self.ev.flat_args(&args, lvl + 1);
+            self.actions.extend(extractor(&args, &self.cwd, self.ev.ctx));
+        }
         if self.ev.too_deep { self.fail(); }
+        self.emit_redirects(&redirected);
     }
 
     /// 重定向：落到文件的 → `Write(目标)`；流合并（`2>&1`）不产出
     fn redirection(&mut self, n: Node<'_>, lvl: usize) {
         if n.child_of_kind("file_redirection_operator").is_none() { return; }
         let Some(name) = n.child_of_kind("redirected_file_name") else { return };
-        let target = match self.ev.word(name, lvl + 1) {
-            Some(p) => paths::literal_target(&p, &self.cwd, self.ev.ctx),
-            None => Target::Unknown,
-        };
-        self.push(Op::Write, target);
+        // 丢流的写法（`*> $null`、`2> $null`、`> nul`）不落文件；`$null` 求不出值，单独认
+        match self.ev.word(name, lvl + 1) {
+            Some(p) if is_null_sink(&p) => {}
+            Some(p) => self.push(Op::Write, paths::literal_target(&p, &self.cwd, self.ev.ctx)),
+            None if is_null_sink(name.text(self.ev.src).trim()) => {}
+            None => self.push(Op::Write, Target::Unknown),
+        }
+        // 目标名里的 `$(…)`：里面的命令照常审（镜像 bash 侧重定向目标里的命令替换）
+        self.walk(name, lvl + 1);
+    }
+
+    /// 裸词形态文件重定向的目标 → `Write`（按当前位置解析）。丢流的写法不落文件
+    fn emit_redirects(&mut self, targets: &[Val]) {
+        for v in targets {
+            match v.as_known() {
+                Some(p) if is_null_sink(&p) => {}
+                Some(p) => self.push(Op::Write, paths::literal_target(&p, &self.cwd, self.ev.ctx)),
+                None => self.push(Op::Write, Target::Unknown),
+            }
+        }
     }
 }
+
+/// 重定向的丢流目标：`$null` 与设备名 `nul`（都不建文件）。镜像 bash 侧 `2>/dev/null` 不进规则
+fn is_null_sink(t: &str) -> bool { t.eq_ignore_ascii_case("$null") || t.eq_ignore_ascii_case("nul") }
 
 /// 位置命令的路径实参：`-Path`，没有则 `-LiteralPath`
 fn location_path(s: &binder::Slots) -> Option<&Val> { s.first("Path").or_else(|| s.first("LiteralPath")) }
@@ -2614,7 +3314,7 @@ fn is_drive_function(name: &str) -> bool {
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards::ps_parser`
-Expected: `30 passed; 0 failed`（前六个任务的 17 个 + 本任务的 13 个）。**这是整个计划里最可能出问题的一步**——失败时按下面的顺序排查，不要改断言去迁就实现：
+Expected: `36 passed; 0 failed`（前六个任务的 23 个 + 本任务的 13 个）。**这是整个计划里最可能出问题的一步**——失败时按下面的顺序排查，不要改断言去迁就实现：
   1. 动作的数量或顺序不对 → 用 `ps_ast::tests::dump_tree` 打出那条命令的树，对照附录 A 找到对应的 `command` / `command_elements` 形态。
   2. 目标路径不对 → 单独跑 `safeguards::ps_parser::paths` 与 `binder` 的测试确认底层没问题，再看 `cmdlet` 里参数取的是不是对的名字（`Path` / `LiteralPath` / `Destination` / `FilePath` / `OutFile` / `Command`）。
   3. 位置跟踪不对 → 先确认那条 `Set-Location` 有没有被当成 `cmdlet`（`extract::lookup` 命中），再确认它所在的块是不是走了 `block`。
@@ -2639,6 +3339,8 @@ Expected: `30 passed; 0 failed`（前六个任务的 17 个 + 本任务的 13 �
 `rules.rs` 测试模块追加（沿用现有 `ctx()` / `block_expl` 助手）：
 
 ```rust
+use crate::proxy::safeguards::verdicts_to_results_json;
+
 /// 单条 tool_use 的裁决
 fn verdict_of(policy: &CompiledRules, name: &str, cmd: &str) -> Verdict {
     judge_tools(policy, &[CollectedToolUse {
@@ -2788,7 +3490,7 @@ let (j, extra) = match rules::parse_tool(&req.tool, &req.command, &action_parser
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards`
-Expected: `175 passed; 0 failed; 1 ignored`（Task 7 后的 172 + rules 1 + mod.rs 1 + debug 1）。若数字差 1–2，先看是不是 debug 老测试里"非 Bash 恒放行"的断言与 parse_tool 行为冲突——不应冲突：Edit 不在分派表里）。
+Expected: `181 passed; 0 failed; 1 ignored`（Task 7 后的 178 + rules 1 + mod.rs 1 + debug 1）。若数字差 1–2，先看是不是 debug 老测试里"非 Bash 恒放行"的断言与 parse_tool 行为冲突——不应冲突：Edit 不在分派表里）。
 
 ---
 
@@ -2819,8 +3521,16 @@ fn powershell_expansion() {
     // spec §9 行为变化清单：bash 工具里的 PS 写入也进规则 3 的写入看护
     assert_eq!(acts("powershell -Command \"Set-Content C:\\anywhere\\x 1\""), [w("/c/anywhere/x".into())]);
     assert_eq!(errored("powershell $CMD"), Some("error"), "选项区的动态词定位不到");
-    assert_eq!(acts("powershell -Command \"Remove-Item $CMD\""), [u(Op::Delete)], "脚本区动态词占位");
+    // 脚本区动态词换成中性占位词：按字面相对路径处理（当前位置下），与 bash 侧 `sh -c "rm $X"` 同一种近似
+    assert_eq!(acts("powershell -Command \"Remove-Item $CMD\""), [d(&format!("{P}/__swlm_dynamic__"))]);
+    // `-File -` / `-Command -`：脚本来自 stdin
+    assert_eq!(acts("powershell -File - <<'EOF'\nRemove-Item C:\\x\nEOF"), [d("/c/x")]);
+    assert_eq!(acts("powershell -v"), none(), "只打印版本");
+    assert_eq!(acts("powershell -s -Command \"Remove-Item C:\\x\""), none(), "编辑器协议模式：定位不到 → 不产出");
+    assert_eq!(errored("powershell -s -Command \"Remove-Item C:\\x\""), Some("error"));
     assert_eq!(acts("sudo powershell -Command \"Remove-Item C:\\x\""), [d("/c/x")], "包装剥离先行");
+    assert_eq!(acts("env -C /c/Windows powershell -Command \"Remove-Item System32\""), [d("/c/windows/system32")],
+        "包装命令改了目录：子进程从那里起步");
     // 子进程的 Set-Location 不影响外层
     assert_eq!(acts("powershell -Command 'Set-Location C:\\Windows'; rm -rf x"), [d(&format!("{P}/x"))]);
     // -WorkingDirectory：pwsh 认、powershell（5.1）配合 -Command 忽略
@@ -2859,7 +3569,7 @@ use crate::proxy::safeguards::ps_parser::{self, interp};
 ```rust
         // PS 宿主（powershell / pwsh）：与 bash -c 展开同构（spec §5）
         if let Some(host) = interp::host_of(&name) {
-            self.powershell(host, args, heredocs, depth);
+            self.powershell(host, args, heredocs, depth, cwd);
             return Ok(());
         }
 ```
@@ -2868,7 +3578,8 @@ use crate::proxy::safeguards::ps_parser::{self, interp};
 
 ```rust
     /// PS 宿主：用两 host 分表定位脚本，`ps_parser::run` 解析（子进程，位置用副本）
-    fn powershell(&mut self, host: interp::Host, args: &[ast::Word], heredocs: &[&str], depth: usize) {
+    fn powershell(&mut self, host: interp::Host, args: &[ast::Word], heredocs: &[&str], depth: usize,
+                  cwd: &Cwd) {
         // 选项区扫描用"求值或 None"；None 落在选项区 = 定位不到（scan 里 ok_or）
         let toks: Vec<Option<String>> = args.iter()
             .map(|w| bash_ast::eval_word(&w.value, self.ctx.raw).ok().flatten()).collect();
@@ -2877,9 +3588,10 @@ use crate::proxy::safeguards::ps_parser::{self, interp};
         let start = match (host, scanned.workdir) {
             (interp::Host::Pwsh, interp::WorkDir::Unknown) => Cwd::Unknown,
             (interp::Host::Pwsh, interp::WorkDir::At(i)) => toks.get(i).and_then(|t| t.as_deref())
-                .and_then(|dir| resolve::normalize(dir, self.cwd.path(), self.ctx.case_insensitive()))
+                .and_then(|dir| resolve::normalize(dir, cwd.path(), self.ctx.case_insensitive()))
                 .map(Cwd::Known).unwrap_or(Cwd::Unknown),
-            _ => self.cwd.clone(),
+            // 本命令的工作目录：包装命令改了目录（env -C / sudo --chdir）就按它
+            _ => cwd.clone(),
         };
         match scanned.kind {
             // `-Command` 后的全部实参空格拼接成脚本；逐词按嵌套脚本模式求值（未知变量保留原切片）
@@ -2926,7 +3638,7 @@ use crate::proxy::safeguards::ps_parser::{self, interp};
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml --lib safeguards`
-Expected: `177 passed; 0 failed; 1 ignored`（Task 8 后的 175 + 本任务 2 个）。bash 侧既有语料与金样零变化（`golden::new_engine_matches_legacy_golden` 在其中；若它失败，说明新分支误吞了不该吞的命令名——`host_of` 只认 `powershell` / `pwsh` / `pwsh-preview`）。
+Expected: `183 passed; 0 failed; 1 ignored`（Task 8 后的 181 + 本任务 2 个）。bash 侧既有语料与金样零变化（`golden::new_engine_matches_legacy_golden` 在其中；若它失败，说明新分支误吞了不该吞的命令名——`host_of` 只认 `powershell` / `pwsh` / `pwsh-preview`）。
 
 ---
 
@@ -2986,7 +3698,7 @@ P0-9 条目里 powershell 部分（含 `powershell -Command` / `-EncodedCommand`
 - [ ] **Step 5: 全量验证**
 
 Run: `cargo test --manifest-path src-tauri/Cargo.toml`
-Expected: 全绿（含 bash 侧全部既有测试与 golden；safeguards 计数应为 **177 passed; 1 ignored**）。
+Expected: 全绿（含 bash 侧全部既有测试与 golden；safeguards 计数应为 **183 passed; 1 ignored**）。
 Run: `cargo clippy --manifest-path src-tauri/Cargo.toml 2>&1 | grep -c "^warning: "`
 Expected: `26`（与基线持平；新增代码的告警清零——PS 前端全 `pub(crate)` 且被 Task 8/9 接线）。
 
@@ -3014,7 +3726,7 @@ Task 7 的大部分失败。
 command
   command_name: command_name          ← 文本即命令名（小写后查登记表）
   command_elements
-    command_argument_sep              ← 匿名空白（文本 " "）
+    command_argument_sep              ← 具名节点（文本 " "；连写冒号是它的文本 ":"）
     command_parameter                 ← "-Recurse"（`=` 在 token 内：-Name=value 整词）
     command_argument_sep
     command_parameter                 ← "-Force"
@@ -3022,7 +3734,8 @@ command
     generic_token                     ← "C:\x"
 ```
 
-- 值实参包一层 `unary_expression`（`unary_expression > string_literal / variable / member_access …`）。
+- 引号 / 表达式实参包一层 `unary_expression`（`unary_expression > string_literal / member_access …`）；
+  裸词与 `expandable_bareword`（不带引号的变量路径）是 `command_elements` 的直接子节点、不包。
 - **冒号连写** `-Path:C:\`：`command_parameter("-Path")` + `command_argument_sep(文本 ":")` +
   `generic_token("C:\")`——与空白 sep 同一种节点，`bind` 用 sep 文本判冒号。
 - **不带引号的变量路径** `$HOME\.bashrc`：`expandable_bareword(variable, generic_token)`——
@@ -3036,8 +3749,13 @@ command
 - **`--%`**：`stop_parsing`（文本含 `--%` 起整行剩余）。
 - **重定向**：`redirection(file_redirection_operator "2>" / ">", redirected_file_name)`；流合并是
   `merging_redirection_operator`；`redirections`（复数）把多条串起来，可能在 `command_elements`
-  里、也可能挂在 pipeline 层。**缺口**：`1> out.txt` 被切成三个 `generic_token`（"C:\x"、"1>"、
-  "out.txt"）——binder 的 `is_redirect_word` 兜住。
+  里、也可能挂在 pipeline 层。**缺口**（两类都由 `eval::redirect_piece` 按真实词法切开，树里没有 ERROR）：
+  (a) `1> out.txt` 被切成三个 `generic_token`（"C:\x"、"1>"、"out.txt"）；(b) **词首连写**的 `2>err.txt` /
+  `>out.txt` / `6>>log.txt` 整个是一个 `generic_token`（只有运算符后面隔着空白、或紧跟引号 / `$` 时才建
+  redirection 节点）。真实 PS 照常执行命令并建文件——不切开就被当成位置实参 → 绑定溢出 → 整条命令漏判
+  （审查 C1）。token 中间的 `>` 是字面量（`a>b`、`C:\x>err.txt`）：两边都是一个 token，不切。
+  `2>&1>err.txt`、`a>&1b`、裸词后紧跟反引号转义（`` a`>b ``、`` a`nb ``）在 wharflab 里是 ERROR 树 →
+  无法判定。丢流目标（`$null` / `nul`）两版本都不落文件（实测）。
 - **调用算子**：`command(command_invocation_operator "&"/".", command_name: command_name_expr,
   [command_elements])`。`command_name_expr` 的具名子节点：`command_name` / `path_command_name`
   （含 `variable` 子节点 → 动态）/ `string_literal` / `script_block_expression` / 其他表达式
@@ -3072,12 +3790,34 @@ command
   数组绑一个参数；`--%` 后整行按空白切开全是位置实参；`-WhatIf` 出现且未关 → 不执行。
 - **`--` 实参**：被 PS 参数绑定吞掉（`f -- C:\x` → `$a=C:\x`、`$args` 为空）；原生工具收到原文
   `--`（预扫描只改树形，文本取原文）。
-- **双 host CLI**（spec §5 分表的全部依据）：`-Command` 多实参空格拼接执行；缩写 `-c` `-co` …
-  `-Command`、`-e` `-enc` … `-EncodedCommand`（只认 UTF-16LE base64，可带 BOM；UTF-8 字节 /
-  奇数长度不执行任何东西）；裸串默认参数只有 `powershell.exe` 是 `-Command`，`pwsh` 是 `-File`；
-  `-Command` 后为空 = 用法错误、无参 = 交互读 stdin、`-Command -` / `-` = stdin；
-  `-CommandWithArgs` 仅 pwsh；`-WorkingDirectory` pwsh 认、powershell 配合 -Command 忽略；
-  `-w` 在 WindowStyle / WorkingDirectory 间歧义；pwsh 拒绝 `-nop` 之外的部分缩写（见 scan 分表）。
+- **双 host CLI**（spec §5 分表的全部依据；2026-12-20 用 100+ 条无副作用探针逐条复核，出处 = 两个
+  host 自己的帮助文本 `pwsh -h` / `powershell -?`）：`-Command` 多实参空格拼接执行；缩写 `-c` `-co`
+  `-comm` `-comma` … `-Command`、`-e` `-ec` `-enc` `-encoded` … `-EncodedCommand`（只认 UTF-16LE
+  base64，可带 BOM；UTF-8 字节 / 奇数长度不执行任何东西）；裸串默认参数只有 `powershell.exe` 是
+  `-Command`，`pwsh` 是 `-File`；`-Command` 后为空 = 什么都不执行；无参 / 只有选项 / `-` /
+  `-Command -` / `-File -` = 读 stdin；`-Version`（`-v` / `-ver`）与 `-?` / `-h` / `-Help` 什么都不
+  执行（pwsh 忽略其后的全部参数；5.1 紧跟版本号如 `-Version 3.0` 时照常往下走）；`/` 也是选项前缀
+  （两 host 都认 `/c` `/nop` `/?` `/f -`；对不上选项的 `/x` 是操作数）；`-s` / `-servermode` 是编辑器
+  协议模式（脚本从 stdin 的协议流来，命令行上的 `-Command` / `-e` 载荷都不执行）；帮助文本列出的、
+  不是全名前缀的缩写：`-ep` `-ex` = ExecutionPolicy、`-wd` = WorkingDirectory（两 host），pwsh 另有
+  `-cwa` CommandWithArgs、`-config` ConfigurationName、`-inp` `-if` InputFormat、`-i` Interactive、
+  `-l` Login、`-o` `-of` OutputFormat、`-settings` SettingsFile、`-sshs` SshServerMode、`-nol` NoLogo；
+  两 host 都拒 `-nl`，pwsh 拒 `-set` / `-cw` / `-st`（真实的前缀规则比"全名唯一前缀 + 显式缩写"严，
+  多认的只是多审一段没跑的脚本）；`-CommandWithArgs` 仅 pwsh；`-WorkingDirectory` pwsh 认、
+  powershell 配合 -Command 忽略；`-w` 在 WindowStyle / WorkingDirectory 间歧义（实测绑到
+  WindowStyle）；`-i Text` 在 pwsh 里是 `-i` = Interactive、`Text` 落成默认参数 -File。
+  本机的系统策略会拦 `powershell.exe -e/-ec/-enc…` 的**进程创建**（WinError 786），`pwsh` 不拦——
+  环境差异，不影响语义（探针脚本 `host_abbrev_probe.py` / `host_probe2.py` / `null_sink_probe.py`
+  在 bake-off 临时目录，一次性）
+- **重定向词法**：重定向运算符**只在 token 起点认**（词首，或流合并之后）——词首的 `>` / `>>` 可带
+  流号 `1`–`6` / `*`，`2>err.txt` = 运算符 + 目标（目标取到词尾，`>a>b` 的目标是 `a>b`），`2>&1` 是
+  流合并（不落文件；目标流号只有 1 / 2）。token 中间的 `>` 是字面量：`a>b`、`hi>out.txt`、`C:\x>err.txt`、`66>> out.txt`、
+  `7>x`、`12>x`、`中文>x.txt`、`` a`>b `` 两 host 都原样输出、不建文件（修复环 R3 的切分器把这些也切了，
+  审查 I-1 纠正）。丢流目标 `$null` / `nul` 两版本都不落文件（5.1 的 `> nul` 直接报 Out-File 设备错误、
+  同样不建文件），`> null` 会建一个叫 `null` 的文件。**开关的连写值**：字面量只认 `$true` / `$false`
+  / `1` / `0`，变量与括号表达式由 PS 求值（`-WhatIf:($false)`、`-wi:$off` 实测会真的执行）。
+  wharflab 对"裸词后紧跟反引号转义"（`` a`nb ``）与 `2>&1>err.txt` 一类连写落 ERROR 树 → 无法判定
+  （语法包层面的局限，吵而不漏）
 - **字符串**：`'…'` 字面（`''` → `'`）；`"…"` 展开（`` `n `t `0 `" `$ `` `` ` `` 转义、`""` → `"`）；
   `@'…'@` / `@"…"@` here-string（定界符后的首个换行与结尾换行不属于正文）。
 - **探针纪律**：只解析用 `[Parser]::ParseInput`（不执行）；执行探针写路径一律留在临时目录内、

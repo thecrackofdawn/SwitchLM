@@ -36,6 +36,13 @@ async-trait = "0.1"
 regex = "1"
 # 内置 Bash 命令决策器的 POSIX/Bash AST 与词解析器（纯 Rust，无 C 工具链依赖）。
 brush-parser = "0.5"
+# 内置决策器的 PowerShell 语法前端：tree-sitter 运行时 + wharflab 语法（生成的 C 源码由 cc 编译）。
+# 版本 pin 死：升级走显式变更 + 语料回归（docs/superpowers/specs/2026-12-17-safeguards-powershell-design.md §2）。
+# 只装这一份 PowerShell 语法：其他 PS 语法 crate 的 C 符号与之同名，同链会合并（Global Constraints 的链接陷阱）。
+tree-sitter = "=0.26.13"
+tree-sitter-pwsh = "=0.38.1"
+# powershell -EncodedCommand 的 base64 解码（Cargo.lock 里已有的间接依赖，不新增版本）
+base64 = "0.22"
 chrono = "0.4"
 sha2 = "0.10"
 hmac = "0.12"
