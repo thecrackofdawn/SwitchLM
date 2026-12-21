@@ -1,5 +1,10 @@
 # 内置决策器 PowerShell 支持（`ps_parser`，动作与规则层共用）
 
+> **2026-12-21（晚）更新**：整条命令解析失败不再产生 `Unavailable`（**放通**）——下文所有"解析失败
+> → Unavailable / 无法判定"的表述以此为准（见 `2026-12-15` spec §6 的 2026-12-21 注）：语法包缺口
+> （§2.2 表）、D-3 动态调用目标、参数漂移守卫等触发 `Actions.error` 的形态现在一律放通；`error` 仍记在
+> `Actions` 上，调试服务照常显示。
+
 - 日期：2026-12-17（2026-12-18 按 bake-off 与实测修订，修订点见各节「实测」标注与 §14）
 - 状态：设计定稿；实施计划 `docs/superpowers/plans/2026-12-18-safeguards-powershell.md`
 - 上游 spec：
@@ -331,8 +336,8 @@ bash 侧（`powershell -Command …`）与 PS 侧（脚本里再调 `powershell`
 | `Set-Content`（`sc`）、`Add-Content`（`ac`） | `Path` `Value` | `Path` / `LiteralPath` 的每个值 → `Write` |
 | `Clear-Content`（`clc`） | `Path` | 同上 |
 | `Out-File` | `FilePath` `Encoding` | `FilePath` / `LiteralPath` → `Write` |
-| `New-Item`（`ni`；`-Type` / `-Target` 是 `ItemType` / `Value` 的别名） | `Path` | `Path` → `Write`；`-Path 目录 -Name 叶` → `Write(目录\叶)` |
-| `mkdir`、`md`（函数，带自己的 param 块：没有 `ItemType`，独立条目） | `Path` | 同上 |
+| `New-Item`（`ni`；`-Type` / `-Target` 是 `ItemType` / `Value` 的别名） | `Path` | `Path` → `Write`；`-Path 目录 -Name 叶` → `Write(目录\叶)`。2026-12-21 起：`-ItemType` 指明目录（含无歧义的枚举名前缀，实测真实 PS 接受 `Dir` / `d`）时动词是 `Mkdir` |
+| `mkdir`、`md`（函数，带自己的 param 块：没有 `ItemType`，独立条目） | `Path` | 同上；动词一律 `Mkdir`（2026-12-21 起） |
 | `Tee-Object`（`tee`） | `FilePath` | `FilePath` / `LiteralPath` → `Write` |
 | `Invoke-WebRequest`（`iwr` `curl` `wget`）、`Invoke-RestMethod`（`irm`） | — | `OutFile` → `Write`（D-5） |
 | `Set-Location`（`sl` `cd` `chdir`） | `Path` | 不产出，更新位置（§4.1） |
@@ -387,6 +392,9 @@ host 三条路径共用这一刀。不切开的话词首连写的重定向会被
 | tool `PowerShell` + `Remove-Item A B` | NotFlagged | NotFlagged（真实 PS 绑定失败、不执行） |
 
 台账 P0-9 中 powershell 的条目随之解决；`cmd /c` 条目保留开放。
+
+> 2026-12-21 起规则 3 默认拦截：上表两处 `Observe`（`outside_trusted_write`）现在是 wire 上的
+> `flagged`（带理由）；只有把该规则设回 `log` 时才是 `Observe`。
 
 ## 10. 测试
 

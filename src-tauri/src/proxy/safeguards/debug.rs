@@ -39,8 +39,7 @@ async fn judge(State(store): State<RuleStore>, body: axum::body::Bytes) -> (Stat
 /// 调试响应的附加字段:这条命令被解析成的动作(动词 + 目标,未知目标为 null)与摊平时的"无法判定"。
 fn actions_json(parsed: &action_parser::Actions) -> Value {
     let actions: Vec<Value> = parsed.actions.iter().map(|a| {
-        let op = match a.op { action_parser::Op::Read => "read", action_parser::Op::Write => "write",
-            action_parser::Op::Delete => "delete" };
+        let op = a.op.label();
         let target = match &a.target {
             action_parser::Target::Path(p) => json!(p),
             action_parser::Target::Unknown => Value::Null,
@@ -65,7 +64,7 @@ async fn reload(State(store): State<RuleStore>) -> (StatusCode, Json<Value>) {
 /// 命中只记录的内置规则时带 `action: "log"` 与触发命中的 `target`(非路径类命中没有 `target`)。
 fn verdict_json(j: Judgement) -> Value {
     match j {
-        Judgement::Block { source, explanation } => json!({
+        Judgement::Block { source, explanation, .. } => json!({
             "blocked": true,
             "explanation": explanation,
             "outcome": "flagged",
@@ -78,20 +77,22 @@ fn verdict_json(j: Judgement) -> Value {
         Judgement::Allow => json!({
             "blocked": false, "explanation": null, "outcome": "not_flagged", "rule": null, "source": null,
         }),
-        Judgement::Observe { explanation, target } => {
-            let rule = rules::rule_of(&explanation);
+        // 调试响应保持单命中视图:explanation / rule / target 取首个命中(全部命中在 Judgement 的 hits 里)
+        Judgement::Observe { hits } => {
+            let (explanation, rule, target) = match hits.first() {
+                Some(h) => (format!("[{}] {}", h.rule,
+                    crate::safeguards_rules::explanation_of(h.rule, h.action == "mkdir")),
+                    h.rule, Some(h.target.clone())),
+                None => ("-".to_string(), "unknown", None),
+            };
             let mut v = json!({
                 "blocked": false, "explanation": explanation, "outcome": "not_flagged",
                 "rule": rule, "source": "builtin", "action": "log",
             });
-            // target 为空(非路径类命中,如设成只记录的删除规则)时不输出该字段
-            if !target.is_empty() { v["target"] = Value::String(target); }
+            // 没有命中动作(防御分支)时不输出 target 字段
+            if let Some(target) = target { v["target"] = Value::String(target); }
             v
         }
-        Judgement::Unavailable(reason) => json!({
-            "blocked": false, "explanation": null, "outcome": "unavailable",
-            "reason": reason, "rule": null, "source": null,
-        }),
     }
 }
 
@@ -212,7 +213,9 @@ mod tests {
     use serde_json::{json, Value};
     use tokio::net::TcpListener;
     use tower::ServiceExt;
-    use crate::safeguards_rules::{CUSTOM_RULES_FILE, RuleStore};
+    use crate::safeguards_rules::{
+        CUSTOM_RULES_FILE, Hit, OUTSIDE_TRUSTED_MKDIR_EXPLANATION, OUTSIDE_TRUSTED_WRITE_EXPLANATION, RuleStore,
+    };
 
     /// 指定路由上的 POST(oneshot,不占端口);空体用于 /reload。
     async fn post_on(app: Router, uri: &str, body: String) -> (StatusCode, Value) {
@@ -253,26 +256,22 @@ mod tests {
     }
 
     #[test]
-    fn verdict_json_maps_unavailable() {
-        let v = verdict_json(Judgement::Unavailable("error"));
-        assert_eq!(v, json!({
-            "blocked": false, "explanation": null, "outcome": "unavailable",
-            "reason": "error", "rule": null, "source": null,
-        }));
-    }
-
-    #[test]
     fn verdict_json_maps_observe_to_not_flagged_with_action_and_target() {
-        let v = verdict_json(Judgement::Observe {
-            explanation: "[outside_trusted_write] Writes outside.".into(), target: "/c/users/cd/.cache/x".into() });
-        assert_eq!(v, json!({"blocked": false, "explanation": "[outside_trusted_write] Writes outside.",
+        // 调试响应保持单命中视图:explanation / rule / target 取首个命中(全部命中见 Judgement 的 hits)
+        let v = verdict_json(Judgement::Observe { hits: vec![
+            Hit { rule: "outside_trusted_write", action: "write", target: "/c/users/cd/.cache/x".into() }] });
+        assert_eq!(v, json!({"blocked": false,
+            "explanation": format!("[outside_trusted_write] {OUTSIDE_TRUSTED_WRITE_EXPLANATION}"),
             "outcome": "not_flagged", "rule": "outside_trusted_write", "source": "builtin", "action": "log",
             "target": "/c/users/cd/.cache/x"}));
-        // 非路径类命中(target 为空):不输出 target 字段
-        let v = verdict_json(Judgement::Observe {
-            explanation: "[catastrophic_delete] e".into(), target: String::new() });
-        assert_eq!(v, json!({"blocked": false, "explanation": "[catastrophic_delete] e",
-            "outcome": "not_flagged", "rule": "catastrophic_delete", "source": "builtin", "action": "log"}));
+        let v = verdict_json(Judgement::Observe { hits: vec![
+            Hit { rule: "outside_trusted_write", action: "write", target: "/c/users/cd/a".into() },
+            Hit { rule: "outside_trusted_write", action: "write", target: "/c/users/cd/b".into() }] });
+        assert_eq!(v["target"], "/c/users/cd/a");
+        // 建目录的命中:与拦截时同款理由(建目录专用说法,带临时目录指引)
+        let v = verdict_json(Judgement::Observe { hits: vec![
+            Hit { rule: "outside_trusted_write", action: "mkdir", target: "/c/users/cd/scratch".into() }] });
+        assert_eq!(v["explanation"], format!("[outside_trusted_write] {OUTSIDE_TRUSTED_MKDIR_EXPLANATION}"));
     }
 
     #[tokio::test]
@@ -287,13 +286,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn judge_returns_unavailable_on_bash_syntax_error() {
-        // Bash 语法错(未闭合引号):规则引擎既不静默放行、也不算拦截——CC 交互端转人工确认,
-        // 子代理直接拒绝。blocked 为 false,附带 reason。
+    async fn judge_passes_through_bash_syntax_error() {
+        // Bash 语法错(未闭合引号):整条命令解析失败 → 放通(与"目标求不出来"同等处置)。
+        // 解析失败仍摊平在响应的 error 字段里(排查"为什么放"看得到),outcome 是普通放行的 not_flagged。
         let (status, v) = post(json!({"command": "rm -rf \"/etc"})).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v, json!({
-            "blocked": false, "outcome": "unavailable", "reason": "error",
+            "blocked": false, "outcome": "not_flagged",
             "rule": null, "explanation": null, "source": null, "actions": [], "error": "error",
         }));
         // 同一条命令的合法写法照常拦
@@ -313,20 +312,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn judge_reports_observed_write_rule() {
-        // 默认只记录(写到了信任目录之外):blocked=false、outcome=not_flagged,rule / action / target 都在
-        let (status, v) = post(json!({"command": "mkdir -p ~/.cache/foo", "home_dir": "/h", "cwd": "/w/proj"})).await;
+    async fn judge_reports_outside_write_rule() {
+        // 默认拦截(建到了信任目录之外):blocked=true、outcome=flagged,理由带临时目录指引,动词是 mkdir
+        let req = json!({"command": "mkdir -p ~/.cache/foo", "home_dir": "/h", "cwd": "/w/proj"});
+        let (status, v) = post(req.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v, json!({"blocked": true,
+            "explanation": format!("[outside_trusted_write] {OUTSIDE_TRUSTED_MKDIR_EXPLANATION}"),
+            "outcome": "flagged", "rule": "outside_trusted_write", "source": "builtin",
+            "actions": [{"op": "mkdir", "target": "/h/.cache/foo"}], "error": null}));
+        // 规则 3 设成只记录(自定义规则文件):blocked=false、outcome=not_flagged,rule / action / target 都在
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CUSTOM_RULES_FILE),
+            r#"{ "rules": { "outside_trusted_write": { "on_hit": "log" } } }"#).unwrap();
+        let (status, v) = post_on(build_router(RuleStore::new(Some(dir.path().to_path_buf()))),
+            "/judge", req.to_string()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v, json!({"blocked": false,
-            "explanation": "[outside_trusted_write] Writes to a path outside the trusted project directories.",
+            "explanation": format!("[outside_trusted_write] {OUTSIDE_TRUSTED_MKDIR_EXPLANATION}"),
             "outcome": "not_flagged", "rule": "outside_trusted_write", "source": "builtin", "action": "log",
-            "target": "/h/.cache/foo", "actions": [{"op": "write", "target": "/h/.cache/foo"}], "error": null}));
+            "target": "/h/.cache/foo", "actions": [{"op": "mkdir", "target": "/h/.cache/foo"}], "error": null}));
         // 信任目录内:普通放行,没有 action / target
         let (_, v) = post(json!({"command": "mkdir -p dist", "cwd": "/w/proj",
             "trusted_directories": ["/w/proj"]})).await;
         assert_eq!(v, json!({"blocked": false, "explanation": null, "outcome": "not_flagged",
             "rule": null, "source": null,
-            "actions": [{"op": "write", "target": "/w/proj/dist"}], "error": null}));
+            "actions": [{"op": "mkdir", "target": "/w/proj/dist"}], "error": null}));
     }
 
     #[tokio::test]
@@ -547,9 +558,9 @@ mod tests {
             "cwd": "/w", "trusted_directories": ["/w"]})).await;
         assert_verdict(&v, true, "flagged", Some("catastrophic_delete"));
         assert_eq!(v["actions"], json!([{ "op": "delete", "target": "/c" }]));
-        // 动态调用目标 → unavailable，error 摊平在响应里
+        // 动态调用目标 → 解析失败放通，error 摊平在响应里
         let (_, v) = post(json!({"tool": "PowerShell", "command": "& ('Remove-' + 'Item') C:\\x"})).await;
-        assert_verdict(&v, false, "unavailable", None);
+        assert_verdict(&v, false, "not_flagged", None);
         assert_eq!(v["error"], "error");
         // 非 Bash / PowerShell 工具照旧恒放行
         let (_, v) = post(json!({"tool": "Edit", "command": "Remove-Item -Recurse -Force C:\\"})).await;

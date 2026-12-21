@@ -446,6 +446,7 @@ mod tests {
     fn errored(cmd: &str) -> Option<&'static str> { parse_actions(cmd, &ctx()).error }
     fn a(op: Op, target: Target) -> Action { Action { op, target } }
     fn w(p: String) -> Action { a(Op::Write, Target::Path(p)) }
+    fn mk(p: String) -> Action { a(Op::Mkdir, Target::Path(p)) }
     fn d(p: &str) -> Action { a(Op::Delete, Target::Path(p.to_string())) }
     fn r(p: String) -> Action { a(Op::Read, Target::Path(p)) }
     fn u(op: Op) -> Action { a(op, Target::Unknown) }
@@ -513,8 +514,8 @@ mod tests {
         assert_eq!(acts("Add-Content $HOME\\.bashrc x"), [w("/c/users/cd/.bashrc".into())], "$HOME 展开");
         assert_eq!(acts("Clear-Content -LiteralPath C:\\x"), [w("/c/x".into())]);
         assert_eq!(acts("Get-ChildItem | Out-File out.txt"), [w(ps("out.txt"))]);
-        assert_eq!(acts("New-Item -ItemType Directory d"), [w(ps("d"))]);
-        assert_eq!(acts("mkdir d"), [w(ps("d"))], "mkdir 是包了一层 New-Item 的函数");
+        assert_eq!(acts("New-Item -ItemType Directory d"), [mk(ps("d"))]);
+        assert_eq!(acts("mkdir d"), [mk(ps("d"))], "mkdir 是包了一层 New-Item 的函数");
         assert_eq!(acts("New-Item -Path C:\\a -Name b"), [w("/c/a/b".into())]);
         assert_eq!(acts("ni C:\\x"), [w("/c/x".into())]);
         assert_eq!(acts("gci | tee out.txt"), [w(ps("out.txt"))]);
@@ -575,7 +576,7 @@ mod tests {
         assert_eq!(acts("Remove-Item C:/Users/x"), [d("/c/users/x")]);
         assert_eq!(acts("Remove-Item \\\\server\\share\\x"), [d("/server/share/x")]);
         assert_eq!(acts("Remove-Item -Recurse -Force --% C:\\x"), [d("/c/x")], "--% 之后是字面实参");
-        // 裸词内反引号转义空格（`` ` `` + 空格）是语法包缺口（语料 L23）：Unavailable
+        // 裸词内反引号转义空格（`` ` `` + 空格）是语法包缺口（语料 L23）：解析失败（规则层放通）
         assert_eq!(errored("Remove-Item C:\\Program` Files\\x"), Some("error"));
         // `-Name=value` 不是参数语法：位置实参溢出，真实 PS 也不执行
         assert_eq!(acts("Remove-Item -Recurse=$true -Force C:\\x"), none());

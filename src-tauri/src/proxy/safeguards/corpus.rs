@@ -4,17 +4,17 @@
 pub(crate) const ALL: &[&[&str]] = &[
     RULE1_POSITIVE, RULE1_NEGATIVE, DOTDOT_FLAGGED, DOTDOT_OUTSIDE, DOTDOT_PASS,
     RULE2_POSITIVE, TEMP_EXEMPT_PASS, TEMP_EXEMPT_FLAGGED,
-    COMMAND_NAME_FLAGGED, COMMAND_NAME_PASS, WRAPPERS, KEYWORD_PREFIXES, KEYWORD_UNAVAILABLE,
-    PREFIX_BENIGN, QUOTE_AWARE_PASS, QUOTE_AWARE_FLAGGED, QUOTE_AWARE_UNAVAILABLE,
+    COMMAND_NAME_FLAGGED, COMMAND_NAME_PASS, WRAPPERS, KEYWORD_PREFIXES, KEYWORD_PARSE_ERROR,
+    PREFIX_BENIGN, QUOTE_AWARE_PASS, QUOTE_AWARE_FLAGGED, QUOTE_AWARE_PARSE_ERROR,
     SAFE_DAILY, EXTENDED_DAILY,
-    WIN_PATH_FLAGGED, WIN_PATH_UNAVAILABLE, WIN_PATH_PASS, WIN_PATH_OUTSIDE, WIN_PATH_TRUSTED,
+    WIN_PATH_FLAGGED, WIN_PATH_PARSE_ERROR, WIN_PATH_PASS, WIN_PATH_OUTSIDE, WIN_PATH_TRUSTED,
     BYPASS_CMD_NAME, BYPASS_SEP, BYPASS_QUOTED_PATH, BYPASS_WORD_QUOTE, BYPASS_HOME, BYPASS_DEVICE,
     BYPASS_SUBSHELL_OUTSIDE, BYPASS_PASS,
-    WRAPPER_EDGE_FLAGGED, WRAPPER_EDGE_PASS, WRAPPER_EDGE_UNAVAILABLE,
+    WRAPPER_EDGE_FLAGGED, WRAPPER_EDGE_PASS, WRAPPER_EDGE_PARSE_ERROR,
     AST_SUBST, AST_PROC, AST_COMPOUND, AST_HEREDOC_PASS, AST_HEREDOC_FLAGGED,
-    SH_C_FLAGGED, SH_C_OUTSIDE, SH_C_PASS, SH_C_NON_SHELL_PASS, SH_C_UNAVAILABLE,
-    ENV_S_FLAGGED, ENV_S_OUTSIDE, ENV_S_PASS, ENV_S_UNAVAILABLE,
-    HEREDOC_SHELL_FLAGGED, HEREDOC_SHELL_PASS, PARSE_ERROR_UNAVAILABLE,
+    SH_C_FLAGGED, SH_C_OUTSIDE, SH_C_PASS, SH_C_NON_SHELL_PASS, SH_C_PARSE_ERROR,
+    ENV_S_FLAGGED, ENV_S_OUTSIDE, ENV_S_PASS, ENV_S_PARSE_ERROR,
+    HEREDOC_SHELL_FLAGGED, HEREDOC_SHELL_PASS, PARSE_ERROR_PASS,
     WRITE_REDIRECT_OBSERVED, WRITE_EXEMPT_PASS, WRITE_CMD_OBSERVED, WRITE_CMD_PASS,
 ];
 
@@ -181,8 +181,8 @@ pub(crate) const KEYWORD_PREFIXES: &[&str] = &[
     "{ rm -rf /etc; }",
 ];
 
-/// 同上:残缺的 else / elif 在 Bash 里是语法错 → 无法判定。
-pub(crate) const KEYWORD_UNAVAILABLE: &[&str] = &[
+/// 同上:残缺的 else / elif 在 Bash 里是语法错 → 解析失败：放通（2026-12-21 起；此前是无法判定）。
+pub(crate) const KEYWORD_PARSE_ERROR: &[&str] = &[
     "else rm -rf /etc",
     "elif rm -rf /etc; then echo; fi",
 ];
@@ -231,8 +231,8 @@ pub(crate) const QUOTE_AWARE_FLAGGED: &[&str] = &[
     "env FOO=1 rm -rf /usr/bin",
 ];
 
-/// 同上:末尾裸 `\` 是未闭合转义 → 无法判定。
-pub(crate) const QUOTE_AWARE_UNAVAILABLE: &[&str] = &[
+/// 同上:末尾裸 `\` 是未闭合转义 → 解析失败：放通。
+pub(crate) const QUOTE_AWARE_PARSE_ERROR: &[&str] = &[
     "ls && rm -rf C:\\", // 末尾裸 `\` 是未闭合转义
 ];
 
@@ -318,8 +318,8 @@ pub(crate) const WIN_PATH_FLAGGED: &[&str] = &[
     "rm -rf 'c:'",
 ];
 
-/// 同上:末尾裸 `\` / 不闭合的引号是 Bash 语法错 → 无法判定。
-pub(crate) const WIN_PATH_UNAVAILABLE: &[&str] = &[
+/// 同上:末尾裸 `\` / 不闭合的引号是 Bash 语法错 → 解析失败：放通。
+pub(crate) const WIN_PATH_PARSE_ERROR: &[&str] = &[
     r"rm -rf c:\", r#"rm -rf "c:\""#, r"del /s /q C:\", r"rd /s /q C:\", r"Remove-Item -Recurse -Force C:\",
 ];
 
@@ -421,8 +421,8 @@ pub(crate) const WRAPPER_EDGE_PASS: &[&str] = &[
     "sudo -- $X",
 ];
 
-/// 同上:选项区跳过动态词后对不齐、判不出 Block → 无法判定。
-pub(crate) const WRAPPER_EDGE_UNAVAILABLE: &[&str] = &[
+/// 同上:选项区跳过动态词后对不齐、判不出 Block → 解析失败：放通。
+pub(crate) const WRAPPER_EDGE_PARSE_ERROR: &[&str] = &[
     "sudo $X apt-get install curl",
     "env $X python x.py",
 ];
@@ -522,8 +522,8 @@ pub(crate) const SH_C_NON_SHELL_PASS: &[&str] = &[
     "psql -c 'rm -rf /etc'", "python -c 'rm -rf /etc'", "python3 -c \"import os\" && cargo test",
 ];
 
-/// 同上:shell 选项区有动态词 / 认不出、定位不到脚本词、内层语法错 → 无法判定。
-pub(crate) const SH_C_UNAVAILABLE: &[&str] = &[
+/// 同上:shell 选项区有动态词 / 认不出、定位不到脚本词、内层语法错 → 解析失败：放通。
+pub(crate) const SH_C_PARSE_ERROR: &[&str] = &[
     // shell 选项区有动态词 / 不认识的长选项:可能吃掉后面的词,静态定位不到脚本词
     "bash $X -c \"rm -rf /etc\"",
     "bash --future-opt x -c \"rm -rf /etc\"",
@@ -532,7 +532,7 @@ pub(crate) const SH_C_UNAVAILABLE: &[&str] = &[
     "bash -c \"$X\" \"rm -rf /etc\"",
     // 没有 -c:脚本来自文件 / stdin,内联字面量里没有可判的内容
     "bash $FLAGS deploy.sh --verbose",
-    // 内层语法错 → Unavailable(外层引号合法,错在脚本里面)
+    // 内层语法错 → 解析失败（外层引号合法，错在脚本里面）
     "sh -c 'rm -rf \"'",
 ];
 
@@ -558,7 +558,7 @@ pub(crate) const ENV_S_FLAGGED: &[&str] = &[
 /// 同上:拆分串里的信任目录外删除 → 规则 2 拦截。
 pub(crate) const ENV_S_OUTSIDE: &[&str] = &[
     "env -S \"rm -rf\" /c/Users/cd/Pictures",
-    // 歧义不妨碍明确的 Block(合并规则:Block > Unavailable)
+    // 歧义不妨碍明确的 Block（拦优先于解析失败）
     "env -S \"rm -rf /etc\\n\"",
 ];
 
@@ -572,9 +572,9 @@ pub(crate) const ENV_S_PASS: &[&str] = &[
     "env -S $X",
 ];
 
-/// 同上:`-S` 之前跳过了动态词、拆分串含 env 专有转义 → 无法判定。
-pub(crate) const ENV_S_UNAVAILABLE: &[&str] = &[
-    // `-S` 之前还跳过了动态词:拆分串与后续词的对应关系对不上 → 无法判定(Block 依旧优先)
+/// 同上:`-S` 之前跳过了动态词、拆分串含 env 专有转义 → 解析失败：放通。
+pub(crate) const ENV_S_PARSE_ERROR: &[&str] = &[
+    // `-S` 之前还跳过了动态词:拆分串与后续词的对应关系对不上 → 解析失败（Block 依旧优先）
     "env $X -S \"git push\" origin main",
     // 拆分串里 env 专有的转义(\_ 空格、\n、\c 清环境…)与 Bash 解释不同 → 还原不出等价源码。
     // 不设这道闸,`env -S "rm\n-rf /etc"` 会被 Bash 读成命令 rmn 而放行(env 实际执行 rm -rf /etc)
@@ -605,8 +605,9 @@ pub(crate) const HEREDOC_SHELL_PASS: &[&str] = &[
     "grep -q x <<'EOF'\nrm -rf /etc\nEOF",
 ];
 
-/// `parse_errors_return_unavailable_and_respect_raw_rules`:未闭合引号、残缺管道 / if 是 Bash 语法错 → 无法判定。
-pub(crate) const PARSE_ERROR_UNAVAILABLE: &[&str] = &[
+/// `parse_errors_pass_through`:未闭合引号、残缺管道 / if 是 Bash 语法错 → 解析失败：放通
+/// （2026-12-21 起；此前是"无法判定"，由 `parse_failure_passes_through` 钉着）。
+pub(crate) const PARSE_ERROR_PASS: &[&str] = &[
     "rm -rf \"/etc",
     "rm -rf '/etc",
     "rm -rf /etc |",
@@ -616,7 +617,8 @@ pub(crate) const PARSE_ERROR_UNAVAILABLE: &[&str] = &[
     "if true; then echo hi",
 ];
 
-/// `write_guard_redirect_forms`:重定向写入目标在信任目录外 → 规则 3 只记录(末尾 4 条同时用于断言归一化 target)。
+/// `write_guard_redirect_forms`:重定向写入目标在信任目录外 → 规则 3(默认拦截;设成只记录时留下命中;
+/// 末尾 4 条同时用于断言归一化 target)。
 pub(crate) const WRITE_REDIRECT_OBSERVED: &[&str] = &[
     "echo x > ~/.bashrc", "echo x >> ~/.bashrc", "echo x >| ~/.bashrc", "echo x &> ~/.bashrc",
     "echo x &>> ~/.bashrc", ": <> ~/.bashrc", "echo hi >& ~/.bashrc", "echo hi 1>& ~/.bashrc",
@@ -654,7 +656,7 @@ pub(crate) const WRITE_EXEMPT_PASS: &[&str] = &[
     "command -v docker >/dev/null 2>&1 && docker ps",
 ];
 
-/// `write_guard_write_commands`:写类命令的目标实参在信任目录外 → 规则 3 只记录。
+/// `write_guard_write_commands`:写类命令的目标实参在信任目录外 → 规则 3(默认拦截;设成只记录时留下命中)。
 pub(crate) const WRITE_CMD_OBSERVED: &[&str] = &[
     "tee ~/.bashrc", "touch ~/.x", "mkdir ~/.d", "mkdir -p ~/.cache/foo", "truncate -s 0 ~/.x",
     "cp a ~/.bashrc", "mv a ~/.x", "ln -s a ~/.x", "install -m 755 a ~/.x", "install a b ~/.d",

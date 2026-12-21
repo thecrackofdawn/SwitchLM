@@ -164,7 +164,7 @@ static CONTENT_W: Entry = Entry { spec: &CONTENT, kind: Kind::Extract(content) }
 static CLEAR: Entry = Entry { spec: &CLEAR_CONTENT, kind: Kind::Extract(content) };
 static OUT: Entry = Entry { spec: &OUT_FILE, kind: Kind::Extract(out_file) };
 static NEW: Entry = Entry { spec: &NEW_ITEM, kind: Kind::Extract(new_item) };
-static MK: Entry = Entry { spec: &MKDIR, kind: Kind::Extract(new_item) };
+static MK: Entry = Entry { spec: &MKDIR, kind: Kind::Extract(mkdir_item) };
 static TEE: Entry = Entry { spec: &TEE_OBJECT, kind: Kind::Extract(tee_object) };
 static WEB: Entry = Entry { spec: &WEB_REQUEST, kind: Kind::Extract(web_request) };
 static SET_LOCATION: Entry = Entry { spec: &LOCATION, kind: Kind::SetLocation };
@@ -236,15 +236,31 @@ fn out_file(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> { wri
 fn tee_object(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> { writes(b, s, cwd, ctx, &["FilePath", "LiteralPath"]) }
 fn web_request(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> { writes(b, s, cwd, ctx, &["OutFile"]) }
 
-/// `New-Item`：`-Path` 的每个值 → `Write`；带 `-Name 叶` 时目标是 `目录\叶`。
+/// `New-Item`：`-Path` 的每个值 → `Write`（`-ItemType` 指明目录时 → `Mkdir`）；带 `-Name 叶` 时目标是 `目录\叶`。
 /// `-Name` 的值带根（盘符 / 根目录开头）时真实落点不确定：目标未知，不把它拼进目录
 fn new_item(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> {
+    new_item_as(b, s, cwd, ctx, directory_item_type(s))
+}
+
+/// PS 的 `mkdir` / `md` 是包装 `New-Item -ItemType Directory` 的函数：目标一律是被创建的目录
+fn mkdir_item(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context) -> Vec<Action> {
+    new_item_as(b, s, cwd, ctx, true)
+}
+
+/// `-ItemType` 的值是否指明目录：真实 PS 接受无歧义的枚举名前缀（实测 `-ItemType Dir` / `d` 都建出目录）
+fn directory_item_type(s: &Slots) -> bool {
+    s.first("ItemType").and_then(Val::as_known)
+        .is_some_and(|t| !t.is_empty() && "directory".starts_with(&t.to_ascii_lowercase()))
+}
+
+fn new_item_as(b: &Bound, s: &Slots, cwd: &Cwd, ctx: &Context, dir: bool) -> Vec<Action> {
     if b.what_if { return Vec::new(); }
     // `-Name` 是标量：逗号列表真实 PS 绑定报错、整条不执行（实测两 host）→ 无动作（终审 I-1）
     if s.get("Name").len() > 1 { return Vec::new(); }
+    let op = if dir { Op::Mkdir } else { Op::Write };
     s.get("Path").iter().map(|v| {
         let name = s.first("Name").map(Val::as_known);
-        act(Op::Write, match (v, name) {
+        act(op, match (v, name) {
             (_, Some(Some(n))) if n.contains(':') || n.starts_with(['\\', '/']) => Target::Unknown,
             (Val::Known(dir), Some(Some(n))) => paths::literal_target(&paths::join(dir, &n), cwd, ctx),
             (v, _) => target_of(v, cwd, ctx, paths::literal_target),
@@ -339,12 +355,19 @@ mod tests {
         assert_eq!(run("Clear-Content", "C:\\x"), [a(Op::Write, p("/c/x"))]);
         assert_eq!(run("Out-File", "out.txt utf8"), [a(Op::Write, p("/w/p/out.txt"))]);
         assert_eq!(run("Out-File", "-Path out.txt utf8"), [a(Op::Write, p("/w/p/out.txt"))], "-Path 是 FilePath 的别名");
-        assert_eq!(run("New-Item", "-ItemType Directory d"), [a(Op::Write, p("/w/p/d"))]);
-        assert_eq!(run("New-Item", "-Type Directory d"), [a(Op::Write, p("/w/p/d"))], "-Type 是 ItemType 的别名");
+        assert_eq!(run("New-Item", "-ItemType Directory d"), [a(Op::Mkdir, p("/w/p/d"))]);
+        assert_eq!(run("New-Item", "-Type Directory d"), [a(Op::Mkdir, p("/w/p/d"))], "-Type 是 ItemType 的别名");
+        // 枚举名前缀：真实 PS 接受无歧义前缀（实测 -ItemType Dir / d 都建出目录）
+        assert_eq!(run("New-Item", "-ItemType Dir d"), [a(Op::Mkdir, p("/w/p/d"))]);
+        assert_eq!(run("New-Item", "-ItemType d d"), [a(Op::Mkdir, p("/w/p/d"))]);
+        assert_eq!(run("New-Item", "-ItemType File d"), [a(Op::Write, p("/w/p/d"))], "文件保持 Write");
+        assert_eq!(run("New-Item", "-ItemType $t d"), [a(Op::Write, p("/w/p/d"))], "类型未知按文件写入");
+        assert_eq!(run("New-Item", "-ItemType Directory -Path C:\\a -Name b"), [a(Op::Mkdir, p("/c/a/b"))]);
         assert_eq!(run("New-Item", "-Path C:\\a -Name b"), [a(Op::Write, p("/c/a/b"))]);
         assert_eq!(run("New-Item", "-Path $d -Name b"), [u(Op::Write)]);
         assert_eq!(run("ni", "d"), [a(Op::Write, p("/w/p/d"))]);
-        assert_eq!(run("mkdir", "d"), [a(Op::Write, p("/w/p/d"))], "mkdir 的位置槽也是 Path");
+        assert_eq!(run("mkdir", "d"), [a(Op::Mkdir, p("/w/p/d"))], "mkdir 的位置槽也是 Path");
+        assert_eq!(run("md", "d"), [a(Op::Mkdir, p("/w/p/d"))]);
         assert_eq!(run("mkdir", "-Type Directory d"), none(), "mkdir 是函数、没有 -Type：两词成位置实参，溢出");
         assert_eq!(run("New-Item", "-Path C:\\a -Name D:\\b"), [u(Op::Write)], "-Name 带根路径：落点未知");
         assert_eq!(run("New-Item", "-Path C:\\a -Name a,b"), none(), "终审 I-1：标量 -Name 吞不下逗号列表，绑定报错不执行");

@@ -68,6 +68,9 @@ rules::judge(actions, policy, ctx) → Judgement
 ```rust
 /// 动词
 enum Op { Read, Write, Delete }
+// 2026-12-21 起另有 Mkdir：目标是被创建的目录的写入（bash 的 mkdir / install -d，PS 的
+// mkdir / md / New-Item -ItemType Directory）。规则层与 Write 同等对待，只差规则 3 拦下它时
+// 理由里多一句"临时目录请用系统临时目录"的指引。
 
 /// 目标
 enum Target {
@@ -148,9 +151,10 @@ brush 把它折进 Pipeline 的 timed 标志）；`time` 作为**词**出现（�
 | `rm`、`rmdir`、`shred`、`unlink` | 每个操作数 → `Delete` |
 | `mv` | 带 `-t DIR` / `--target-directory[=]DIR`：`DIR` → `Write`，其余操作数 → `Delete`；否则操作数 ≥ 2 个时末位 → `Write`、其余 → `Delete` |
 | `cp` | 同 `mv` 的形状，源是 `Read` |
-| `install` | 同 `cp`；带 `-d` 时每个操作数 → `Write` |
+| `install` | 同 `cp`；带 `-d` 时每个操作数 → `Mkdir`（2026-12-21 起；此前是 `Write`） |
 | `ln` | 带 `-t DIR` 时 `DIR` → `Write`；否则操作数 ≥ 2 个时末位 → `Write`（创建的是链接，源不被读） |
-| `tee`、`touch`、`mkdir`、`truncate` | 每个操作数 → `Write` |
+| `tee`、`touch`、`truncate` | 每个操作数 → `Write` |
+| `mkdir` | 每个操作数 → `Mkdir`（2026-12-21 起；此前是 `Write`）——建目录 |
 | `sed` | 带 `-i` / `--in-place`：每个文件操作数 → `Read` + `Write`（脚本已由 `-e` / `-f` 给出时，否则首个操作数是脚本）；不带时文件操作数 → `Read` |
 | `dd` | `if=X` → `Read(X)`，`of=X` → `Write(X)` |
 | `curl`、`wget` | 目标选项的值 → `Write`（P1-4，2026-12-17 增补）：`curl -o` / `--output[=]`、`wget -O` / `--output-document[=]`；`-o -` / `-O-` 是 stdout、`curl -O` 远程名落 cwd 路径不可知，均不产出；URL 操作数是读，不产出 |
@@ -303,6 +307,10 @@ brush 报语法错、嵌套超过 4 层、包装命令选项区词法失败或�
 
 优先级与现状一致：拦 > 无法判定 > 只记 > 放行。
 
+> **2026-12-21（晚）起**：整条命令解析失败（`Actions.error`）也**放通**——第 3 步不再返回 `Unavailable`，
+> 改为照常走第 4 步（有只记录命中 → `Observe`，否则 `Allow`）；优先级变为 拦 > 只记录 > 放行。
+> `Judgement::Unavailable` 已移除。详见 §6 的 2026-12-21（晚）注。
+
 ## 5. 配置 schema
 
 规则文件名不变（内嵌默认 `src-tauri/assets/safeguards_rules.json`，用户覆盖
@@ -356,6 +364,22 @@ brush 报语法错、嵌套超过 4 层、包装命令选项区词法失败或�
 | `install -d ~/.a ~/.b` | 记 `~/.b` | 记 `~/.a` | 提取函数按实际情况产出两个写入 |
 | `del /s /q 'C:\'`、`rd /s /q "C:\\"`、`Remove-Item -Recurse -Force C:\` | 拦 | 放行 | 不在命令登记表里 |
 
+> 2026-12-21 起规则 3 的默认处置由只记录改为拦截：上表"改造后"为"只记录"的两行
+> （`dd of=~/.bashrc`、`cd ~/.ssh && echo x > authorized_keys`）与 `install -d ~/.a ~/.b` 现在是拦
+> （`outside_trusted_write`；`install -d` 的两个动作动词是 `Mkdir`）。"现状"列里的"只记录"指旧引擎
+> 当时的默认处置。金样差分固定用"规则 3 = log"的策略跑，不受默认值变化影响（`golden.rs` 注释）。
+
+> **2026-12-21（晚）行为变更——整条命令解析失败也放通**（用户裁定）：`Actions.error` 不再产生单独的
+> "无法判定"裁决（`Judgement::Unavailable` 已移除），按"目标求不出来"同等处置**放通**（`Allow`；
+> 解析失败前已记录的只记录命中照常带出为 `Observe`；拦截命中在先照常 `Block`）。语料里原有 27 条
+> 记 `Unavailable:error` 的命令（未闭合引号、残缺管道 / `if` / `else` / `elif`、末尾裸 `\`、包装命令
+> 选项区对不齐、shell 选项区动态词 / 定位不到脚本词、`env -S` 专有转义、内层语法错）现在一律
+> `Allow`，已列入 `golden.rs::CHANGES`；规则层由 `parse_failure_passes_through` 钉着。后果：这些命令
+> 不再被拦、也不留日志行——其中纯 Bash 语法错本身也不会执行，但超深嵌套、选项区对不齐、`env -S`
+> 转义、PS 语法包缺口、动态调用目标（D-3）等**真实可执行**的形态从此不经判定直接执行（盲区清单相应
+> 扩大；台账 P0-9 的"不透明载荷放行"面随之扩大）。`unavailable` 裁决只剩截断的 tool call
+> （`truncated`）与模型判定失败（served / specified 档，当前停用）。
+
 `cd $X && rm -rf ../y` 这一条是放宽：现状的拦截来自"按进入时的目录解析"的偶然结果，与
 `rm -rf $X/../y` 放行是同一类情况。将来若要收紧，可让解析层跟踪 `X=/path; cd $X` 这类字面量赋值。
 
@@ -371,6 +395,8 @@ brush 报语法错、嵌套超过 4 层、包装命令选项区词法失败或�
 
 - **wire**：不变。`Observed` 与 `NotFlagged` 在 wire 上同为 `not_flagged`。
 - **判定日志**：字段与格式不变（规则名、工具名、命中只记录规则时的目标路径、命令摘录）。
+  （2026-12-21 起改为一条 tool call 至多一行、固定五键 `judge/tool/outcome/hits/command`、`hits` 为
+  `rule:action:target` 三元组列表，只记命中规则与 `unavailable`——见 2026-12-01 spec §8 注。）
 - **调试服务**：`POST /judge` 的响应增加 `actions`（动词与目标的列表）与 `error`，用于直接查看
   "这条命令被解析成了什么动作"。
 

@@ -57,15 +57,16 @@ fn delete_all(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> 
     }).collect()
 }
 
-/// 每个操作数 → `Write`（带值选项的值不是操作数）
-fn write_all(args: &[Option<String>], spec: &OptSpec, cwd: &Cwd, ctx: &Context) -> Vec<Action> {
-    scan(args, spec).operands.iter().map(|o| act(Op::Write, tgt(o.as_deref(), cwd, ctx))).collect()
+/// 每个操作数一个写入类动作（`op` = `Write` / `Mkdir`；带值选项的值不是操作数）
+fn write_all(args: &[Option<String>], spec: &OptSpec, op: Op, cwd: &Cwd, ctx: &Context) -> Vec<Action> {
+    scan(args, spec).operands.iter().map(|o| act(op, tgt(o.as_deref(), cwd, ctx))).collect()
 }
 
-fn tee(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { write_all(args, &NONE, cwd, ctx) }
-fn touch(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { write_all(args, &TOUCH, cwd, ctx) }
-fn mkdir(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { write_all(args, &MKDIR, cwd, ctx) }
-fn truncate(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { write_all(args, &TRUNCATE, cwd, ctx) }
+fn tee(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { write_all(args, &NONE, Op::Write, cwd, ctx) }
+fn touch(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { write_all(args, &TOUCH, Op::Write, cwd, ctx) }
+/// mkdir：每个操作数是一个被创建的目录
+fn mkdir(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { write_all(args, &MKDIR, Op::Mkdir, cwd, ctx) }
+fn truncate(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> { write_all(args, &TRUNCATE, Op::Write, cwd, ctx) }
 
 /// "末位操作数是目标、其余是源"的命令。目标选项（`-t DIR`）出现时它是唯一目标。
 /// `source` 给出对源产出什么动作：`mv` 是 `Delete`，`cp` / `install` 是 `Read`，`ln` 是 `None`。
@@ -97,8 +98,8 @@ fn cp(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> {
 }
 
 fn install(args: &[Option<String>], cwd: &Cwd, ctx: &Context) -> Vec<Action> {
-    // `install -d a b` 创建两个目录：每个操作数都是写入目标
-    if has_flag(args, &INSTALL, 'd', "directory") { write_all(args, &INSTALL, cwd, ctx) }
+    // `install -d a b` 创建两个目录：每个操作数都是一个被创建的目录
+    if has_flag(args, &INSTALL, 'd', "directory") { write_all(args, &INSTALL, Op::Mkdir, cwd, ctx) }
     else { move_like(args, &INSTALL, Some(Op::Read), cwd, ctx) }
 }
 
@@ -254,13 +255,13 @@ mod tests {
         assert_eq!(run("cp", &d(&[Some("-t"), None, Some("a")])), [a(Op::Read, p("/w/p/a")), a(Op::Write, Target::Unknown)]);
         assert_eq!(run("cp", &t(&["-S", ".bak", "a", "/x"])), [a(Op::Read, p("/w/p/a")), a(Op::Write, p("/x"))]);
         // install：同 cp；-d 时每个操作数都是 Write
-        assert_eq!(run("install", &t(&["-d", "/a", "/b"])), [a(Op::Write, p("/a")), a(Op::Write, p("/b"))]);
+        assert_eq!(run("install", &t(&["-d", "/a", "/b"])), [a(Op::Mkdir, p("/a")), a(Op::Mkdir, p("/b"))]);
         assert_eq!(run("install", &t(&["-m", "755", "a", "/b"])), [a(Op::Read, p("/w/p/a")), a(Op::Write, p("/b"))]);
         assert_eq!(run("install", &t(&["--strip-program", "s", "a", "/x"])), [a(Op::Read, p("/w/p/a")), a(Op::Write, p("/x"))]);
         assert_eq!(run("install", &t(&["-t", "/d", "a", "b"])), [a(Op::Read, p("/w/p/a")), a(Op::Read, p("/w/p/b")), a(Op::Write, p("/d"))]);
         // 带值选项的值是动态词：它仍要被当作值消费，否则其后的 `-d` 会被当成值吞掉
         assert_eq!(run("install", &d(&[Some("-m"), None, Some("-d"), Some("a"), Some("b")])),
-            [a(Op::Write, p("/w/p/a")), a(Op::Write, p("/w/p/b"))]);
+            [a(Op::Mkdir, p("/w/p/a")), a(Op::Mkdir, p("/w/p/b"))]);
         // ln：只创建链接，源不被读
         assert_eq!(run("ln", &t(&["-s", "/tgt", "/link"])), [a(Op::Write, p("/link"))]);
         assert_eq!(run("ln", &t(&["-s", "/tgt"])), Vec::<Action>::new());
@@ -269,7 +270,8 @@ mod tests {
         assert_eq!(run("tee", &t(&["-a", "/f"])), [a(Op::Write, p("/f"))]);
         assert_eq!(run("touch", &t(&["-r", "/ref", "f"])), [a(Op::Write, p("/w/p/f"))]);
         assert_eq!(run("touch", &t(&["--date=2020-01-01", "a"])), [a(Op::Write, p("/w/p/a"))]);
-        assert_eq!(run("mkdir", &t(&["-m", "700", "/d"])), [a(Op::Write, p("/d"))]);
+        assert_eq!(run("mkdir", &t(&["-m", "700", "/d"])), [a(Op::Mkdir, p("/d"))]);
+        assert_eq!(run("mkdir", &t(&["-p", "a", "b/c"])), [a(Op::Mkdir, p("/w/p/a")), a(Op::Mkdir, p("/w/p/b/c"))]);
         assert_eq!(run("truncate", &t(&["-s", "0", "f"])), [a(Op::Write, p("/w/p/f"))]);
         // sed：有 -i 才写；脚本经 -e / -f 给出，否则首个操作数是脚本
         assert_eq!(run("sed", &t(&["-i", "/^foo/d", "f"])), [a(Op::Read, p("/w/p/f")), a(Op::Write, p("/w/p/f"))]);

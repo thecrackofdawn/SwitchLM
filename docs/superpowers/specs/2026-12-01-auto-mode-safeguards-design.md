@@ -240,6 +240,14 @@ wire format 照抄 `dev-reference/cc-auto-mode-safeguards.md` §2 的 LiteLLM �
 - 判定一行 `tracing::info!`（vendor + 上游模型名 + 耗时 + 裁决数；builtin 则规则名 +
   tool 名 + 命令摘录 ~100 字符）。遵守 CLAUDE.md 日志约定，绝不出现内部 id。这行日志同时
   是**未来 ML 层的训练数据种子**（规则标注 = 弱标签，与 served 的 LLM 裁决日志并存）。
+  - **2026-12-21 起的 builtin 判定日志**（统一、可解析）：**一条 tool call 至多一行**——命中规则
+    或 `unavailable`（检查不了）才记，普通放行不记（量太大）。字段固定五键、顺序固定、值一律带引号
+    （tracing 字符串字段是 Debug 格式）：
+    `safeguards verdict judge="builtin" tool="Bash" outcome="flagged" hits="outside_trusted_write:write:/c/users/cd/a catastrophic_delete:delete:/etc" command="…"`。
+    `outcome` = 这条 tool call 的最终裁决；`hits` = 空格分隔的 `rule:action:target` 三元组
+    （`action` = 触发动作的动词 delete/write/mkdir/read，`target` = 归一化路径），顺序 = 命中发生顺序：
+    逐指令按序分析，每个"动作 × 命中规则"记一个三元组；撞上拦截规则即止（拦截点之后不再分析，
+    拦截命中在末）；解析失败前已记录的命中照常带上；没有可带的命中时为 `"-"`。wire 裁决不变。
 
 ## 9. 模块与接线
 

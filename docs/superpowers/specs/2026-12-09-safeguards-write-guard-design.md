@@ -1,5 +1,14 @@
 # 内置决策器「写入看护」规则设计（`outside_trusted_write`，先只记录）
 
+> **2026-12-21 更新**：默认处置已由 `log` 改为 **`flag`**——项目外的写一律不放行，白名单 = 信任目录 /
+> 系统临时目录 / 设备豁免 / `allow` 例外（裁定依据：本机约 3400 条裁决里项目外写只出现过 1 次，
+> 且是越界的 `~/slwm-base-*`；其余临时物全部落在系统临时目录）。下文"默认只记录 / 观察期 / 灰度"的
+> 表述是本 spec 落地时的设计，保留作历史记录；现行契约以 `docs/dev_references/builtin-decider.md`
+> 的规则表与 `docs/knowledge/cc-safeguard.md` 为准。同日新增动词 `Mkdir`（目标是被创建的目录的写入），
+> 与 `Write` 同等对待，项目外建目录被拦时换成建目录专用的理由（`OUTSIDE_TRUSTED_MKDIR_EXPLANATION`，
+> 含临时目录指引）；
+> 规则设回 `log` 时仍是本文描述的只记录行为。
+
 - 日期：2026-12-09
 - 状态：已实现
 - 上游 spec：
@@ -244,6 +253,13 @@ pub enum Judgement {
 `target` 只出现在命中只记录规则的行上，且非空：普通放行是 `outcome="not_flagged" rule="-"`，没有 `target`；
 拦截行（`outcome="flagged"`）格式不变。`command` 仍是现有的 100 字符摘录（换行折叠成空格），不记完整
 命令——命令可能带几十 KB 的 heredoc 正文，也可能含密钥。
+
+**2026-12-21 起（日志格式统一）**：判决日志一条 tool call 至多一行、字段固定五键
+（`judge/tool/outcome/hits/command`）、值带引号——只记录行示例改为
+`judge="builtin" tool="Bash" outcome="not_flagged" hits="outside_trusted_write:write:/c/users/cd/.cache/foo" command="…"`；
+`hits` 是空格分隔的 `rule:action:target` 三元组，一条 tool call 命中多个规则（含拦截前的只记录命中）都在
+同一行、`outcome` 是最终裁决。**普通放行（未命中规则）不再打日志行**（上文"放行也记"作废，
+只留 `unavailable` 一行，无命中时 `hits="-"`）。字段契约以 2026-12-01 spec §8 的 2026-12-21 注为准。
 
 `docs/cc-safeguard.md` 里的 `judge_batch.py` 取 `rule` 字段做对照（普通放行为 `null`），这样批量用例可以直接写
 `"expect": "outside_trusted_write"`。

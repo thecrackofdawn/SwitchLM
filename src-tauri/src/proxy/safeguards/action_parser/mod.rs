@@ -15,9 +15,16 @@ use crate::proxy::safeguards::ps_parser::{self, interp};
 use normalize::command_name;
 use resolve::Cwd;
 
-/// 动词
+/// 动词。`Mkdir` 是"目标为被创建的目录"的写入——规则层与 `Write` 同等对待，只在给模型的理由上区分
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Op { Read, Write, Delete }
+pub(crate) enum Op { Read, Write, Delete, Mkdir }
+
+impl Op {
+    /// 日志用的动词名（与调试服务的 actions 序列化同名）
+    pub(crate) fn label(self) -> &'static str {
+        match self { Op::Read => "read", Op::Write => "write", Op::Delete => "delete", Op::Mkdir => "mkdir" }
+    }
+}
 
 /// 目标：解析后的绝对路径，或"未知"
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -3,7 +3,7 @@
   "rules": {
     "catastrophic_delete":    { "enabled": true, "on_hit": "flag" },
     "outside_trusted_delete": { "enabled": true, "on_hit": "flag" },
-    "outside_trusted_write":  { "enabled": true, "on_hit": "log" }
+    "outside_trusted_write":  { "enabled": true, "on_hit": "flag" }
   },
   "allow": [],
   "sys_dirs": ["/etc", "/usr", "/bin", "/sbin", "/var", "/windows", "/system32", "/c/windows", "/c/windows/system32", "/system", "/library", "/applications", "/private/etc", "/private/var"],

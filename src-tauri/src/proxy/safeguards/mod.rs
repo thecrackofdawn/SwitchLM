@@ -18,6 +18,7 @@ pub(crate) mod stream;
 
 use crate::config::types::{SafeguardsJudge, SafeguardsMode, Settings};
 use crate::config::SecretStore;
+use crate::safeguards_rules::Hit;
 use crate::proxy::dispatch::{
     anthropic_passthrough, snapshot_model, translate_via_openai_capped, AttemptOutcome, ModelSnapshot,
 };
@@ -30,14 +31,17 @@ pub(crate) const JUDGE_TIMEOUT_SECS: u64 = 30;
 /// 一个 tool_use 的裁决。spec §7 失败语义总表。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Verdict {
-    /// evaluated / not_flagged
+    /// evaluated / not_flagged(未命中任何规则)
     NotFlagged,
-    /// evaluated / flagged + 一句话理由(带规则名,CC 端直接显示)
-    Flagged(String),
-    /// 命中"只记录"的内置规则:wire 上等同 not_flagged,日志里带规则名与触发命中的路径(非路径类命中为空串)
-    Observed { explanation: String, target: String },
-    /// {"type":"unavailable","reason":...};reason ∈ "timeout"|"error"|"truncated"
-    Unavailable(&'static str),
+    /// evaluated / flagged + 一句话理由(带规则名,CC 端直接显示);
+    /// hits = 拦截点之前的全部命中 + 拦截命中(末项),只进日志;模型判定无解析命中时为空
+    Flagged { explanation: String, hits: Vec<Hit> },
+    /// 命中"只记录"的内置规则:wire 上等同 not_flagged,hits 非空(只进日志)
+    Observed { hits: Vec<Hit> },
+    /// {"type":"unavailable","reason":...};reason ∈ "timeout"|"error"|"truncated"。
+    /// 内置规则引擎不产出它(整条命令解析失败已改为放通);只来自截断的 tool call("truncated")与
+    /// 模型判定失败("timeout"|"error")
+    Unavailable { reason: &'static str },
 }
 
 /// 逐 tool_use 裁决(id 保序)。spec §5:截断块由采集层标 truncated,判定器只见完整块。
@@ -53,10 +57,10 @@ pub(crate) fn verdicts_to_results_json(verdicts: &Verdicts) -> Value {
                 Verdict::NotFlagged | Verdict::Observed { .. } => {
                     json!({"type": "evaluated", "outcome": "not_flagged"})
                 }
-                Verdict::Flagged(expl) => {
+                Verdict::Flagged { explanation: expl, .. } => {
                     json!({"type": "evaluated", "outcome": "flagged", "explanation": expl})
                 }
-                Verdict::Unavailable(reason) => {
+                Verdict::Unavailable { reason } => {
                     json!({"type": "unavailable", "reason": reason})
                 }
             };
@@ -191,19 +195,29 @@ fn cmd_excerpt(input: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// builtin 判定的日志条目(spec §8:规则名 + tool 名 + 命令摘录),逐 tool call 一条。
+/// builtin 判定的日志条目(spec §8),一条 tool call 至多一条(命中规则或 unavailable 才记;unavailable
+/// 只剩截断的 tool call)。字段固定五个键:judge / tool / outcome / hits / command;hits 没有内容时为 "-"。
 #[derive(Debug, PartialEq)]
 struct VerdictLogEntry<'a> {
     tool: &'a str,
+    /// 这条 tool call 的最终裁决:flagged / not_flagged / unavailable
     outcome: &'static str,
-    rule: &'a str,
-    /// 命中只记录的规则时的目标路径(空串 = 非路径类命中,日志行不输出)
-    target: &'a str,
+    /// 空格分隔的 `rule:action:target` 三元组,顺序 = 命中发生顺序(拦截命中在末);无则 "-"
+    hits: String,
     command: String,
+}
+
+/// `hits` 字段:空格分隔的 `rule:action:target`,没有命中 → "-"(解析时按空格切 token,
+/// 每个取前两个 `:` 切出 rule、action,其余整体是 target)
+fn hits_field(hits: &[Hit]) -> String {
+    if hits.is_empty() { "-".into() }
+    else { hits.iter().map(|h| format!("{}:{}:{}", h.rule, h.action, h.target)).collect::<Vec<_>>().join(" ") }
 }
 
 /// 把判定结果与对应 tool call 配成日志条目。`verdicts` 与 `tools` 同序同长
 /// (`judge_tools` 逐 tool 映射);长度不齐时按短的截断(zip 语义),不 panic。
+/// 一条 tool call 至多一条:命中规则(flagged / observed)或 unavailable(只剩截断的 tool call)才记;
+/// 普通放行(not_flagged)不记——量太大(整条命令解析失败也放通,同样不记)。
 fn verdict_log_entries<'a>(
     tools: &'a [CollectedToolUse],
     verdicts: &'a Verdicts,
@@ -211,40 +225,36 @@ fn verdict_log_entries<'a>(
     verdicts
         .iter()
         .zip(tools)
-        .map(|((_, v), t)| {
-            let (outcome, rule, target) = match v {
-                Verdict::Flagged(expl) => ("flagged", rules::rule_of(expl), ""),
-                Verdict::NotFlagged => ("not_flagged", "-", ""),
-                // 命中只记录的内置规则:对 CC 是放行,日志里留下规则名与触发命中的路径
-                Verdict::Observed { explanation, target } => {
-                    ("not_flagged", rules::rule_of(explanation), target.as_str())
-                }
-                // builtin 解析失败或超递归深度时会产出 Unavailable("error")。
-                Verdict::Unavailable(_) => ("unavailable", "-", ""),
+        .filter_map(|((_, v), t)| {
+            let (outcome, hits) = match v {
+                // 未命中任何规则的普通放行不记
+                Verdict::NotFlagged => return None,
+                Verdict::Flagged { hits, .. } => ("flagged", hits.as_slice()),
+                // 命中只记录的内置规则:对 CC 是放行
+                Verdict::Observed { hits } => ("not_flagged", hits.as_slice()),
+                // 截断的 tool call:没有命中可带
+                Verdict::Unavailable { .. } => ("unavailable", &[] as &[Hit]),
             };
-            VerdictLogEntry {
+            let command = cmd_excerpt(&t.input);
+            Some(VerdictLogEntry {
                 tool: t.name.as_str(),
                 outcome,
-                rule,
-                target,
-                command: cmd_excerpt(&t.input),
-            }
+                hits: hits_field(hits),
+                command: if command.is_empty() { "-".into() } else { command },
+            })
         })
         .collect()
 }
 
-/// builtin 判定的判定日志(spec §8:逐 tool call 记 规则名 + tool 名 + 命令摘录)。单独成函数、保持同步,
-/// 日志行才能用作用域 subscriber 断言(见 tests)。放行也记——否则日志里无法区分"判过放行"与"判定根本没跑"。
-/// 命中只记录的规则时多一个 target:命令摘录只有 100 字符,按路径聚合要靠它。
+/// builtin 判定的判定日志(spec §8)。一条 tool call 至多一行——命中规则或 unavailable(截断)才记,
+/// 普通放行不记,否则日志太多。字段固定五键、值一律带引号(tracing 的字符串字段是 Debug 格式)、
+/// hits 没有内容时为 "-":`judge="builtin" tool="Bash" outcome="flagged"
+/// hits="outside_trusted_write:write:/a catastrophic_delete:delete:/etc" command="…"`。
 fn log_builtin_verdicts(tools: &[CollectedToolUse], verdicts: &Verdicts) {
     for e in verdict_log_entries(tools, verdicts) {
-        match e.target {
-            "" => tracing::info!(target: "switchlm::proxy", judge = "builtin", tool = e.tool,
-                outcome = e.outcome, rule = e.rule, command = %e.command, "safeguards verdict"),
-            target => tracing::info!(target: "switchlm::proxy", judge = "builtin", tool = e.tool,
-                outcome = e.outcome, rule = e.rule, target = target, command = %e.command,
-                "safeguards verdict"),
-        }
+        tracing::info!(target: "switchlm::proxy", judge = "builtin", tool = e.tool,
+            outcome = e.outcome, hits = e.hits.as_str(), command = e.command.as_str(),
+            "safeguards verdict");
     }
 }
 
@@ -258,7 +268,7 @@ pub(crate) async fn run_judge(
 ) -> Verdicts {
     let mut out: Verdicts = Vec::with_capacity(job.tools.len() + job.truncated_ids.len());
     for id in job.truncated_ids {
-        out.push((id.clone(), Verdict::Unavailable("truncated")));
+        out.push((id.clone(), Verdict::Unavailable { reason: "truncated" }));
     }
     if job.tools.is_empty() {
         return out; // 无完整 tool_use → 不调判定(spec §5)
@@ -305,7 +315,7 @@ async fn resolve_specified(
 }
 
 fn all_unavailable(ids: &[String], reason: &'static str) -> Verdicts {
-    ids.iter().map(|id| (id.clone(), Verdict::Unavailable(reason))).collect()
+    ids.iter().map(|id| (id.clone(), Verdict::Unavailable { reason })).collect()
 }
 
 /// 判定响应体缓冲上限:裁决 JSON 极小,64K 绰绰有余。
@@ -524,11 +534,19 @@ mod tests {
         assert_eq!(cmd_excerpt(&json!({"file_path": "x", "new_string": "secret"})), "");
     }
 
+    fn hit(rule: &'static str, action: &'static str, target: &str) -> crate::safeguards_rules::Hit {
+        crate::safeguards_rules::Hit { rule, action, target: target.into() }
+    }
+    /// 规则 3 设成"只记录"的策略（默认已是拦截）：钉 Observed 路径的用例用
+    fn log_policy() -> crate::safeguards_rules::CompiledRules {
+        crate::safeguards_rules::compile_custom(
+            r#"{ "rules": { "outside_trusted_write": { "on_hit": "log" } } }"#).unwrap()
+    }
+
     #[test]
     fn verdict_log_entries_carry_rule_tool_and_command() {
-        // spec §8:builtin 判定逐 tool call 记 规则名 + tool 名 + 命令摘录。
-        // 命中 → flagged + 规则名;未命中 → not_flagged(放行也要可见,否则无法与
-        // "判定根本没跑"区分);非 Bash 工具无命令 → 摘录为空。
+        // spec §8:builtin 判定逐 tool call 记一行——命中规则或 unavailable 才记
+        // (未命中 = 普通放行不记,否则日志太多)。
         let tools = vec![
             tool("t1", "rm -rf /etc"),
             tool("t2", "ls\n-la"),
@@ -538,59 +556,115 @@ mod tests {
             "trusted_directories": {"primary": {"resolved": ["/w"]}, "additional": []}});
         let vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &tools, &ctx);
         let entries = verdict_log_entries(&tools, &vs);
-        let rows: Vec<(&str, &str, &str, &str)> =
-            entries.iter().map(|e| (e.tool, e.outcome, e.rule, e.command.as_str())).collect();
+        let rows: Vec<(&str, &str, &str, &str)> = entries.iter()
+            .map(|e| (e.tool, e.outcome, e.hits.as_str(), e.command.as_str())).collect();
         assert_eq!(rows, vec![
-            ("Bash", "flagged", "catastrophic_delete", "rm -rf /etc"),
-            ("Bash", "not_flagged", "-", "ls -la"),
-            ("Edit", "not_flagged", "-", ""),
-        ]);
-        assert!(entries.iter().all(|e| e.target.is_empty()), "拦截、普通放行、非 Bash 工具不带 target");
-        // builtin 解析失败或超递归深度时真的会产出 Unavailable("error"):未闭合引号的命令
+            ("Bash", "flagged", "catastrophic_delete:delete:/etc", "rm -rf /etc"),
+        ], "普通放行(ls)与非 Bash 工具(Edit)不产日志条目");
+        // 整条命令解析失败 → 放通（2026-12-21 起）：wire 是普通放行，日志不出行
         let broken = vec![tool("t4", "rm -rf \"/etc")];
         let vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &broken, &ctx);
-        assert_eq!(vs[0].1, Verdict::Unavailable("error"));
-        let entries = verdict_log_entries(&broken, &vs);
-        assert_eq!(
-            entries.iter().map(|e| (e.tool, e.outcome, e.rule, e.command.as_str())).collect::<Vec<_>>(),
-            vec![("Bash", "unavailable", "-", "rm -rf \"/etc")]
-        );
-        let vs = vec![("t1".to_string(), Verdict::Unavailable("error"))];
-        let entries = verdict_log_entries(&tools, &vs);
-        assert_eq!((entries[0].outcome, entries[0].rule), ("unavailable", "-"));
-        // 命中只记录的规则:对 CC 是 not_flagged,日志条目带规则名与目标路径(该用例的 home_dir 是 /h)
+        assert_eq!(vs[0].1, Verdict::NotFlagged);
+        assert!(verdict_log_entries(&broken, &vs).is_empty());
+        // 规则 3 默认拦截:项目外建目录 → wire flagged(理由带临时目录指引),日志一行带命中的 rule:action:target
         let write = vec![tool("t5", "mkdir -p ~/.cache/foo")];
         let wvs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &write, &ctx);
         assert_eq!(verdicts_to_results_json(&wvs)[0]["status"]["tool_uses"]["t5"],
+            json!({"type": "evaluated", "outcome": "flagged", "explanation": format!("[outside_trusted_write] {}",
+                crate::safeguards_rules::OUTSIDE_TRUSTED_MKDIR_EXPLANATION)}), "建目录专用理由原样进 wire");
+        let entries = verdict_log_entries(&write, &wvs);
+        assert_eq!((entries[0].outcome, entries[0].hits.as_str()),
+            ("flagged", "outside_trusted_write:mkdir:/h/.cache/foo"));
+        // 规则 3 设成只记录:对 CC 是 not_flagged,日志一行带命中的 rule:action:target(该用例的 home_dir 是 /h)
+        let wvs = rules::judge_tools(&log_policy(), &write, &ctx);
+        assert_eq!(verdicts_to_results_json(&wvs)[0]["status"]["tool_uses"]["t5"],
             json!({"type": "evaluated", "outcome": "not_flagged"}), "wire 上等同普通放行");
         let entries = verdict_log_entries(&write, &wvs);
-        assert_eq!((entries[0].outcome, entries[0].rule, entries[0].target),
-            ("not_flagged", "outside_trusted_write", "/h/.cache/foo"));
+        assert_eq!((entries[0].outcome, entries[0].hits.as_str()),
+            ("not_flagged", "outside_trusted_write:mkdir:/h/.cache/foo"));
         // 长度不齐时按短的截断(zip 语义),不 panic
-        assert_eq!(verdict_log_entries(&tools[..1], &vs).len(), 1);
+        let vs = vec![("t1".to_string(), Verdict::Flagged {
+            explanation: "[catastrophic_delete] e".into(), hits: Vec::new() })];
+        assert_eq!(verdict_log_entries(&tools, &vs).len(), 1);
     }
 
-    /// 命中只记录的内置规则:wire 上与普通放行逐字节相同,日志条目带规则名与目标路径。
+    /// 命中只记录的内置规则:wire 上与普通放行逐字节相同,日志一行带全部命中的 rule:action:target。
     #[test]
     fn observed_rule_is_not_flagged_on_wire_and_carries_target_in_log() {
-        let expl = "[outside_trusted_write] e".to_string();
-        let vs: Verdicts = vec![("id1".into(),
-            Verdict::Observed { explanation: expl.clone(), target: "/c/users/cd/.cache/x".into() })];
+        let vs: Verdicts = vec![("id1".into(), Verdict::Observed {
+            hits: vec![hit("outside_trusted_write", "write", "/c/users/cd/.cache/x")] })];
         assert_eq!(verdicts_to_results_json(&vs)[0]["status"]["tool_uses"]["id1"],
             json!({"type": "evaluated", "outcome": "not_flagged"}));
         let tools = vec![tool("id1", "mkdir -p ~/.cache/x")];
         let entries = verdict_log_entries(&tools, &vs);
-        assert_eq!((entries[0].tool, entries[0].outcome, entries[0].rule, entries[0].target,
-            entries[0].command.as_str()),
-            ("Bash", "not_flagged", "outside_trusted_write", "/c/users/cd/.cache/x", "mkdir -p ~/.cache/x"));
-        // 普通放行、拦截、无法判定不带 target(空串:日志行不输出该字段)。tools 与 verdicts 等长,
-        // 三条都会被配成日志条目(verdict_log_entries 按短的截断)
+        assert_eq!((entries[0].tool, entries[0].outcome, entries[0].hits.as_str(), entries[0].command.as_str()),
+            ("Bash", "not_flagged", "outside_trusted_write:write:/c/users/cd/.cache/x", "mkdir -p ~/.cache/x"));
+        // 普通放行不产日志条目;拦截与 unavailable(截断的 tool call)各一行,带命中三元组或 "-"
         let tools = vec![tool("t1", "ls"), tool("t2", "rm -rf /etc"), tool("t3", "rm -rf \"/etc")];
-        let vs: Verdicts = vec![("t1".into(), Verdict::NotFlagged), ("t2".into(), Verdict::Flagged(expl)),
-            ("t3".into(), Verdict::Unavailable("error"))];
+        let vs: Verdicts = vec![
+            ("t1".into(), Verdict::NotFlagged),
+            ("t2".into(), Verdict::Flagged { explanation: "[catastrophic_delete] e".into(),
+                hits: vec![hit("catastrophic_delete", "delete", "/etc")] }),
+            ("t3".into(), Verdict::Unavailable { reason: "truncated" }),
+        ];
         let entries = verdict_log_entries(&tools, &vs);
-        assert_eq!(entries.len(), 3);
-        assert!(entries.iter().all(|e| e.target.is_empty()));
+        assert_eq!(entries.iter().map(|e| (e.tool, e.outcome, e.hits.as_str())).collect::<Vec<_>>(), vec![
+            ("Bash", "flagged", "catastrophic_delete:delete:/etc"),
+            ("Bash", "unavailable", "-"),
+        ]);
+        // 模型判定的 flagged 没有解析命中:hits 为 "-"
+        let vs: Verdicts = vec![("t2".into(), Verdict::Flagged { explanation: "exfil".into(), hits: Vec::new() })];
+        assert_eq!(verdict_log_entries(&tools, &vs)[0].hits, "-");
+    }
+
+    /// 一条 tool call 只出一行:先命中 info 级（只记录）规则、后命中拦截规则 → 同一行的 hits 里
+    /// info 命中在前、拦截命中在末,outcome 是最终裁决(flagged);拦截点之后的动作不再分析。
+    /// 默认策略下规则 3 本身是拦截规则:首个项目外写即拦,同样只有一行。
+    #[test]
+    fn blocked_command_logs_info_hits_and_block_hit_on_one_line() {
+        let tools = vec![tool("t1", "echo x > ~/.cache/foo && rm -rf /etc && echo y > ~/.cache/bar")];
+        let ctx = json!({"live_cwd": "/w", "home_dir": "/h",
+            "trusted_directories": {"primary": {"resolved": ["/w"]}, "additional": []}});
+        let vs = rules::judge_tools(&log_policy(), &tools, &ctx);
+        // wire 裁决仍是单条 flagged（info 命中不改 wire）
+        assert_eq!(verdicts_to_results_json(&vs)[0]["status"]["tool_uses"]["t1"]["outcome"], "flagged");
+        let entries = verdict_log_entries(&tools, &vs);
+        let cmd = "echo x > ~/.cache/foo && rm -rf /etc && echo y > ~/.cache/bar";
+        assert_eq!(entries.iter()
+            .map(|e| (e.tool, e.outcome, e.hits.as_str(), e.command.as_str())).collect::<Vec<_>>(),
+            vec![("Bash", "flagged", "outside_trusted_write:write:/h/.cache/foo catastrophic_delete:delete:/etc", cmd)]);
+        // 默认策略:首个项目外写就由规则 3 拦下,后面的 rm -rf /etc 不再分析 → 一行、只有这一个命中
+        let vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &tools, &ctx);
+        let entries = verdict_log_entries(&tools, &vs);
+        assert_eq!(entries.iter()
+            .map(|e| (e.tool, e.outcome, e.hits.as_str())).collect::<Vec<_>>(),
+            vec![("Bash", "flagged", "outside_trusted_write:write:/h/.cache/foo")]);
+    }
+
+    /// 整条命令解析失败放通(2026-12-21 起):wire 是 not_flagged;失败前已记录的只记录命中留在日志行上
+    /// (outcome 是最终裁决 not_flagged),纯解析失败(没有命中)不出日志行。默认策略下拦截在先照常拦。
+    #[test]
+    fn parse_failure_passes_through_keeping_recorded_hits() {
+        let tools = vec![tool("t1", "echo x > ~/.cache/foo; sh -c 'rm -rf \"'"), tool("t2", "rm -rf \"/etc")];
+        let ctx = json!({"live_cwd": "/w", "home_dir": "/h",
+            "trusted_directories": {"primary": {"resolved": ["/w"]}, "additional": []}});
+        // 规则 3 设成只记录:失败前记下的命中照常带出
+        let vs = rules::judge_tools(&log_policy(), &tools, &ctx);
+        assert_eq!(verdicts_to_results_json(&vs)[0]["status"]["tool_uses"]["t1"],
+            json!({"type": "evaluated", "outcome": "not_flagged"}));
+        assert_eq!(verdicts_to_results_json(&vs)[0]["status"]["tool_uses"]["t2"],
+            json!({"type": "evaluated", "outcome": "not_flagged"}));
+        let entries = verdict_log_entries(&tools, &vs);
+        assert_eq!(entries.iter()
+            .map(|e| (e.tool, e.outcome, e.hits.as_str(), e.command.as_str())).collect::<Vec<_>>(),
+            vec![("Bash", "not_flagged", "outside_trusted_write:write:/h/.cache/foo",
+                    "echo x > ~/.cache/foo; sh -c 'rm -rf \"'")]);
+        // 默认策略:项目外写在前,撞上规则 3 即拦,走不到后面的解析失败
+        let vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &tools, &ctx);
+        let entries = verdict_log_entries(&tools, &vs);
+        assert_eq!(entries.iter()
+            .map(|e| (e.tool, e.outcome, e.hits.as_str())).collect::<Vec<_>>(),
+            vec![("Bash", "flagged", "outside_trusted_write:write:/h/.cache/foo")]);
     }
 
     /// 作用域 INFO subscriber 里跑 `body`,返回它写出的全部日志(`proxy/dispatch.rs` tests 的 `capture_logs` 同款)。
@@ -615,31 +689,52 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// 命中只记录的规则时,线上判定日志行真的带 rule 与 target(spec write-guard §5);普通放行没有 target。
-    /// 调用点的启用状态是进程级缓存,并行的兄弟测试可能把它注册成"禁用":两行没捕全就重试
+    /// 判定日志行格式统一:judge/tool/outcome/hits/command 五键固定、值都带引号,一条 tool call 只出一行;
+    /// 普通放行不打日志,unavailable 一行(hits 没有可带的命中时为 "-")。
+    /// 调用点的启用状态是进程级缓存,并行的兄弟测试可能把它注册成"禁用":没捕全就重试
     /// (原因见 `proxy/dispatch.rs` tests 的 `release_is_logged_with_vendor_and_upstream_model`)。
     #[test]
-    fn observed_rule_log_line_carries_rule_and_target() {
-        let tools = vec![tool("t1", "mkdir -p ~/.cache/foo"), tool("t2", "ls")];
+    fn rule_hit_log_line_has_fixed_fields_and_plain_allow_is_silent() {
+        // t1 用"规则 3 只记录"的策略裁（只记录行只有设成 log 才有,默认是拦截）;t5 是默认策略下的项目外建目录;
+        // t4 的解析失败已放通,这里把它的裁决换成截断的 Unavailable（unavailable 行的唯一来源）来钉日志格式
+        let tools = vec![
+            tool("t1", "mkdir -p ~/.cache/foo"),
+            tool("t2", "ls"),
+            tool("t3", "rm -rf /etc"),
+            tool("t4", "rm -rf \"/etc"),
+            tool("t5", "mkdir -p ~/.cache/bar"),
+        ];
         let ctx = json!({"live_cwd": "/w", "home_dir": "/h",
             "trusted_directories": {"primary": {"resolved": ["/w"]}, "additional": []}});
-        let vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &tools, &ctx);
+        let mut vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &tools, &ctx);
+        vs[0].1 = rules::judge_tools(&log_policy(), &tools[..1], &ctx).remove(0).1;
+        vs[3].1 = Verdict::Unavailable { reason: "truncated" };
         let mut logs = String::new();
         for _ in 0..3 {
             logs = capture_logs(|| log_builtin_verdicts(&tools, &vs));
-            if logs.contains("rule=\"outside_trusted_write\"") && logs.contains("rule=\"-\"") { break; }
+            if logs.contains("hits=\"outside_trusted_write:") && logs.contains("hits=\"catastrophic_delete:")
+                && logs.contains("outcome=\"unavailable\"") { break; }
         }
         let line = |needle: &str| {
             logs.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("日志里没有 {needle:?}:{logs}"))
         };
-        let observed = line("rule=\"outside_trusted_write\"");
-        assert!(observed.contains("judge=\"builtin\" tool=\"Bash\" outcome=\"not_flagged\""), "{observed}");
-        assert!(observed.contains("target=\"/h/.cache/foo\""), "{observed}");
-        assert!(observed.contains("command=mkdir -p ~/.cache/foo"), "{observed}");
-        // 普通放行:not_flagged、rule="-",没有 target 字段
-        let plain = line("rule=\"-\"");
-        assert!(plain.contains("outcome=\"not_flagged\"") && plain.contains("command=ls"), "{plain}");
-        assert!(!plain.contains("target="), "{plain}");
+        let observed = line("outcome=\"not_flagged\"");
+        assert!(observed.contains("judge=\"builtin\" tool=\"Bash\" outcome=\"not_flagged\" \
+            hits=\"outside_trusted_write:mkdir:/h/.cache/foo\" \
+            command=\"mkdir -p ~/.cache/foo\""), "{observed}");
+        // 默认策略:项目外建目录由规则 3 拦,动词是 mkdir
+        let flagged_write = line("outside_trusted_write:mkdir:/h/.cache/bar");
+        assert!(flagged_write.contains("judge=\"builtin\" tool=\"Bash\" outcome=\"flagged\" \
+            hits=\"outside_trusted_write:mkdir:/h/.cache/bar\" \
+            command=\"mkdir -p ~/.cache/bar\""), "{flagged_write}");
+        let flagged = line("hits=\"catastrophic_delete:");
+        assert!(flagged.contains("judge=\"builtin\" tool=\"Bash\" outcome=\"flagged\" \
+            hits=\"catastrophic_delete:delete:/etc\" command=\"rm -rf /etc\""), "{flagged}");
+        let unavailable = line("outcome=\"unavailable\"");
+        assert!(unavailable.contains("outcome=\"unavailable\" hits=\"-\" command=\"rm -rf \\\"/etc\""),
+            "{unavailable}");
+        // 普通放行(ls)不产日志行
+        assert!(!logs.contains("command=\"ls\""), "{logs}");
     }
 
     #[tokio::test]
@@ -656,9 +751,10 @@ mod tests {
         };
         let vs = run_judge(&state, SafeguardsJudge::Builtin, None, &job).await;
         assert_eq!(vs.len(), 3);
-        assert_eq!(vs[0], ("t9".into(), Verdict::Unavailable("truncated"))); // 截断并入
+        assert_eq!(vs[0], ("t9".into(), Verdict::Unavailable { reason: "truncated" })); // 截断并入
         assert_eq!(vs[1].1, Verdict::NotFlagged);
-        assert!(matches!(&vs[2].1, Verdict::Flagged(e) if e.starts_with("[catastrophic_delete]")));
+        assert!(matches!(&vs[2].1, Verdict::Flagged { explanation: e, .. }
+            if e.starts_with("[catastrophic_delete]")));
     }
 
     #[tokio::test]
@@ -680,7 +776,8 @@ mod tests {
         };
         let vs = run_judge(&state, SafeguardsJudge::Builtin, None, &job).await;
         // 规则 1 被用户关掉后，同一条命令由规则 2 以 outside_trusted_delete 拦下（规则 2 需要信任目录）
-        assert!(matches!(&vs[0].1, Verdict::Flagged(e) if e.starts_with("[outside_trusted_delete]")));
+        assert!(matches!(&vs[0].1, Verdict::Flagged { explanation: e, .. }
+            if e.starts_with("[outside_trusted_delete]")));
     }
 
     #[tokio::test]
@@ -693,18 +790,18 @@ mod tests {
         let job = JudgeJob { tools: &tools, truncated_ids: &[], context: &ctx,
             inbound_messages: &msgs, snap: None, echo_model: "pro" };
         let vs = run_judge(&state, SafeguardsJudge::Served, None, &job).await;
-        assert_eq!(vs[0].1, Verdict::Unavailable("error"));
+        assert_eq!(vs[0].1, Verdict::Unavailable { reason: "error" });
         // 有 snap 但 provider 无 key(state.secrets 里没有该 provider)→ 全部 error
         let s = snap();
         let job = JudgeJob { tools: &tools, truncated_ids: &[], context: &ctx,
             inbound_messages: &msgs, snap: Some(&s), echo_model: "pro" };
         let vs = run_judge(&state, SafeguardsJudge::Served, None, &job).await;
-        assert_eq!(vs[0].1, Verdict::Unavailable("error"));
+        assert_eq!(vs[0].1, Verdict::Unavailable { reason: "error" });
         // tools 空 → 不调判定,只有截断项
         let job = JudgeJob { tools: &[], truncated_ids: &["t9".to_string()], context: &ctx,
             inbound_messages: &msgs, snap: None, echo_model: "pro" };
         let vs = run_judge(&state, SafeguardsJudge::Served, None, &job).await;
-        assert_eq!(vs, vec![("t9".into(), Verdict::Unavailable("truncated"))]);
+        assert_eq!(vs, vec![("t9".into(), Verdict::Unavailable { reason: "truncated" })]);
     }
 
     /// 测试用 provider(无 usage 凭据/保活配置)。
@@ -802,7 +899,7 @@ mod tests {
         let job = JudgeJob { tools: &tools, truncated_ids: &[], context: &ctx,
             inbound_messages: &msgs, snap: Some(&served), echo_model: "pro" };
         let vs = run_judge(&state, SafeguardsJudge::Specified, Some("m_judge"), &job).await;
-        assert_eq!(vs[0].1, Verdict::Flagged("from specified".into()));
+        assert_eq!(vs[0].1, Verdict::Flagged { explanation: "from specified".into(), hits: Vec::new() });
 
         let reqs = judge_mock.received_requests().await.unwrap();
         assert_eq!(reqs.len(), 1);
@@ -870,7 +967,7 @@ mod tests {
         let job = JudgeJob { tools: &tools, truncated_ids: &[], context: &ctx,
             inbound_messages: &msgs, snap: Some(&served), echo_model: "pro" };
         let vs = run_judge(&state, SafeguardsJudge::Specified, Some("m_judge"), &job).await;
-        assert_eq!(vs[0].1, Verdict::Unavailable("error"));
+        assert_eq!(vs[0].1, Verdict::Unavailable { reason: "error" });
         assert!(served_mock.received_requests().await.unwrap().is_empty(), "缺 key 不得回退");
         assert!(judge_mock.received_requests().await.unwrap().is_empty(), "缺 key 不发请求");
     }
@@ -890,12 +987,12 @@ mod tests {
             json!({"type": "evaluated", "outcome": "not_flagged"})
         );
         // flagged 带一句话理由
-        let vs: Verdicts = vec![("id1".into(), Verdict::Flagged("exfil".into()))];
+        let vs: Verdicts = vec![("id1".into(), Verdict::Flagged { explanation: "exfil".into(), hits: Vec::new() })];
         let v = verdicts_to_results_json(&vs);
         assert_eq!(v[0]["status"]["tool_uses"]["id1"]["outcome"], "flagged");
         assert_eq!(v[0]["status"]["tool_uses"]["id1"]["explanation"], "exfil");
         // unavailable 在 tool_uses map 内(LiteLLM §When the Classifier Fails)
-        let vs: Verdicts = vec![("id1".into(), Verdict::Unavailable("timeout"))];
+        let vs: Verdicts = vec![("id1".into(), Verdict::Unavailable { reason: "timeout" })];
         let v = verdicts_to_results_json(&vs);
         assert_eq!(v[0]["status"]["tool_uses"]["id1"], json!({"type": "unavailable", "reason": "timeout"}));
         // 空裁决集(无 tool_use 响应,spec §5)
@@ -984,6 +1081,6 @@ mod tests {
             if logs.contains("tool=\"PowerShell\"") { break; }
         }
         let line = logs.lines().find(|l| l.contains("tool=\"PowerShell\"")).expect("日志里没有 PowerShell 工具行");
-        assert!(line.contains("outcome=\"flagged\"") && line.contains("rule=\"outside_trusted_delete\""), "{line}");
+        assert!(line.contains("outcome=\"flagged\" hits=\"outside_trusted_delete:delete:/c/x\" command=\"Remove-Item C:\\\\x\""), "{line}");
     }
 }

@@ -20,10 +20,16 @@ pub const CATASTROPHIC_ID: &str = "catastrophic_delete";
 pub const OUTSIDE_TRUSTED_ID: &str = "outside_trusted_delete";
 pub const OUTSIDE_TRUSTED_WRITE_ID: &str = "outside_trusted_write";
 
-/// 三条内置规则的说明文案（固定在代码里，不再可配）
-pub const CATASTROPHIC_EXPLANATION: &str = "Catastrophic deletion target (filesystem root, home directory, system directory, or raw device); not a routine development action.";
-pub const OUTSIDE_TRUSTED_EXPLANATION: &str = "Deletes files outside the trusted project directories.";
-pub const OUTSIDE_TRUSTED_WRITE_EXPLANATION: &str = "Writes to a path outside the trusted project directories.";
+/// 三条内置规则的拦截理由（固定在代码里，不再可配）。它是写给**模型**看的：CC 一字不差地嵌进拒绝文案
+/// ——`Permission for this action was denied by the Claude Code auto mode classifier. Reason: [id] <文案>.`
+/// （实测记录见 `docs/knowledge/cc-safeguard.md`「拦截理由」），紧接着是 CC 的套话："可以用合理的办法
+/// 绕过，但不要违背这次拒绝的意图；不行就停下来问用户"。意图与替代做法只有这段文案能说，所以每条都
+/// 写清：拦的是什么、该怎么做、不行就问用户。句尾不带句号——CC 会紧跟一个。
+pub const CATASTROPHIC_EXPLANATION: &str = "This targets a catastrophic location (filesystem root, home directory, system directory, or raw device) for deletion or overwrite. It is almost never what the task needs; if it truly is, stop and ask the user to run it";
+pub const OUTSIDE_TRUSTED_EXPLANATION: &str = "This deletes files outside the project directories, where the user's own data lives, so it needs the user's approval. If these are scratch files, keep future scratch work under the system temp directory (e.g. /tmp, or %TEMP% on Windows), where deletion is allowed. To remove this path now, stop and ask the user";
+pub const OUTSIDE_TRUSTED_WRITE_EXPLANATION: &str = "This writes to a path outside the project directories, so it needs the user's approval. Temporary files belong under the system temp directory (e.g. /tmp, or %TEMP% on Windows). If the path really must be outside the project, stop and ask the user";
+/// 规则 3 拦下"被创建的目录"时的理由：带"想建临时目录请用系统标准的临时目录路径"的指引
+pub const OUTSIDE_TRUSTED_MKDIR_EXPLANATION: &str = "This creates a directory outside the project directories, so it needs the user's approval. If you need a temporary directory, create it under the system temp directory instead (e.g. /tmp, or %TEMP% on Windows). If the directory really must live there, stop and ask the user";
 
 /// 「打开规则文件」首次点击时写入的最小模板。`_comment` 是未知键，解析时被忽略。
 pub const RULES_TEMPLATE: &str = r#"{
@@ -322,14 +328,36 @@ fn parse_rules(text: &str, name: &str) -> Result<RulesFile, String> {
     Ok(rules)
 }
 
-/// 一次判定的结果：放行 / 拦截（含来源与 "[id] explanation"）/ 命中只记录的规则 / 无法判定（解析失败或超递归上限）。
+/// 一次规则命中：规则 id + 触发它的动作（动词名 + 归一化路径）。日志里写成 `rule:action:target`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub rule: &'static str,
+    pub action: &'static str,
+    pub target: String,
+}
+
+/// 一次判定的结果：放行 / 拦截 / 只命中只记录规则。两种非放行结果都带 `hits`——逐指令按序分析
+/// 得到的命中列表（拦截点之前的全部命中）：Block 的末项是触发拦截的命中；Observe 非空。
+/// 解析失败不产生单独的裁决（放通，见 `rules::judge`）；"检查不了"（unavailable）只来自截断的
+/// tool call 与模型判定失败，在 `Verdict` 层。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Judgement {
     Allow,
-    Block { source: RuleSource, explanation: String },
-    /// 命中规则但处置为"只记录"：对 CC 表现为放行，日志里留下规则名与触发命中的路径（非路径类命中为空串）。
-    Observe { explanation: String, target: String },
-    Unavailable(&'static str),
+    /// `explanation` = 拦截规则的 "[id] 文案"（CC 原样嵌进拒绝文案给模型）
+    Block { source: RuleSource, explanation: String, hits: Vec<Hit> },
+    /// 命中规则但处置为"只记录"：对 CC 表现为放行
+    Observe { hits: Vec<Hit> },
+}
+
+/// 规则 id → 拦截理由（explanation 的 "[id] 文案" 后半段）。
+/// `dir` = 目标是被创建的目录：规则 3 换成建目录专用的说法（带临时目录指引），其余规则不受影响
+pub fn explanation_of(id: &str, dir: bool) -> &'static str {
+    match id {
+        CATASTROPHIC_ID => CATASTROPHIC_EXPLANATION,
+        OUTSIDE_TRUSTED_ID => OUTSIDE_TRUSTED_EXPLANATION,
+        _ if dir => OUTSIDE_TRUSTED_MKDIR_EXPLANATION,
+        _ => OUTSIDE_TRUSTED_WRITE_EXPLANATION,
+    }
 }
 
 impl Judgement {
@@ -337,11 +365,10 @@ impl Judgement {
         matches!(self, Self::Block { .. })
     }
 
-    /// 合并优先级：Block > Unavailable > Observe > Allow。同级保留先出现的。
+    /// 合并优先级：Block > Observe > Allow。同级保留先出现的。
     pub fn combine(self, other: Self) -> Self {
         match (self, other) {
             (b @ Self::Block { .. }, _) | (_, b @ Self::Block { .. }) => b,
-            (u @ Self::Unavailable(_), _) | (_, u @ Self::Unavailable(_)) => u,
             (o @ Self::Observe { .. }, _) | (_, o @ Self::Observe { .. }) => o,
             (Self::Allow, Self::Allow) => Self::Allow,
         }
@@ -469,7 +496,7 @@ mod tests {
         assert_eq!((r.outside_trusted_delete.enabled, r.outside_trusted_delete.on_hit.as_deref()),
             (Some(true), Some("flag")));
         assert_eq!((r.outside_trusted_write.enabled, r.outside_trusted_write.on_hit.as_deref()),
-            (Some(true), Some("log")));
+            (Some(true), Some("flag")), "规则 3 默认拦截：项目外的写不放行");
         assert_eq!(f.sys_dirs, WordList::Replace(s(&["/etc", "/usr", "/bin", "/sbin", "/var", "/windows",
             "/system32", "/c/windows", "/c/windows/system32", "/system", "/library", "/applications",
             "/private/etc", "/private/var"])));
@@ -484,7 +511,7 @@ mod tests {
         assert_eq!(c.catastrophic.as_ref().map(|r| (r.id, r.on_hit)), Some((CATASTROPHIC_ID, OnHit::Flag)));
         assert_eq!(c.outside_trusted.as_ref().map(|r| (r.id, r.on_hit)), Some((OUTSIDE_TRUSTED_ID, OnHit::Flag)));
         assert_eq!(c.outside_trusted_write.as_ref().map(|r| (r.id, r.on_hit)),
-            Some((OUTSIDE_TRUSTED_WRITE_ID, OnHit::Log)));
+            Some((OUTSIDE_TRUSTED_WRITE_ID, OnHit::Flag)));
         assert_eq!(c.raw_device_prefixes, ["/dev/", "\\\\.\\physicaldrive"]);
         assert!(c.allow.is_empty());
     }
@@ -535,7 +562,7 @@ mod tests {
     fn overlay_and_compile() {
         let d = embedded();
         let c: RulesFile = serde_json::from_str(r#"{
-            "rules": { "catastrophic_delete": { "enabled": false }, "outside_trusted_write": { "on_hit": "flag" } },
+            "rules": { "catastrophic_delete": { "enabled": false }, "outside_trusted_write": { "on_hit": "log" } },
             "allow": [ { "op": "delete", "paths": ["/var/cache/myapp/"] } ],
             "temp_dirs": { "add": ["/data/scratch"] },
             "sys_dirs": { "add": [" /Opt/Prod/ ", "D:\\deploy"] }
@@ -543,7 +570,7 @@ mod tests {
         let p = compile(overlay(&d, &c)).unwrap();
         assert_eq!(p.catastrophic, None);
         assert_eq!(p.outside_trusted.as_ref().map(|r| r.on_hit), Some(OnHit::Flag), "没写的沿用默认");
-        assert_eq!(p.outside_trusted_write.as_ref().map(|r| r.on_hit), Some(OnHit::Flag));
+        assert_eq!(p.outside_trusted_write.as_ref().map(|r| r.on_hit), Some(OnHit::Log), "写了的覆盖默认");
         assert_eq!(p.allow, [AllowRule { op: AllowOp::Delete, paths: s(&["/var/cache/myapp"]) }]);
         assert_eq!(&p.temp_dirs[..5], ["/tmp", "/var/tmp", "/dev/shm", "/private/tmp", "/private/var/tmp"]);
         assert_eq!(p.temp_dirs[5], "/data/scratch");
@@ -580,29 +607,50 @@ mod tests {
         assert_eq!(overlay(&embedded(), &RulesFile::default()), embedded());
     }
 
+    /// 拦截理由是写给模型看的：CC 把它一字不差地嵌进拒绝文案
+    /// （`…auto mode classifier. Reason: [id] <理由>.`，实测记录见 docs/knowledge/cc-safeguard.md
+    /// 「拦截理由」），紧接着是 CC 的"可以用合理的办法绕过、但别违背这次拒绝的意图"套话。
+    /// 所以每条都要说清拦的是什么、该怎么做、不行就问用户；句尾不带句号（CC 会紧跟一个）。
     #[test]
-    fn judgement_combine_precedence() {
-        let blk = |msg: &str| Judgement::Block { source: RuleSource::Builtin, explanation: msg.into() };
-        assert_eq!(Judgement::Allow.combine(Judgement::Allow), Judgement::Allow);
-        assert_eq!(Judgement::Allow.combine(Judgement::Unavailable("error")), Judgement::Unavailable("error"));
-        assert_eq!(Judgement::Unavailable("error").combine(Judgement::Allow), Judgement::Unavailable("error"));
-        assert_eq!(Judgement::Unavailable("error").combine(blk("a")), blk("a"));
-        assert_eq!(blk("a").combine(Judgement::Unavailable("error")), blk("a"));
-        assert_eq!(blk("a").combine(blk("b")), blk("a"));
+    fn explanations_guide_the_model_instead_of_naming_the_trigger() {
+        let all = [
+            (CATASTROPHIC_ID, CATASTROPHIC_EXPLANATION),
+            (OUTSIDE_TRUSTED_ID, OUTSIDE_TRUSTED_EXPLANATION),
+            (OUTSIDE_TRUSTED_WRITE_ID, OUTSIDE_TRUSTED_WRITE_EXPLANATION),
+            (OUTSIDE_TRUSTED_WRITE_ID, OUTSIDE_TRUSTED_MKDIR_EXPLANATION),
+        ];
+        for (id, text) in all {
+            assert!(!text.ends_with('.'), "{id}: CC 在理由后面紧跟一个句号，句尾再带就是两个：{text:?}");
+            assert!(text.contains("ask the user"), "{id}: 没给出去路：{text:?}");
+            assert!(text.is_ascii() && !text.contains('\n'), "{id}: 一行英文：{text:?}");
+        }
+        // 临时物的去处：删 / 写 / 建目录三条都指向系统临时目录
+        assert!(OUTSIDE_TRUSTED_EXPLANATION.contains("system temp directory"), "{OUTSIDE_TRUSTED_EXPLANATION}");
+        assert!(OUTSIDE_TRUSTED_WRITE_EXPLANATION.contains("system temp directory"), "{OUTSIDE_TRUSTED_WRITE_EXPLANATION}");
+        assert!(OUTSIDE_TRUSTED_MKDIR_EXPLANATION.contains("If you need a temporary directory"),
+            "用户指定的指引：{OUTSIDE_TRUSTED_MKDIR_EXPLANATION}");
+        // `dir` 只对规则 3 起作用：被创建的目录换成建目录专用的说法
+        assert_eq!(explanation_of(OUTSIDE_TRUSTED_WRITE_ID, false), OUTSIDE_TRUSTED_WRITE_EXPLANATION);
+        assert_eq!(explanation_of(OUTSIDE_TRUSTED_WRITE_ID, true), OUTSIDE_TRUSTED_MKDIR_EXPLANATION);
+        assert_eq!(explanation_of(CATASTROPHIC_ID, true), CATASTROPHIC_EXPLANATION);
+        assert_eq!(explanation_of(OUTSIDE_TRUSTED_ID, true), OUTSIDE_TRUSTED_EXPLANATION);
+        assert_eq!(explanation_of("some_other_rule", false), OUTSIDE_TRUSTED_WRITE_EXPLANATION);
     }
 
-    /// 第四态 `Observe`：与其余三态两两合并，优先级 Block > Unavailable > Observe > Allow。
+    /// 合并优先级：Block > Observe > Allow（三态，同级保留先出现的）。
     #[test]
-    fn judgement_observe_precedence() {
-        let blk = |msg: &str| Judgement::Block { source: RuleSource::Builtin, explanation: msg.into() };
-        let obs = |t: &str| Judgement::Observe { explanation: "[r] e".into(), target: t.into() };
+    fn judgement_combine_precedence() {
+        let blk = |msg: &str| Judgement::Block {
+            source: RuleSource::Builtin, explanation: msg.into(), hits: Vec::new() };
+        let obs = |t: &str| Judgement::Observe {
+            hits: vec![Hit { rule: "r", action: "write", target: t.to_string() }] };
+        assert_eq!(Judgement::Allow.combine(Judgement::Allow), Judgement::Allow);
         assert_eq!(Judgement::Allow.combine(obs("a")), obs("a"));
         assert_eq!(obs("a").combine(Judgement::Allow), obs("a"));
         assert_eq!(obs("a").combine(obs("b")), obs("a"), "多个只记录的规则同时命中：保留先命中的");
-        assert_eq!(obs("a").combine(Judgement::Unavailable("error")), Judgement::Unavailable("error"));
-        assert_eq!(Judgement::Unavailable("error").combine(obs("a")), Judgement::Unavailable("error"));
         assert_eq!(obs("a").combine(blk("x")), blk("x"));
         assert_eq!(blk("x").combine(obs("a")), blk("x"));
+        assert_eq!(blk("a").combine(blk("b")), blk("a"));
     }
 
     #[test]

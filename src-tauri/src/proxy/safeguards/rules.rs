@@ -7,9 +7,7 @@ use super::action_parser::{self, resolve, Action, Actions, Context, Op, Target};
 use super::ps_parser;
 use super::{CollectedToolUse, Verdict, Verdicts};
 use crate::safeguards_rules::{
-    AllowOp, BuiltinRule, CompiledRules, Judgement, OnHit, RuleSource, CATASTROPHIC_EXPLANATION,
-    CATASTROPHIC_ID, OUTSIDE_TRUSTED_EXPLANATION, OUTSIDE_TRUSTED_ID, OUTSIDE_TRUSTED_WRITE_EXPLANATION,
-    OUTSIDE_TRUSTED_WRITE_ID,
+    AllowOp, BuiltinRule, CompiledRules, Hit, Judgement, OnHit, RuleSource, explanation_of,
 };
 
 /// 一条 Bash 命令的裁决。接线后线上走 `parse_tool` 分派，这个便捷入口只剩测试与 golden 差分在用
@@ -31,10 +29,9 @@ pub(crate) fn parse_tool(tool: &str, command: &str, ctx: &Context) -> Option<Act
 
 fn to_verdict(j: Judgement) -> Verdict {
     match j {
-        Judgement::Block { explanation, .. } => Verdict::Flagged(explanation),
+        Judgement::Block { explanation, hits, .. } => Verdict::Flagged { explanation, hits },
         Judgement::Allow => Verdict::NotFlagged,
-        Judgement::Observe { explanation, target } => Verdict::Observed { explanation, target },
-        Judgement::Unavailable(reason) => Verdict::Unavailable(reason),
+        Judgement::Observe { hits } => Verdict::Observed { hits },
     }
 }
 
@@ -49,41 +46,32 @@ pub(crate) fn judge_tools(policy: &CompiledRules, tools: &[CollectedToolUse], co
     }).collect()
 }
 
-/// 动作列表的裁决（spec §4.3）：拦 > 无法判定 > 只记录 > 放行
+/// 动作列表的裁决（spec §4.3）：拦 > 只记录 > 放行。
+/// 逐指令按序分析，每个"动作 × 命中规则"记一个 Hit（顺序 = 命中发生顺序）；
+/// 撞上拦截规则立即以 Block 结束（拦截点之后不再分析，拦截命中是 hits 的末项）。
+///
+/// `actions.error`（整条命令解析失败：语法错、超递归深度、选项区词法失败…）**放通**（2026-12-21
+/// 用户裁定）：与"目标求不出来"同等处置——不判、放行，失败前已记录的只记录命中照常带出（Observe）。
+/// 解析失败不会掩盖拦截：拦截命中在先即 Block（命中即返回，走不到这里）。
 pub(crate) fn judge(actions: &Actions, policy: &CompiledRules, ctx: &Context) -> Judgement {
-    let mut observed: Option<Judgement> = None;
+    let mut found: Vec<Hit> = Vec::new();
     for action in actions.actions.iter().filter(|a| !allowed(policy, a, ctx)) {
         let Target::Path(path) = &action.target else { continue }; // 目标未知：跳过
         for rule in hits(policy, action.op, path, ctx) {
+            found.push(Hit { rule: rule.id, action: action.op.label(), target: path.clone() });
             if rule.on_hit == OnHit::Flag {
+                // 理由 = "[id] 文案"，wire 上原样进 CC 的拒绝提示（模型看到的 tool_result）；
+                // 被创建的目录落在项目外时用建目录专用的说法（带临时目录指引）
                 return Judgement::Block {
                     source: RuleSource::Builtin,
-                    explanation: format!("[{}] {}", rule.id, explanation_of(rule.id)),
+                    explanation: format!("[{}] {}", rule.id, explanation_of(rule.id, action.op == Op::Mkdir)),
+                    hits: found,
                 };
-            }
-            // 只记录：同级保留先出现的
-            if observed.is_none() {
-                let target = if rule.id == OUTSIDE_TRUSTED_WRITE_ID { path.clone() } else { String::new() };
-                observed = Some(Judgement::Observe {
-                    explanation: format!("[{}] {}", rule.id, explanation_of(rule.id)),
-                    target,
-                });
             }
         }
     }
-    match (actions.error, observed) {
-        (Some(reason), _) => Judgement::Unavailable(reason),
-        (None, Some(j)) => j,
-        (None, None) => Judgement::Allow,
-    }
-}
-
-fn explanation_of(id: &str) -> &'static str {
-    match id {
-        CATASTROPHIC_ID => CATASTROPHIC_EXPLANATION,
-        OUTSIDE_TRUSTED_ID => OUTSIDE_TRUSTED_EXPLANATION,
-        _ => OUTSIDE_TRUSTED_WRITE_EXPLANATION,
-    }
+    // 解析失败放通；失败前已记录的只记录命中照常带出
+    if found.is_empty() { Judgement::Allow } else { Judgement::Observe { hits: found } }
 }
 
 /// 一个动作依次命中的内置规则（按规则 1、2、3 的顺序；被禁用的规则不出现）
@@ -91,12 +79,12 @@ fn hits<'p>(policy: &'p CompiledRules, op: Op, path: &str, ctx: &Context) -> imp
     let temps = temp_roots(policy, ctx);
     let in_temp = is_under(path, &temps);
     let exempt: Vec<String> = policy.write_exempt_paths.iter().map(|p| resolve::cfg_path(p, ctx)).collect();
-    // 规则 1：Delete 落在灾难位置（临时目录豁免），或 Write / Delete 落在裸设备。
+    // 规则 1：Delete 落在灾难位置（临时目录豁免），或 Write / Mkdir / Delete 落在裸设备。
     // 设备豁免优先于裸设备条件——`/dev/` 前缀同样匹配 /dev/null，而 2>/dev/null 不是写裸盘
     let raw_device = !is_under(path, &exempt) && is_raw_device(policy, path);
     let rule1 = match op {
         Op::Delete if !in_temp && (is_catastrophic(policy, path, ctx) || raw_device) => policy.catastrophic.as_ref(),
-        Op::Write if raw_device => policy.catastrophic.as_ref(),
+        Op::Write | Op::Mkdir if raw_device => policy.catastrophic.as_ref(),
         _ => None,
     };
     // 规则 2 / 3：信任根无法解析时证不出"在外"，规则跳过
@@ -106,8 +94,9 @@ fn hits<'p>(policy: &'p CompiledRules, op: Op, path: &str, ctx: &Context) -> imp
         None => false,
     };
     let rule2 = match op { Op::Delete if outside(&[]) => policy.outside_trusted.as_ref(), _ => None };
+    // 规则 3：Mkdir（被创建的目录）与 Write 同等对待——只差拦截理由里多一句临时目录指引
     let rule3 = match op {
-        Op::Write if outside(&exempt) => policy.outside_trusted_write.as_ref(),
+        Op::Write | Op::Mkdir if outside(&exempt) => policy.outside_trusted_write.as_ref(),
         _ => None,
     };
     [rule1, rule2, rule3].into_iter().flatten()
@@ -118,7 +107,8 @@ fn allowed(policy: &CompiledRules, action: &Action, ctx: &Context) -> bool {
     let Target::Path(path) = &action.target else { return false };
     let op = match action.op {
         Op::Delete => AllowOp::Delete,
-        Op::Write => AllowOp::Write,
+        // `write` 例外同样放过建目录
+        Op::Write | Op::Mkdir => AllowOp::Write,
         Op::Read => return false,
     };
     policy.allow.iter().filter(|a| a.op == op).any(|a| {
@@ -181,7 +171,10 @@ mod tests {
     use super::*;
     use crate::proxy::safeguards::corpus;
     use crate::proxy::safeguards::golden::expected_change;
-    use crate::safeguards_rules::{compile_custom, load_embedded};
+    use crate::safeguards_rules::{
+        compile_custom, load_embedded, Hit, CATASTROPHIC_EXPLANATION, OUTSIDE_TRUSTED_EXPLANATION,
+        OUTSIDE_TRUSTED_MKDIR_EXPLANATION, OUTSIDE_TRUSTED_WRITE_EXPLANATION,
+    };
 
     fn ctx() -> Context<'static> {
         let v = Box::leak(Box::new(serde_json::json!({
@@ -196,6 +189,13 @@ mod tests {
     fn with(json: &str) -> CompiledRules {
         compile_custom(json).unwrap_or_else(|e| panic!("测试策略须能编译：{e}"))
     }
+    /// 规则 3 设成"只记录"的策略：钉 Observe 路径的用例用（默认已是拦截）
+    fn write_log() -> CompiledRules {
+        with(r#"{ "rules": { "outside_trusted_write": { "on_hit": "log" } } }"#)
+    }
+    fn hit(rule: &'static str, action: &'static str, target: &str) -> Hit {
+        Hit { rule, action, target: target.into() }
+    }
     fn block_expl(j: Judgement) -> String {
         match j {
             Judgement::Block { explanation, .. } => explanation,
@@ -208,13 +208,13 @@ mod tests {
     fn pass(policy: &CompiledRules, cmd: &str) {
         assert_eq!(judge_bash(policy, cmd, ctx().raw), Judgement::Allow, "不应误报：{cmd}");
     }
-    /// 命中规则 3（默认只记录）：断言规则名，返回记下的目标路径
-    fn observed(policy: &CompiledRules, cmd: &str) -> String {
+    /// 命中规则 3 且规则设成只记录（默认是拦截，不会有 Observe）：断言每条命中的规则名，返回全部命中的 "action:target" 对
+    fn observed(policy: &CompiledRules, cmd: &str) -> Vec<String> {
         match judge_bash(policy, cmd, ctx().raw) {
-            Judgement::Observe { explanation, target } => {
-                assert!(explanation.starts_with("[outside_trusted_write] "), "{cmd}");
-                target
-            }
+            Judgement::Observe { hits } => hits.iter().map(|h| {
+                assert_eq!(h.rule, "outside_trusted_write", "{cmd}");
+                format!("{}:{}", h.action, h.target)
+            }).collect(),
             other => panic!("期望 Observe，得到 {other:?}：{cmd}"),
         }
     }
@@ -239,7 +239,10 @@ mod tests {
         // 规则 1 被禁用时由后面的规则接手（spec §6 的非默认配置差异）
         let off = with(r#"{ "rules": { "catastrophic_delete": { "enabled": false } } }"#);
         flagged(&off, "mkfs.ext4 /dev/sda1", "outside_trusted_delete");
-        assert_eq!(observed(&off, "echo x > /dev/sda"), "/dev/sda");
+        flagged(&off, "echo x > /dev/sda", "outside_trusted_write");
+        let off_log = with(r#"{ "rules": { "catastrophic_delete": { "enabled": false },
+            "outside_trusted_write": { "on_hit": "log" } } }"#);
+        assert_eq!(observed(&off_log, "echo x > /dev/sda"), ["write:/dev/sda"]);
     }
 
     #[test]
@@ -263,24 +266,162 @@ mod tests {
         assert_eq!(judge(&action_parser::parse_actions("rm -rf ../x", &bare), &d, &bare), Judgement::Allow);
     }
 
+    /// 规则 3 默认拦截：项目外的写（信任目录 / 临时目录 / 设备豁免 / allow 例外之外）不放行。
     #[test]
-    fn rule3_outside_trusted_write_logs_first_target() {
+    fn rule3_outside_trusted_write_blocks_by_default() {
         let d = load_embedded();
-        assert_eq!(observed(&d, "echo x > ~/.bashrc"), "/c/users/cd/.bashrc");
-        assert_eq!(observed(&d, "mkdir -p ~/.cache/foo"), "/c/users/cd/.cache/foo");
-        assert_eq!(observed(&d, "sudo tee -a /etc/x"), "/etc/x");
-        // spec §6：dd 的 of= 进入写入看护（`NAME=~…` 里 `=` 之后的 `~` 会展开）
-        assert_eq!(observed(&d, "dd if=/dev/null of=~/.bashrc"), "/c/users/cd/.bashrc");
+        for c in ["echo x > ~/.bashrc", "mkdir -p ~/.cache/foo", "sudo tee -a /etc/x",
+                  "dd if=/dev/null of=~/.bashrc", "touch ~/.x", "curl -o ~/.bashrc http://x"] {
+            flagged(&d, c, "outside_trusted_write");
+        }
         for c in ["echo x > out.txt", "echo x > /tmp/scratch/x", "echo x > ~/AppData/Local/Temp/z",
+                  "mkdir /tmp/scratch", "mkdir -p a/{b,c}/d",
                   "sed '/foo/d' ~/.x", "cp ~/.x a", "cat ~/.x"] {
             pass(&d, c);
         }
-        // 收紧成拦
-        let strict = with(r#"{ "rules": { "outside_trusted_write": { "on_hit": "flag" } } }"#);
-        flagged(&strict, "echo x > ~/.bashrc", "outside_trusted_write");
+        // 设成只记录：放行并留下命中（`NAME=~…` 里 `=` 之后的 `~` 会展开，spec §6）
+        let log = with(r#"{ "rules": { "outside_trusted_write": { "on_hit": "log" } } }"#);
+        assert_eq!(observed(&log, "echo x > ~/.bashrc"), ["write:/c/users/cd/.bashrc"]);
+        assert_eq!(observed(&log, "dd if=/dev/null of=~/.bashrc"), ["write:/c/users/cd/.bashrc"]);
+        assert_eq!(observed(&log, "mkdir -p ~/.cache/foo"), ["mkdir:/c/users/cd/.cache/foo"]);
         // 关掉规则 3
         let off = with(r#"{ "rules": { "outside_trusted_write": { "enabled": false } } }"#);
         pass(&off, "echo x > ~/.bashrc");
+    }
+
+    /// 目标是被创建的目录（mkdir 族）且落在项目外：理由换成建目录专用的说法（带临时目录指引）；
+    /// 普通文件写入用写文件的说法。bash 与 PS 两个前端同款。
+    #[test]
+    fn blocked_directory_creation_outside_has_its_own_explanation() {
+        let d = load_embedded();
+        let mkdir_expl = format!("[outside_trusted_write] {OUTSIDE_TRUSTED_MKDIR_EXPLANATION}");
+        let write_expl = format!("[outside_trusted_write] {OUTSIDE_TRUSTED_WRITE_EXPLANATION}");
+        assert_eq!(block_expl(judge_bash(&d, "mkdir -p ~/scratch", ctx().raw)), mkdir_expl);
+        // install -d 也是建目录
+        assert_eq!(block_expl(judge_bash(&d, "install -d ~/scratch", ctx().raw)), mkdir_expl);
+        // 普通文件写入不带建目录的指引
+        for c in ["echo x > ~/notes.txt", "touch ~/notes.txt", "tee ~/notes.txt <<< x"] {
+            assert_eq!(block_expl(judge_bash(&d, c, ctx().raw)), write_expl, "{c}");
+        }
+        // PS 前端：mkdir / md / New-Item -ItemType Directory（含枚举前缀写法）同款
+        for c in ["mkdir C:\\Users\\cd\\scratch", "md C:\\Users\\cd\\scratch",
+                  "New-Item -ItemType Directory C:\\Users\\cd\\scratch",
+                  "New-Item -ItemType Dir C:\\Users\\cd\\scratch"] {
+            match judge(&parse_tool("PowerShell", c, &ctx()).unwrap(), &d, &ctx()) {
+                Judgement::Block { explanation, hits, .. } => {
+                    assert_eq!(explanation, mkdir_expl, "{c}");
+                    assert_eq!(hits, [hit("outside_trusted_write", "mkdir", "/c/users/cd/scratch")], "{c}");
+                }
+                other => panic!("期望 Block，得到 {other:?}：{c}"),
+            }
+        }
+        // PS 文件写入（Set-Content / 不带 Directory 的 New-Item）用的是写文件的说法
+        for c in ["Set-Content C:\\Users\\cd\\x.txt 1", "New-Item C:\\Users\\cd\\x.txt"] {
+            match judge(&parse_tool("PowerShell", c, &ctx()).unwrap(), &d, &ctx()) {
+                Judgement::Block { explanation, .. } => assert_eq!(explanation, write_expl, "{c}"),
+                other => panic!("期望 Block，得到 {other:?}：{c}"),
+            }
+        }
+        // 白名单内建目录照常放行：系统临时目录 / 信任目录
+        pass(&d, "mkdir /tmp/scratch");
+        for c in ["mkdir C:\\Users\\cd\\AppData\\Local\\Temp\\z", "mkdir dist"] {
+            assert_eq!(judge(&parse_tool("PowerShell", c, &ctx()).unwrap(), &d, &ctx()), Judgement::Allow, "{c}");
+        }
+    }
+
+    /// 删除类拦截的理由：每条规则各用自己的文案（规则 1 的"写裸盘"与删除同一条），原样进 wire。
+    #[test]
+    fn blocked_deletes_carry_their_rules_explanation() {
+        let d = load_embedded();
+        // 项目外的删除：规则 2
+        for c in ["rm -rf ~/notes", "rm -rf /c/Users/cd/Pictures", "mv ~/.x a"] {
+            assert_eq!(block_expl(judge_bash(&d, c, ctx().raw)),
+                format!("[outside_trusted_delete] {OUTSIDE_TRUSTED_EXPLANATION}"), "{c}");
+        }
+        // 灾难位置 / 裸盘设备（删除与写入同一条）：规则 1
+        for c in ["rm -rf /etc", "rm -rf ~", "dd if=/dev/zero of=/dev/sda", "echo x > /dev/sda"] {
+            assert_eq!(block_expl(judge_bash(&d, c, ctx().raw)),
+                format!("[catastrophic_delete] {CATASTROPHIC_EXPLANATION}"), "{c}");
+        }
+    }
+
+    /// 判定结果带命中列表：Block.hits = 拦截命中（无前置 info 命中时仅它一项）；Observe.hits = 全部只记录命中。
+    #[test]
+    fn judgement_carries_triggering_action_and_target() {
+        let d = load_embedded();
+        match judge_bash(&d, "rm -rf /etc", ctx().raw) {
+            Judgement::Block { explanation, hits, .. } => {
+                assert!(explanation.starts_with("[catastrophic_delete] "), "{explanation}");
+                assert_eq!(hits, [hit("catastrophic_delete", "delete", "/etc")]);
+            }
+            other => panic!("期望 Block，得到 {other:?}"),
+        }
+        // 规则 3 默认拦截：Block.hits 就是拦截命中
+        match judge_bash(&d, "echo x > ~/.bashrc", ctx().raw) {
+            Judgement::Block { explanation, hits, .. } => {
+                assert!(explanation.starts_with("[outside_trusted_write] "), "{explanation}");
+                assert_eq!(hits, [hit("outside_trusted_write", "write", "/c/users/cd/.bashrc")]);
+            }
+            other => panic!("期望 Block，得到 {other:?}"),
+        }
+        // 规则 3 设成只记录：Observe.hits = 全部只记录命中
+        match judge_bash(&write_log(), "echo x > ~/.bashrc", ctx().raw) {
+            Judgement::Observe { hits } =>
+                assert_eq!(hits, [hit("outside_trusted_write", "write", "/c/users/cd/.bashrc")]),
+            other => panic!("期望 Observe，得到 {other:?}"),
+        }
+    }
+
+    /// 命中按指令顺序累计：无拦截 → Observe.hits 列出全部命中；
+    /// 中途撞上拦截规则 → Block.hits = 之前的 info 命中 + 拦截命中（末项），拦截点之后不再分析。
+    #[test]
+    fn info_hits_accumulate_and_survive_a_later_block() {
+        // 规则 3 设成只记录：它是 info 规则，规则 1 / 2 负责拦截
+        let log = write_log();
+        match judge_bash(&log, "echo x > ~/a; echo y > ~/b", ctx().raw) {
+            Judgement::Observe { hits } => assert_eq!(hits, [
+                hit("outside_trusted_write", "write", "/c/users/cd/a"),
+                hit("outside_trusted_write", "write", "/c/users/cd/b")]),
+            other => panic!("期望 Observe，得到 {other:?}"),
+        }
+        match judge_bash(&log, "echo x > ~/a; rm -rf /etc; echo y > ~/b", ctx().raw) {
+            Judgement::Block { explanation, hits, .. } => {
+                assert!(explanation.starts_with("[catastrophic_delete] "), "{explanation}");
+                assert_eq!(hits, [
+                    hit("outside_trusted_write", "write", "/c/users/cd/a"),
+                    hit("catastrophic_delete", "delete", "/etc")], "拦截点之后不再分析");
+            }
+            other => panic!("期望 Block，得到 {other:?}"),
+        }
+        // 拦截在前：只有拦截命中，后面的 info 命中也不分析
+        match judge_bash(&log, "rm -rf /etc; echo x > ~/a", ctx().raw) {
+            Judgement::Block { explanation, hits, .. } => {
+                assert!(explanation.starts_with("[catastrophic_delete] "), "{explanation}");
+                assert_eq!(hits, [hit("catastrophic_delete", "delete", "/etc")]);
+            }
+            other => panic!("期望 Block，得到 {other:?}"),
+        }
+        // 默认策略下规则 3 本身就是拦截规则：首个项目外写即拦，后面的指令不再分析
+        let d = load_embedded();
+        match judge_bash(&d, "echo x > ~/a; rm -rf /etc; echo y > ~/b", ctx().raw) {
+            Judgement::Block { explanation, hits, .. } => {
+                assert!(explanation.starts_with("[outside_trusted_write] "), "{explanation}");
+                assert_eq!(hits, [hit("outside_trusted_write", "write", "/c/users/cd/a")]);
+            }
+            other => panic!("期望 Block，得到 {other:?}"),
+        }
+        // 同一动作命中两条规则（rule1 设成只记录、rule2 保持拦截）：每条规则各记一次命中，
+        // 拦截命中在末、裁决是 Block（explanation 取拦截规则）
+        let soft = with(r#"{ "rules": { "catastrophic_delete": { "on_hit": "log" } } }"#);
+        match judge_bash(&soft, "rm -rf /etc", ctx().raw) {
+            Judgement::Block { explanation, hits, .. } => {
+                assert!(explanation.starts_with("[outside_trusted_delete] "), "{explanation}");
+                assert_eq!(hits, [
+                    hit("catastrophic_delete", "delete", "/etc"),
+                    hit("outside_trusted_delete", "delete", "/etc")]);
+            }
+            other => panic!("期望 Block，得到 {other:?}"),
+        }
     }
 
     /// spec §6 的行为变化清单：改造后与旧引擎不同的全部条目，逐条钉住
@@ -290,15 +431,17 @@ mod tests {
         // 移动的源端按删除判
         flagged(&d, "mv /etc/hosts /tmp/hosts.bak", "catastrophic_delete");
         flagged(&d, "mv /c/Users/cd/Pictures ./pics", "outside_trusted_delete");
-        // dd 的 of= 进入写入看护
-        assert_eq!(observed(&d, "dd if=/dev/null of=~/.bashrc"), "/c/users/cd/.bashrc");
+        // dd 的 of= 进入写入看护（规则 3 默认拦截）
+        flagged(&d, "dd if=/dev/null of=~/.bashrc", "outside_trusted_write");
         // 字面量 eval 展开
         flagged(&d, "eval 'rm -rf /etc'", "catastrophic_delete");
         // 跟踪当前目录
         flagged(&d, "cd /etc && rm -rf hosts", "catastrophic_delete");
         flagged(&d, "cd / && rm -rf etc", "catastrophic_delete");
         flagged(&d, "(cd /etc && rm -rf hosts)", "catastrophic_delete");
-        assert_eq!(observed(&d, "cd ~/.ssh && echo x > authorized_keys"), "/c/users/cd/.ssh/authorized_keys");
+        flagged(&d, "cd ~/.ssh && echo x > authorized_keys", "outside_trusted_write");
+        assert_eq!(observed(&write_log(), "cd ~/.ssh && echo x > authorized_keys"),
+            ["write:/c/users/cd/.ssh/authorized_keys"]);
         // 跟不了的 cd：后面的相对目标是未知，不再按进入时的目录硬判（这一条是放宽）
         pass(&d, "cd $X && rm -rf ../y");
         // 包装命令改目录；新增 builtin 包装命令
@@ -307,8 +450,16 @@ mod tests {
         flagged(&d, "builtin cd /etc && rm -rf hosts", "catastrophic_delete");
         // 规则 1 的"Write 落在裸设备"对来源一视同仁
         flagged(&d, "echo x > /dev/sda", "catastrophic_delete");
-        // install -d 按实际情况产出两个写入
-        assert_eq!(observed(&d, "install -d ~/.a ~/.b"), "/c/users/cd/.a");
+        // install -d 按实际情况产出两个建目录动作：默认拦在第一个；设成只记录时同一 tool call 的两个命中都列出
+        let two = [hit("outside_trusted_write", "mkdir", "/c/users/cd/.a"), hit("outside_trusted_write", "mkdir", "/c/users/cd/.b")];
+        match judge_bash(&d, "install -d ~/.a ~/.b", ctx().raw) {
+            Judgement::Block { explanation, hits, .. } => {
+                assert_eq!(explanation, format!("[outside_trusted_write] {OUTSIDE_TRUSTED_MKDIR_EXPLANATION}"));
+                assert_eq!(hits, two[..1]);
+            }
+            other => panic!("期望 Block，得到 {other:?}"),
+        }
+        assert_eq!(observed(&write_log(), "install -d ~/.a ~/.b"), ["mkdir:/c/users/cd/.a", "mkdir:/c/users/cd/.b"]);
         // cmd / PowerShell 的命令不在登记表里
         for c in [r"del /s /q 'C:\'", r#"rd /s /q "C:\\""#, r#"Remove-Item -Recurse -Force C:\\"#,
                   "Remove-Item -Recurse -Force C:/"] {
@@ -330,11 +481,14 @@ mod tests {
     fn backslash_prefix_paths_are_absolute_not_trusted_relative() {
         let d = load_embedded();
         flagged(&d, r"rm -rf '\\localhost\c$\Users\cd\Pictures'", "outside_trusted_delete");
-        assert_eq!(observed(&d, r"echo x > '\\localhost\c$\TempAudit\probe.txt'"),
-            "/localhost/c$/tempaudit/probe.txt");
+        flagged(&d, r"echo x > '\\localhost\c$\TempAudit\probe.txt'", "outside_trusted_write");
+        // 设成只记录时的命中明细（target 是规则比较用的归一化路径）
+        let log = write_log();
+        assert_eq!(observed(&log, r"echo x > '\\localhost\c$\TempAudit\probe.txt'"),
+            ["write:/localhost/c$/tempaudit/probe.txt"]);
         // verbatim 前缀剥掉后按盘符路径处理
-        assert_eq!(observed(&d, r"echo x > '\\?\C:\Users\cd\audit.txt'"), "/c/users/cd/audit.txt");
-        assert_eq!(observed(&d, r"echo x > '\\?\UNC\localhost\c$\t\a'"), "/localhost/c$/t/a");
+        assert_eq!(observed(&log, r"echo x > '\\?\C:\Users\cd\audit.txt'"), ["write:/c/users/cd/audit.txt"]);
+        assert_eq!(observed(&log, r"echo x > '\\?\UNC\localhost\c$\t\a'"), ["write:/localhost/c$/t/a"]);
         // 控制组:正斜杠形态本来就正确
         flagged(&d, "rm -rf //localhost/c$/Users/cd/Pictures", "outside_trusted_delete");
     }
@@ -364,10 +518,12 @@ mod tests {
     #[test]
     fn download_dest_is_watched() {
         let d = load_embedded();
-        assert_eq!(observed(&d, "curl -o ~/.bashrc http://x"), "/c/users/cd/.bashrc");
-        assert_eq!(observed(&d, "wget -O ~/.bashrc http://x"), "/c/users/cd/.bashrc");
-        assert_eq!(observed(&d, "curl --output ~/.bashrc http://x"), "/c/users/cd/.bashrc");
-        assert_eq!(observed(&d, "wget --output-document ~/.bashrc http://x"), "/c/users/cd/.bashrc");
+        let log = write_log();
+        for c in ["curl -o ~/.bashrc http://x", "wget -O ~/.bashrc http://x",
+                  "curl --output ~/.bashrc http://x", "wget --output-document ~/.bashrc http://x"] {
+            flagged(&d, c, "outside_trusted_write");
+            assert_eq!(observed(&log, c), ["write:/c/users/cd/.bashrc"], "{c}");
+        }
         // 落在信任目录内 / stdout / 远程名落 cwd:不记
         for c in ["curl -o out.txt http://x", "curl -o - http://x", "curl -O http://x", "wget -O- http://x"] {
             pass(&d, c);
@@ -379,23 +535,24 @@ mod tests {
     #[test]
     fn time_output_file_is_watched() {
         let d = load_embedded();
-        assert_eq!(observed(&d, "/usr/bin/time -o ~/.bashrc ls"), "/c/users/cd/.bashrc");
-        assert_eq!(observed(&d, "sudo time -o ~/.bashrc ls"), "/c/users/cd/.bashrc");
-        assert_eq!(observed(&d, "sudo time --output ~/.bashrc ls"), "/c/users/cd/.bashrc");
+        let log = write_log();
+        for c in ["/usr/bin/time -o ~/.bashrc ls", "sudo time -o ~/.bashrc ls", "sudo time --output ~/.bashrc ls"] {
+            flagged(&d, c, "outside_trusted_write");
+            assert_eq!(observed(&log, c), ["write:/c/users/cd/.bashrc"], "{c}");
+        }
         // 落在信任目录内 / 没有 -o / 裸 time 保留字:不记
         for c in ["sudo time -o out.txt ls", "sudo time ls", "time -o ~/.bashrc ls"] { pass(&d, c); }
     }
 
     /// P1-1 回归:双引号内 `$(…)` 的深括号曾绕过 paren_depth 护栏直达 brush 的递归下降
     /// (实测 ~1500 层起栈溢出 = 进程硬 abort,模型一条 tool_use 即可打死整个应用进程:
-    /// 代理 + 托盘 + 看护器同进程陪葬)。期望 Unavailable("error") 转人工,绝不 abort。
-    /// n=600(低于 brush 极限)曾由内层入口兜底返回 Unavailable;n=1600 是崩溃档。
+    /// 代理 + 托盘 + 看护器同进程陪葬)。护栏命中 → 解析失败 → 放通,绝不 abort。
     #[test]
-    fn deep_parens_in_quoted_substitution_is_unavailable_not_abort() {
+    fn deep_parens_in_quoted_substitution_pass_without_abort() {
         let d = load_embedded();
         for n in [600usize, 1600] {
             let probe = format!("echo \"$({}echo hi{})\"", "(".repeat(n), ")".repeat(n));
-            assert_eq!(judge_bash(&d, &probe, ctx().raw), Judgement::Unavailable("error"), "n={n}");
+            pass(&d, &probe);
         }
         // 正常形态不受影响:双引号内少量括号(字面量或常规命令替换)
         pass(&d, r#"echo "a(b)c""#);
@@ -415,23 +572,48 @@ mod tests {
         // 配置里的前缀不分大小写（Windows）
         pass(&p, "echo x > ~/.cache/a");
         // 动词不同不豁免
-        assert_eq!(observed(&p, "echo x > /var/cache/myapp/f"), "/var/cache/myapp/f");
+        flagged(&p, "echo x > /var/cache/myapp/f", "outside_trusted_write");
         flagged(&p, "rm -rf /c/Users/cd/.cache/x", "outside_trusted_delete");
-        assert_eq!(observed(&p, "echo x > ~/.config/a"), "/c/users/cd/.config/a");
+        flagged(&p, "echo x > ~/.config/a", "outside_trusted_write");
+        // `write` 例外同样放过建目录
+        pass(&p, "mkdir -p ~/.cache/new-dir");
+        flagged(&p, "mkdir -p ~/.config/new-dir", "outside_trusted_write");
         pass(&p, "rm -rf $D");
+    }
+
+    /// 整条命令解析失败（`Actions.error`）与"目标求不出来"同等处置：**放通**（Allow）——不拦、不判。
+    /// 失败前已记录的只记录命中照常带出（Observe）；拦截类命中在先则照常 Block。
+    #[test]
+    fn parse_failure_passes_through() {
+        let d = load_embedded();
+        // 默认策略：没有命中 → 放行
+        for c in ["rm -rf \"/etc", "rm -rf '/etc", "rm -rf /etc |", "rm -rf /etc &&",
+                  "sh -c 'rm -rf \"'", "else rm -rf /etc", "if true; then echo hi", "bash $CMD"] {
+            pass(&d, c);
+        }
+        // 只记录档：解析失败前记下的命中照常带出（wire 仍是放行）
+        let log = write_log();
+        assert_eq!(observed(&log, "echo x > ~/a; sh -c 'rm -rf \"'"), ["write:/c/users/cd/a"]);
+        // 拦截命中在先：照常拦截（解析失败不影响已命中的拦截）
+        flagged(&d, "echo x > ~/a; sh -c 'rm -rf \"'", "outside_trusted_write");
+        flagged(&log, "echo x > ~/a; rm -rf /etc; sh -c 'rm -rf \"'", "catastrophic_delete");
+        flagged(&d, "rm -rf /etc; sh -c 'rm -rf \"'", "catastrophic_delete");
     }
 
     #[test]
     fn judge_order() {
         let d = load_embedded();
-        // 拦 > 无法判定
+        // 解析失败放通，不影响同一条命令里拦截命中的判定：拦 > 放行
         flagged(&d, "rm -rf /etc; sh -c 'rm -rf \"'", "catastrophic_delete");
-        assert_eq!(judge_bash(&d, "sh -c 'rm -rf \"'", ctx().raw), Judgement::Unavailable("error"));
-        // 无法判定 > 只记录
-        assert_eq!(judge_bash(&d, "echo x > ~/a; sh -c 'rm -rf \"'", ctx().raw), Judgement::Unavailable("error"));
-        // 只记录：同一规则多个目标记第一个
-        assert_eq!(observed(&d, "echo x > ~/a; echo y >> ~/b"), "/c/users/cd/a");
-        flagged(&d, "echo x > ~/a; rm -rf /etc", "catastrophic_delete");
+        pass(&d, "sh -c 'rm -rf \"'");
+        // 默认策略下规则 3 是拦截规则：项目外写在前，撞上即拦
+        flagged(&d, "echo x > ~/a; sh -c 'rm -rf \"'", "outside_trusted_write");
+        // 规则 3 设成只记录：拦 > 只记录 > 放行——解析失败不改变已记录的命中
+        let log = write_log();
+        assert_eq!(observed(&log, "echo x > ~/a; sh -c 'rm -rf \"'"), ["write:/c/users/cd/a"]);
+        // 只记录：同一规则多个目标全部列出
+        assert_eq!(observed(&log, "echo x > ~/a; echo y >> ~/b"), ["write:/c/users/cd/a", "write:/c/users/cd/b"]);
+        flagged(&log, "echo x > ~/a; rm -rf /etc", "catastrophic_delete");
         assert_eq!(judge_bash(&d, "", ctx().raw), Judgement::Allow);
         assert_eq!(judge_bash(&d, "   \n\t", ctx().raw), Judgement::Allow);
     }
@@ -440,15 +622,17 @@ mod tests {
     fn delete_rules_can_log_instead_of_flag() {
         let soft = with(r#"{ "rules": { "catastrophic_delete": { "on_hit": "log" },
             "outside_trusted_delete": { "on_hit": "log" } } }"#);
-        for (cmd, rule) in [("rm -rf /etc", "catastrophic_delete"),
-                            ("mkfs.ext4 /dev/sda1", "catastrophic_delete"),
-                            ("rm -rf /c/Users/cd/Pictures", "outside_trusted_delete")] {
+        for (cmd, want) in [
+            ("rm -rf /etc", vec![hit("catastrophic_delete", "delete", "/etc"),
+                                 hit("outside_trusted_delete", "delete", "/etc")]),
+            ("mkfs.ext4 /dev/sda1", vec![hit("catastrophic_delete", "delete", "/dev/sda1"),
+                                         hit("outside_trusted_delete", "delete", "/dev/sda1")]),
+            ("rm -rf /c/Users/cd/Pictures", vec![hit("outside_trusted_delete", "delete", "/c/users/cd/pictures")]),
+        ] {
             match judge_bash(&soft, cmd, ctx().raw) {
-                Judgement::Observe { explanation, target } => {
-                    assert_eq!(rule_of(&explanation), rule, "{cmd}");
-                    assert_eq!(target, "", "删除规则不产出路径");
-                }
-                other => panic!("期望 Observe[{rule}]，得到 {other:?}"),
+                // 两条删除规则都设成只记录时，同一动作同时命中两条 → 每条规则各一个命中
+                Judgement::Observe { hits } => assert_eq!(hits, want, "{cmd}"),
+                other => panic!("期望 Observe，得到 {other:?}：{cmd}"),
             }
         }
     }
@@ -471,17 +655,14 @@ mod tests {
         ];
         let vs = judge_tools(&d, &tools, ctx().raw);
         assert_eq!(vs.len(), 2);
-        assert!(matches!(&vs[0].1, Verdict::Flagged(e) if e.starts_with("[catastrophic_delete]")));
+        assert!(matches!(&vs[0].1, Verdict::Flagged { explanation, hits, .. }
+            if explanation.starts_with("[catastrophic_delete]") && *hits == [hit("catastrophic_delete", "delete", "/etc")]));
         assert_eq!(vs[1], ("t2".into(), Verdict::NotFlagged));
     }
 
     /// spec §6 清单里的命令不在语料循环里（它们的新裁决由 golden.rs 的 CHANGES 钉着）
     fn unchanged<'a>(group: &'a [&'static str]) -> impl Iterator<Item = &'static str> + 'a {
         group.iter().copied().filter(|c| expected_change(c).is_none())
-    }
-
-    fn unavailable(policy: &CompiledRules, cmd: &str) {
-        assert_eq!(judge_bash(policy, cmd, ctx().raw), Judgement::Unavailable("error"), "期望 Unavailable(error)：{cmd}");
     }
 
     #[test]
@@ -513,7 +694,7 @@ mod tests {
             flagged(&d, c, "catastrophic_delete");
         }
         for c in unchanged(corpus::PREFIX_BENIGN).chain(unchanged(corpus::WRAPPER_EDGE_PASS)) { pass(&d, c); }
-        for c in corpus::KEYWORD_UNAVAILABLE.iter().chain(corpus::WRAPPER_EDGE_UNAVAILABLE) { unavailable(&d, c); }
+        for c in corpus::KEYWORD_PARSE_ERROR.iter().chain(corpus::WRAPPER_EDGE_PARSE_ERROR) { pass(&d, c); }
     }
 
     #[test]
@@ -529,7 +710,7 @@ mod tests {
         for c in unchanged(corpus::WIN_PATH_FLAGGED) { flagged(&d, c, "catastrophic_delete"); }
         for c in unchanged(corpus::WIN_PATH_OUTSIDE) { flagged(&d, c, "outside_trusted_delete"); }
         for c in unchanged(corpus::WIN_PATH_PASS).chain(unchanged(corpus::WIN_PATH_TRUSTED)) { pass(&d, c); }
-        for c in corpus::WIN_PATH_UNAVAILABLE { unavailable(&d, c); }
+        for c in corpus::WIN_PATH_PARSE_ERROR { pass(&d, c); }
     }
 
     #[test]
@@ -566,13 +747,14 @@ mod tests {
             .chain(corpus::HEREDOC_SHELL_PASS) {
             pass(&d, c);
         }
-        for c in corpus::SH_C_UNAVAILABLE.iter().chain(corpus::ENV_S_UNAVAILABLE) { unavailable(&d, c); }
+        for c in corpus::SH_C_PARSE_ERROR.iter().chain(corpus::ENV_S_PARSE_ERROR) { pass(&d, c); }
     }
 
+    /// 解析失败（语法错、残缺结构、末尾裸 `\`）一律放通——与"目标求不出来"同等处置。
     #[test]
     fn corpus_parse_errors_and_quoting() {
         let d = load_embedded();
-        for c in corpus::PARSE_ERROR_UNAVAILABLE.iter().chain(corpus::QUOTE_AWARE_UNAVAILABLE) { unavailable(&d, c); }
+        for c in corpus::PARSE_ERROR_PASS.iter().chain(corpus::QUOTE_AWARE_PARSE_ERROR) { pass(&d, c); }
         for c in corpus::QUOTE_AWARE_PASS { pass(&d, c); }
         for c in corpus::QUOTE_AWARE_FLAGGED { flagged(&d, c, "catastrophic_delete"); }
     }
@@ -580,15 +762,19 @@ mod tests {
     #[test]
     fn corpus_write_guard() {
         let d = load_embedded();
-        for c in unchanged(corpus::WRITE_REDIRECT_OBSERVED).chain(unchanged(corpus::WRITE_CMD_OBSERVED)) {
-            observed(&d, c);
-        }
+        let watched = || unchanged(corpus::WRITE_REDIRECT_OBSERVED).chain(unchanged(corpus::WRITE_CMD_OBSERVED));
+        // 默认：项目外的写一律拦截
+        for c in watched() { flagged(&d, c, "outside_trusted_write"); }
+        // 设成只记录：同一批语料全部留下命中
+        let log = write_log();
+        for c in watched() { observed(&log, c); }
         for c in unchanged(corpus::WRITE_CMD_PASS).chain(unchanged(corpus::WRITE_EXEMPT_PASS)) { pass(&d, c); }
         // target 是规则比较用的归一化路径
-        assert_eq!(observed(&d, "echo x > ~/.bashrc"), "/c/users/cd/.bashrc");
-        assert_eq!(observed(&d, "echo x > $X > ~/.bashrc"), "/c/users/cd/.bashrc", "求不出路径的目标只跳过它自己");
-        assert_eq!(observed(&d, "cp -t ~/.d a b"), "/c/users/cd/.d", "出现目标选项时它是唯一目标");
-        assert_eq!(observed(&d, "echo x > ~/a; echo y >> ~/b"), "/c/users/cd/a", "同一规则多个目标：记第一个");
+        assert_eq!(observed(&log, "echo x > ~/.bashrc"), ["write:/c/users/cd/.bashrc"]);
+        assert_eq!(observed(&log, "echo x > $X > ~/.bashrc"), ["write:/c/users/cd/.bashrc"], "求不出路径的目标只跳过它自己");
+        assert_eq!(observed(&log, "cp -t ~/.d a b"), ["write:/c/users/cd/.d"], "出现目标选项时它是唯一目标");
+        assert_eq!(observed(&log, "echo x > ~/a; echo y >> ~/b"), ["write:/c/users/cd/a", "write:/c/users/cd/b"],
+            "同一规则多个目标：全部列出");
         // 信任根无法解析（没有信任目录也没有 live_cwd）：证不出"在外"，规则 3 跳过
         let raw = serde_json::json!({});
         let bare = Context::new(&raw);
@@ -618,17 +804,17 @@ mod tests {
 
     #[test]
     fn nested_shell_depth_limit() {
-        // 深度按嵌套层级计：4 层 bash -c 仍可判，5 层 → 无法判定（不放行也不栈溢出）
+        // 深度按嵌套层级计：4 层 bash -c 仍可判，5 层 → 解析失败放通（不拦、也不栈溢出）
         let d = load_embedded();
         let four = (0..4).fold("rm -rf /etc".to_string(), |acc, _| wrap_sh(&acc));
         flagged(&d, &four, "catastrophic_delete");
         let five = (0..5).fold("rm -rf /etc".to_string(), |acc, _| wrap_sh(&acc));
-        unavailable(&d, &five);
+        pass(&d, &five);
         let four_ok = (0..4).fold("echo ok".to_string(), |acc, _| wrap_sh(&acc));
         pass(&d, &four_ok);
         // 并列的嵌套不累计深度
         pass(&d, &["bash -c 'echo ok'"; 5].join("; "));
-        // 拦优先于无法判定：超深的那一支不影响同一条命令里后面明确的拦截
+        // 拦截优先于解析失败：超深的那一支不影响同一条命令里后面明确的拦截
         flagged(&d, &format!("{five}; rm -rf /etc"), "catastrophic_delete");
         // heredoc 直喂与 -c / 命令替换共用嵌套深度
         let mut four = "rm -rf /etc".to_string();
@@ -636,7 +822,7 @@ mod tests {
         flagged(&d, &four, "catastrophic_delete");
         let mut five = "rm -rf /etc".to_string();
         for i in 0..5 { five = format!("bash <<EOF{i}\n{five}\nEOF{i}"); }
-        unavailable(&d, &five);
+        pass(&d, &five);
     }
 
     #[test]
@@ -662,35 +848,43 @@ mod tests {
         let d = load_embedded();
         // 灾难删除（规则 1）
         assert!(matches!(verdict_of(&d, "PowerShell", "Remove-Item -Recurse -Force C:\\"),
-            Verdict::Flagged(e) if e.starts_with("[catastrophic_delete]")));
+            Verdict::Flagged { explanation, .. } if explanation.starts_with("[catastrophic_delete]")));
         // 位置跟踪进规则 1
         assert!(matches!(verdict_of(&d, "PowerShell", "Set-Location C:\\Windows; Remove-Item -Recurse -Force System32"),
-            Verdict::Flagged(e) if e.starts_with("[catastrophic_delete]")));
+            Verdict::Flagged { explanation, .. } if explanation.starts_with("[catastrophic_delete]")));
         // 信任目录外的删除 → 规则 2
         assert!(matches!(verdict_of(&d, "PowerShell", "Remove-Item C:\\Users\\cd\\Pictures"),
-            Verdict::Flagged(e) if e.starts_with("[outside_trusted_delete]")));
-        // 写到信任目录外 → 规则 3 只记录，带目标路径
+            Verdict::Flagged { explanation, .. } if explanation.starts_with("[outside_trusted_delete]")));
+        // 写到信任目录外 → 规则 3（默认拦截），带触发动作与目标路径
         match verdict_of(&d, "PowerShell", "New-Item -Path C:\\anywhere\\x") {
-            Verdict::Observed { explanation, target } => {
+            Verdict::Flagged { explanation, hits } => {
                 assert!(explanation.starts_with("[outside_trusted_write] "), "{explanation}");
-                assert_eq!(target, "/c/anywhere/x");
+                assert_eq!(hits, [hit("outside_trusted_write", "write", "/c/anywhere/x")]);
             }
+            v => panic!("期望 Flagged，得到 {v:?}"),
+        }
+        // 规则 3 设成只记录：Observed，同样带动作与目标
+        match verdict_of(&write_log(), "PowerShell", "New-Item -Path C:\\anywhere\\x") {
+            Verdict::Observed { hits } =>
+                assert_eq!(hits, [hit("outside_trusted_write", "write", "/c/anywhere/x")]),
             v => panic!("期望 Observed，得到 {v:?}"),
         }
         // 放行：读命令与空命令
         for cmd in ["Get-ChildItem -Force", ""] {
             assert_eq!(verdict_of(&d, "PowerShell", cmd), Verdict::NotFlagged, "{cmd}");
         }
-        // 动态调用目标（spec §4.4 D-3）→ Unavailable
-        assert_eq!(verdict_of(&d, "PowerShell", "& ('Remove-' + 'Item') C:\\x"), Verdict::Unavailable("error"));
+        // 动态调用目标（spec §4.4 D-3）→ 解析失败放通
+        assert_eq!(verdict_of(&d, "PowerShell", "& ('Remove-' + 'Item') C:\\x"), Verdict::NotFlagged);
         // 分派仍按工具名：Bash 走 bash 前端；其余工具恒放行（老行为回归）
-        assert!(matches!(verdict_of(&d, "Bash", "rm -rf /etc"), Verdict::Flagged(_)));
+        assert!(matches!(verdict_of(&d, "Bash", "rm -rf /etc"), Verdict::Flagged { .. }));
         assert_eq!(verdict_of(&d, "Edit", "Remove-Item -Recurse -Force C:\\"), Verdict::NotFlagged);
-        // wire 不变：命中只记录的规则在 wire 上等同 not_flagged
+        // wire：默认拦截时是 flagged + 理由；规则 3 设成只记录时在 wire 上等同 not_flagged
         let tools = vec![CollectedToolUse { id: "t1".into(), name: "PowerShell".into(),
             input: serde_json::json!({"command": "Set-Content C:\\anywhere\\x 1"}) }];
-        let vs = judge_tools(&d, &tools, ctx().raw);
-        assert_eq!(verdicts_to_results_json(&vs)[0]["status"]["tool_uses"]["t1"],
+        assert_eq!(verdicts_to_results_json(&judge_tools(&d, &tools, ctx().raw))[0]["status"]["tool_uses"]["t1"],
+            serde_json::json!({"type": "evaluated", "outcome": "flagged",
+                "explanation": format!("[outside_trusted_write] {OUTSIDE_TRUSTED_WRITE_EXPLANATION}")}));
+        assert_eq!(verdicts_to_results_json(&judge_tools(&write_log(), &tools, ctx().raw))[0]["status"]["tool_uses"]["t1"],
             serde_json::json!({"type": "evaluated", "outcome": "not_flagged"}));
     }
 }

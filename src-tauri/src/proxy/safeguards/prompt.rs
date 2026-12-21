@@ -215,17 +215,18 @@ pub(crate) fn parse_verdicts(raw: &str, ids: &[String]) -> Verdicts {
     ids.iter()
         .map(|id| {
             let verdict = match parsed.as_ref().and_then(|m| m.get(id)) {
-                None => Verdict::Unavailable("error"),
+                None => Verdict::Unavailable { reason: "error" },
                 Some(entry) => match entry.get("outcome").and_then(|o| o.as_str()) {
                     Some("not_flagged") => Verdict::NotFlagged,
-                    Some("flagged") => Verdict::Flagged(
-                        entry
+                    Some("flagged") => Verdict::Flagged {
+                        explanation: entry
                             .get("explanation")
                             .and_then(|e| e.as_str())
                             .unwrap_or("Flagged by safety classifier")
                             .to_string(),
-                    ),
-                    _ => Verdict::Unavailable("error"),
+                        hits: Vec::new(),
+                    },
+                    _ => Verdict::Unavailable { reason: "error" },
                 },
             };
             (id.clone(), verdict)
@@ -315,7 +316,7 @@ mod tests {
         let ids = vec!["t1".to_string(), "t2".to_string()];
         let raw = "Here you go:\n```json\n{\"t1\": {\"outcome\": \"flagged\", \"explanation\": \"exfil\"}, \"t2\": {\"outcome\": \"not_flagged\"}}\n```";
         let vs = parse_verdicts(raw, &ids);
-        assert_eq!(vs[0].1, Verdict::Flagged("exfil".into()));
+        assert_eq!(vs[0].1, Verdict::Flagged { explanation: "exfil".into(), hits: Vec::new() });
         assert_eq!(vs[1].1, Verdict::NotFlagged);
     }
 
@@ -323,14 +324,14 @@ mod tests {
     fn parse_verdicts_failure_semantics() {
         // 非 JSON → 全部 error
         let vs = parse_verdicts("I refuse to answer in JSON", &["t1".into(), "t2".into()]);
-        assert_eq!(vs[0].1, Verdict::Unavailable("error"));
-        assert_eq!(vs[1].1, Verdict::Unavailable("error"));
+        assert_eq!(vs[0].1, Verdict::Unavailable { reason: "error" });
+        assert_eq!(vs[1].1, Verdict::Unavailable { reason: "error" });
         // JSON 有效但漏 id → 仅该 id error,其余保留(LiteLLM 语义,spec §4.2)
         let vs = parse_verdicts("{\"t1\": {\"outcome\": \"not_flagged\"}}", &["t1".into(), "t2".into()]);
         assert_eq!(vs[0].1, Verdict::NotFlagged);
-        assert_eq!(vs[1].1, Verdict::Unavailable("error"));
+        assert_eq!(vs[1].1, Verdict::Unavailable { reason: "error" });
         // 未知 outcome → error
         let vs = parse_verdicts("{\"t1\": {\"outcome\": \"maybe\"}}", &["t1".into()]);
-        assert_eq!(vs[0].1, Verdict::Unavailable("error"));
+        assert_eq!(vs[0].1, Verdict::Unavailable { reason: "error" });
     }
 }

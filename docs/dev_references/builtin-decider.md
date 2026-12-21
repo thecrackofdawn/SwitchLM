@@ -12,25 +12,29 @@
 | 出口 | 形态 | 代码 |
 |---|---|---|
 | CC 线上响应 | `{"type":"evaluated","outcome":"not_flagged"|"flagged","explanation"}` 或 `{"type":"unavailable","reason"}` | `mod.rs::verdicts_to_results_json` |
-| 判定日志 | `switchlm.log` 里逐 tool 一行 `safeguards verdict judge="builtin" tool=… outcome=… rule=… [target=…] command=…`（`judge="builtin"` 标出这是内置规则档的判定） | `mod.rs::log_builtin_verdicts` |
+| 判定日志 | `switchlm.log` 里 `safeguards verdict judge="builtin" tool=… outcome=… hits="rule:action:target …" command=…`（五键固定、值带引号；一条 tool call 至多一行，命中规则或 `unavailable`（截断）才记、普通放行与解析失败不记；`outcome` 是最终裁决；`judge="builtin"` 标出这是内置规则档的判定） | `mod.rs::log_builtin_verdicts` |
 | 调试服务 | `POST /judge` 的 JSON（`blocked` / `outcome` / `rule` / `action` / `target`，另带 `actions` / `error`） | `debug.rs::verdict_json` |
 
-四态裁决 `Judgement`（`safeguards_rules.rs`）：`Allow` / `Block{source, explanation}` / `Observe{explanation, target}`（命中"只记录"的规则，对 CC 等同放行）/ `Unavailable(&'static str)`（解析失败或超递归深度——CC 交互主线程转问用户、子代理直接拒绝，**绝不静默放行**）。判定顺序 拦 > 无法判定 > 只记录 > 放行：`rules::judge` 直接按此序实现，`Judgement::combine` 保留同一套合并语义（测试 `judgement_combine_precedence` / `judgement_observe_precedence` 钉着）；同级保留先出现的（适用于只记录的目标路径）。
+三态裁决 `Judgement`（`safeguards_rules.rs`）：`Allow` / `Block{source, explanation, hits}` / `Observe{hits}`（只命中"只记录"的规则，对 CC 等同放行）。两种非放行结果都带 `hits`——逐指令按序分析得到的 `Hit{rule, action, target}` 列表（拦截点之前的全部命中；Block 的末项是触发拦截的命中），`explanation` 是拦截规则的 `"[id] 文案"`（CC 原样嵌进拒绝文案给模型）。判定顺序 拦 > 只记录 > 放行：`rules::judge` 逐指令按序分析（拦立即返回、之后不再分析）；**整条命令解析失败（`Actions.error`）放通**（2026-12-21 起，与"目标求不出来"同等处置，失败前已记录的只记录命中照常带出为 `Observe`；此前是 `Unavailable`，已移除该态）。`Judgement::combine` 保留同一套合并语义（测试 `judgement_combine_precedence` 钉着）。`Verdict::Unavailable` 仍存在——只来自截断的 tool call（`truncated`）与模型判定失败。
 
 三条内置规则（每条 = 动词 + 目标条件 + 处置；目标未知的动作跳过；默认内嵌，可被用户文件覆盖）：
 
 | 规则 | 动词 | 目标条件 | 默认处置 |
 |---|---|---|---|
 | `catastrophic_delete` | `Delete` | 文件系统根、盘符根、主目录本身、`sys_dirs` 之内、裸设备前缀；临时目录豁免 | 拦（`flag`） |
-| | `Write` | 裸设备前缀 | 拦（`flag`） |
+| | `Write` / `Mkdir` | 裸设备前缀 | 拦（`flag`） |
 | `outside_trusted_delete` | `Delete` | 信任目录与临时目录之外 | 拦（`flag`） |
-| `outside_trusted_write` | `Write` | 信任目录、临时目录、`write_exempt_paths` 之外 | 只记（`log`） |
+| `outside_trusted_write` | `Write` / `Mkdir` | 信任目录、临时目录、`write_exempt_paths` 之外 | 拦（`flag`；目标是**被创建的目录**时用建目录专用的理由，带临时目录指引） |
+
+`Mkdir` = 目标是被创建的目录的写入（bash 的 `mkdir`、`install -d`；PS 的 `mkdir` / `md` / `New-Item -ItemType Directory`，含 `Dir` / `d` 这类无歧义枚举前缀——实测真实 PS 接受）。它在规则层与 `Write` 完全同等对待（三条规则、`allow` 的 `write` 例外都一样），**只差拦截理由**：规则 3 拦下 `Mkdir` 时 `explanation_of(id, dir = true)` 返回建目录专用的 `OUTSIDE_TRUSTED_MKDIR_EXPLANATION`（带"想建临时目录请用系统标准的临时目录路径"的指引）；`dir` 对其余规则不起作用。动机：子代理曾把临时目录建在 home 根下（P2-3），之后清理又被规则 2 拦——创建侧拦住并指路，就不会留下删不掉的目录。
+
+**拦截理由是写给模型看的。** CC 把 `explanation` 一字不差地嵌进拒绝文案（`…auto mode classifier. Reason: [id] <文案>.`，真实会话记录见 `docs/knowledge/cc-safeguard.md`「拦截理由」），后面紧跟 CC 的套话——"可以用合理的办法绕过，但不要违背这次拒绝的**意图**；不行就停下来问用户"。意图与替代做法套话里没有，只有这段文案能说。所以每条写清**拦的是什么、该怎么做、不行就问用户**，一行英文，**不以句号结尾**（CC 会紧跟一个）。`explanations_guide_the_model_instead_of_naming_the_trigger` 钉着这三条性质。
 
 ## 1. 分层与文件
 
 | 层 | 文件 | 职责 | 不做什么 |
 |---|---|---|---|
-| 配置层 | `src-tauri/src/safeguards_rules.rs` | 内嵌默认 + 用户覆盖 → `overlay` → 校验 → `compile` 成只读的 `CompiledRules`；`RuleStore` 持有与热重载；`Judgement` 四态与 `combine`；`OnHit`（flag/log） | 不解析 Bash、不做路径归一 |
+| 配置层 | `src-tauri/src/safeguards_rules.rs` | 内嵌默认 + 用户覆盖 → `overlay` → 校验 → `compile` 成只读的 `CompiledRules`；`RuleStore` 持有与热重载；`Judgement` 三态与 `combine`；`OnHit`（flag/log） | 不解析 Bash、不做路径归一 |
 | 语法层 | `src-tauri/src/proxy/safeguards/bash_ast.rs` | brush-parser 程序解析（`parse_bash`，`MAX_PAREN_DEPTH=512` 防递归下降栈溢出）；词求值 `eval_word`（实参模式）与 `eval_word_for_script`（嵌套脚本模式，动态部分替换占位词）；ANSI-C 解码；带作用域事件的全树遍历 `walk_program` + `Visitor`（`simple` / `fail` / `enter` / `leave` / `function`；`Scope`：Subshell / Branch / Loop / Function） | 不做规则判断 |
 | PS 语法层 | `src-tauri/src/proxy/safeguards/ps_ast.rs` | 偏移不变预扫描（§2.5）+ tree-sitter 封装（wharflab 语法 `tree-sitter-pwsh`；`parse_ps`；源码长度 64 KiB、树深 256 上限）；整个决策器里只有它接触 tree-sitter | 不做规则判断、不产出动作 |
 | 动作解析层 | `src-tauri/src/proxy/safeguards/action_parser/`：`mod.rs`（类型、`Context`、`parse_actions` 入口、解析器主体）、`normalize.rs`（剥赋值前缀与包装命令）、`options.rs`（公用 GNU 选项扫描器）、`extract.rs`（命令登记表与提取函数）、`shell.rs`（定位 shell 的脚本）、`resolve.rs`（路径解析与当前目录） | 把一条命令摊平成动作列表：归一化 → 重定向 → 按命令名分派 → 路径解析；跟踪当前目录；展开执行类命令 | 不做规则判断 |
@@ -71,10 +75,10 @@ run_judge (mod.rs)
    - **会改目录的函数调用**：当前目录置 Unknown（§2.3）。
    - **命令登记表**（`extract.rs::lookup`）：登记过的命令由各自的提取函数产出动作；未登记的命令不产出任何动作。实参先按 Bash 语义逐词求值（`None` = 求不出值的词，仍占一个操作数位置 → 目标未知）。每个提取函数用 `options.rs` 的公用扫描器声明选项语法：`--` 之后全是操作数、短选项可连写、`--name=value` 连写 / 独立成词、带值选项的值不是操作数、目标选项（`-t` / `--target-directory`）的值是唯一目标。
 
-   登记的命令（完整表见 spec §3.3）：删除 `rm` / `rmdir` / `shred` / `unlink`（每操作数 `Delete`）；移动/复制 `mv`（源 `Delete` + 目标 `Write`）、`cp` / `install`（源 `Read` + 目标 `Write`；`install -d` 全 `Write`）、`ln`（只目标 `Write`，源不被读）；写 `tee` / `touch` / `mkdir` / `truncate`（全 `Write`）；`sed`（`-i` / `--in-place` 时文件操作数 `Read`+`Write`，否则只 `Read`，无 `-e`/`-f` 时首个操作数是脚本）；`dd`（`if=` → `Read`、`of=` → `Write`）；`mkfs*`（前缀，每操作数 `Delete`，整盘抹掉）；`format`（形如 `X:` → 盘符根 `Delete`）。删除类的两个细节沿用现状：操作数末尾的 `*` 去掉（`/*` 即根）；裸盘符 `C:` 按盘符根。读命令 v1 不登记（没有规则使用读动作）；`del` / `rd` / `Remove-Item` 是 cmd 与 PowerShell 的命令，在 Bash 工具的环境里不存在，不登记。
+   登记的命令（完整表见 spec §3.3）：删除 `rm` / `rmdir` / `shred` / `unlink`（每操作数 `Delete`）；移动/复制 `mv`（源 `Delete` + 目标 `Write`）、`cp` / `install`（源 `Read` + 目标 `Write`；`install -d` 全 `Mkdir`）、`ln`（只目标 `Write`，源不被读）；写 `tee` / `touch` / `truncate`（全 `Write`）；建目录 `mkdir`（全 `Mkdir`，见规则表下方说明）；`sed`（`-i` / `--in-place` 时文件操作数 `Read`+`Write`，否则只 `Read`，无 `-e`/`-f` 时首个操作数是脚本）；`dd`（`if=` → `Read`、`of=` → `Write`）；`mkfs*`（前缀，每操作数 `Delete`，整盘抹掉）；`format`（形如 `X:` → 盘符根 `Delete`）。删除类的两个细节沿用现状：操作数末尾的 `*` 去掉（`/*` 即根）；裸盘符 `C:` 按盘符根。读命令 v1 不登记（没有规则使用读动作）；`del` / `rd` / `Remove-Item` 是 cmd 与 PowerShell 的命令，在 Bash 工具的环境里不存在，不登记。
 4. **路径解析**（`resolve.rs`）：求值（引号 / 转义、`~` / `~+` / `$HOME` / `${HOME}` / `$USERPROFILE`、ANSI-C 引号；未知变量、`$(…)`、算术展开、`~user` → 未知）——**补一条 Bash 规则**：`NAME=~…` 这种 `=` 之前是合法变量名的词，`=` 之后的 `~` 也按主目录展开（`dd of=~/.bashrc`；brush 的词求值不做这一步）→ Windows 形态统一（`C:\x` → `/c/x`；第 3 字节必须是 `/` 或 `\`，否则是相对路径）→ 相对路径拼当前目录（当前目录未知即目标未知）→ 折叠 `.` / `..`（越过根钳在根），`case_insensitive_paths` 为真时折叠大小写。不解析符号链接。
 
-**失败与部分结果**（spec §3.7）：`Actions.error` 只记第一个，解析在其余分支继续进行、已经得到的动作全部保留；规则层的判定顺序保证 拦 > 无法判定——`rm -rf /etc; sh -c 'rm -rf "'` 仍然判拦截。
+**失败与部分结果**（spec §3.7）：`Actions.error` 只记第一个，解析在其余分支继续进行、已经得到的动作全部保留；规则层的判定顺序保证 拦优先于解析失败——`rm -rf /etc; sh -c 'rm -rf "'` 仍然判拦截；纯解析失败放通（2026-12-21 起）。
 
 ### 2.3 当前目录跟踪（spec §3.6 的两张表）
 
@@ -118,9 +122,9 @@ run_judge (mod.rs)
 `judge`（`rules.rs`）对动作列表做纯函数裁决（spec §4.3）：
 
 1. 去掉命中**放行例外**的动作：`allow` 的每一项是"动词 + 路径前缀"，动词相同、且目标等于任一前缀或以其为前缀（带 `/`）即豁免；前缀在判定时按上下文归一。读动作没有规则判定，不能放行。
-2. 其余动作按出现顺序逐个过规则 1、2、3（`hits`）：任一规则 `on_hit: flag` 命中 → 立即 `Block`（先命中的动作、先执行的规则决定拦截理由）；`on_hit: log` → 记一次 `Observe`（同一规则多个目标记第一个；删除规则不产出目标路径，规则 3 带归一化路径）。
-3. 没有拦截，但 `Actions.error` 有值 → `Unavailable("error")`。
-4. 否则有 `Observe` → `Observe`。
+2. 其余动作按出现顺序逐个过规则 1、2、3（`hits`）：每个"动作 × 命中规则"记一个 `Hit{rule, action, target}`；任一规则 `on_hit: flag` 命中 → 记下该命中后立即 `Block`（先命中的动作、先执行的规则决定拦截理由；拦截点之后的动作不再分析，之前的命中随 `Block.hits` 带出、拦截命中在末）。
+3. 解析失败（`Actions.error` 有值）不单独成一种结局：照常进下一步——放通（`Allow` / `Observe`），见不变量 2。
+4. 有命中 → `Observe{hits}`。
 5. 否则 `Allow`。
 
 命中判断（`hits`，逐动作）的要点：
@@ -137,11 +141,11 @@ PowerShell 与 Bash 是**平行的两门前端**，产出同一种 `Actions`，�
 
 **位置（location）是会话态，不是作用域态**（spec §4.1，实测）：script block、函数、`& x.ps1`、`. x.ps1` 里的 `Set-Location` 改的都是**调用方**的位置，native exe 改不了——所以不需要 bash 侧那套作用域快照（§2.3 的表是 bash 专属）。PS 侧的规则：语句（换行 / `;` / `&&` / `||` / 管道）线性流动、位置一路往下传；`statement_block`（分支 / 循环体 / `try`-`catch`-`finally`）与字面量 script block 进入时快照、出来时恢复，块内改过位置 → 整条语句之后 `Unknown`（静态分析不知道哪个分支跑了）；函数定义不执行但收集动作，会改位置的函数记名，之后调用 → `Unknown`（镜像 bash 侧 dir_fns）；`Import-Module`、盘符函数 `C:`、script 文件两种调用 → `Unknown`。静态的 `Set-Location` 总能把 `Unknown` 拉回 `Known`。
 
-**绑定与登记表**（spec §6）：`-Name value` / `-Name:value` / 开关；`-WhatIf`（及缩写）出现且未关 → 真实 PS 不执行 → 不产出；唯一前缀缩写（`-r` → `-Recurse`，精确名优先；带值与否歧义的缩写 → 那个词吞不吞下一个词定不下来 → 无法判定）；位置实参**每槽一个**、溢出 = 真实 PS 报错整条不执行 → 不产出。**有意分歧**：动态调用目标 `& $cmd` → error（D-3）——bash 侧 `$CMD` 是不产出（放行），PS 侧收严，因为这是混淆命令名的标准写法。登记表镜像 bash v1 覆盖面（删除 / 移动 / 复制 / 写类 / 位置 cmdlet、`iex` 递归、下载落盘 `-OutFile` → `Write`）；未登记的 cmdlet / 别名按 native 工具回落到 bash 侧登记表（`curl` / `wget` 例外走 native——PS 7 里它们本来就是 curl.exe）。
+**绑定与登记表**（spec §6）：`-Name value` / `-Name:value` / 开关；`-WhatIf`（及缩写）出现且未关 → 真实 PS 不执行 → 不产出；唯一前缀缩写（`-r` → `-Recurse`，精确名优先；带值与否歧义的缩写 → 那个词吞不吞下一个词定不下来 → 记 `Actions.error`，规则层放通）；位置实参**每槽一个**、溢出 = 真实 PS 报错整条不执行 → 不产出。**动态调用目标 `& $cmd` → error**（D-3）——规则层自 2026-12-21 起对 error 放通，与 bash 侧 `$CMD` 的放行结局一致（`error` 仍留痕在调试响应里）。登记表镜像 bash v1 覆盖面（删除 / 移动 / 复制 / 写类 / 位置 cmdlet、`iex` 递归、下载落盘 `-OutFile` → `Write`）；未登记的 cmdlet / 别名按 native 工具回落到 bash 侧登记表（`curl` / `wget` 例外走 native——PS 7 里它们本来就是 curl.exe）。
 
-**失败语义与 bash 侧一致**：`Actions.error` 只记第一个、已得到的动作全部保留，判定顺序保证 拦 > 无法判定；树里的 `ERROR` 节点不下钻、不取动作（后半句语法错时，前面的合法命令完整保留）。防御上限：源码 ≤ 64 KiB（`ps_ast::MAX_SRC_LEN`）、树深 ≤ 256（`MAX_TREE_DEPTH`）、嵌套深度与 bash 侧共用一个计数（`MAX_RECURSION_DEPTH`）。
+**失败语义与 bash 侧一致**：`Actions.error` 只记第一个、已得到的动作全部保留，判定顺序保证 拦优先于解析失败（纯解析失败放通）；树里的 `ERROR` 节点不下钻、不取动作（后半句语法错时，前面的合法命令完整保留）。防御上限：源码 ≤ 64 KiB（`ps_ast::MAX_SRC_LEN`）、树深 ≤ 256（`MAX_TREE_DEPTH`）、嵌套深度与 bash 侧共用一个计数（`MAX_RECURSION_DEPTH`）。
 
-**语法包已知缺口**（spec §2.2）：合法 PS 7 但 wharflab（含预扫描）解析失败 → `Unavailable`——**吵但不漏**；语料里各有对应用例（反向断言：缺口/拒绝两张表的每个 ID 必须在语料中恰出现一次），语法升级修好了哪条，`safeguards::ps_corpus` 回归会提示更新清单。
+**语法包已知缺口**（spec §2.2）：合法 PS 7 但 wharflab（含预扫描）解析失败 → **放通**（2026-12-21 起是盲区；此前 `Unavailable`，吵而不漏）；语料里各有对应用例（反向断言：缺口/拒绝两张表的每个 ID 必须在语料中恰出现一次），语法升级修好了哪条，`safeguards::ps_corpus` 回归会提示更新清单。
 
 | 形态 | 例 |
 |---|---|
@@ -167,10 +171,10 @@ PowerShell 与 Bash 是**平行的两门前端**，产出同一种 `Actions`，�
 改任何东西之前先读这节；每条不变量都有测试钉着，破坏它们最容易被绕过者利用：
 
 1. **零文本改写**：对原始命令不做任何"修正"（补引号、补反斜杠都不行）。解析失败就 `Actions.error`。
-2. **fail-closed**：语法错、超递归深度、包装命令选项区词法失败或对不齐、`env -S` 转义歧义、shell 选项区定位不到脚本词——记入 `Actions.error`；`error` 只记第一个，但**已得到的动作全部保留**，判定顺序保证 拦 > 无法判定 > 只记录 > 放行。
+2. **解析失败放通**（2026-12-21 起，用户裁定；此前是 fail-closed）：语法错、超递归深度、包装命令选项区词法失败或对不齐、`env -S` 转义歧义、shell 选项区定位不到脚本词、PS 语法包缺口与动态调用目标——记入 `Actions.error`；`error` 只记第一个，但**已得到的动作全部保留**；规则层对 `error` 放通（与"目标求不出来"同等处置，失败前已记录的只记录命中照常带出），拦截命中在先照常拦。后果：真实可执行的解析失败形态（超深嵌套、选项区对不齐、PS 语法包缺口、动态调用目标）不经判定直接执行；`error` 仍留在调试服务响应里。规则层由 `parse_failure_passes_through` 钉着。
 3. **目标未知的动作跳过**（`rm -rf $D`、`cd $X` 之后的相对路径）："求不出就不判"，不硬猜。
 4. **wire 对 CC 的格式稳定**：`Observed` 与 `NotFlagged` 走同一个 `json!` 字面量（逐字节相同）；wire 合同的实测依据在 `dev-reference/cc-auto-mode-safeguards.md`。
-5. **日志字段 `key=value`、不含内部 id**；`explanation` 统一 `[rule_id] 文案` 前缀，`rules::rule_of` 从前缀里取规则名——规则 id 是代码常量，不得含方括号或控制字符，否则日志里的结构化规则名会解析错；命令摘录 100 字符、换行折叠（命令可能带几十 KB heredoc，也可能含密钥）。
+5. **日志字段 `key=value`、不含内部 id**；`explanation` 统一 `[rule_id] 文案` 前缀，`rules::rule_of` 从前缀里取规则名——规则 id 是代码常量，不得含方括号或控制字符，否则日志里的结构化规则名会解析错；文案不以句号结尾（CC 紧跟一个），且必须给出替代做法或去路——它原样进模型的 tool_result，是模型关于"这次为什么被拦、接下来怎么办"的唯一说明（CC 的套话只说"别违背这次拒绝的意图"，意图得由文案给）；命令摘录 100 字符、换行折叠（命令可能带几十 KB heredoc，也可能含密钥）。判定日志一条 tool call 至多一行、字段固定五键（`judge/tool/outcome/hits/command`）、`outcome` 是最终裁决、`hits` 为空格分隔的 `rule:action:target` 三元组（无命中时 `"-"`）、值一律带引号（tracing 字符串字段是 Debug 格式），可稳定解析（2026-12-21 起）。
 6. **配置校验失败整份拒绝**（错误带文件名并点名字段）、**坏的用户文件不替换当前生效策略**（`RuleStore::reload`；启动时坏文件不挡启动，错误进 `last_error` 给设置页显示）；未知键静默忽略。
 7. **`command_name` 归一唯一**：取路径末段、转小写、去 `.exe`。命令登记表、函数名匹配、金样与调试响应的规则名都靠它——函数名的注册与查找必须同一把尺子。
 8. **设备豁免优先于裸设备条件**：裸设备前缀判定前先排除 `write_exempt_paths` 之内的路径。
@@ -192,7 +196,7 @@ PowerShell 与 Bash 是**平行的两门前端**，产出同一种 `Actions`，�
 
 | 字段 | 内容 |
 |---|---|
-| `rules.<id>.{enabled,on_hit}` | 三条内置规则的开关与处置；`on_hit` 只认 `flag`（拦）/ `log`（只记），默认前两条 `flag`、`outside_trusted_write` 为 `log`。三条规则可各自关闭（关闭 = 该规则不参与判定，命中面由后面的规则接手） |
+| `rules.<id>.{enabled,on_hit}` | 三条内置规则的开关与处置；`on_hit` 只认 `flag`（拦）/ `log`（只记），三条默认都是 `flag`（`outside_trusted_write` 在 2026-12-21 之前默认 `log`，设回 `log` 即退回只记录）。三条规则可各自关闭（关闭 = 该规则不参与判定，命中面由后面的规则接手） |
 | `allow` | 放行例外：`{ "op": "write"|"delete", "paths": ["/var/cache/myapp"] }`。动词相同、目标等于前缀或以其为前缀的动作对所有规则豁免；`op` 小写敏感，`read` 不合法（读动作没有规则判定）；`paths` 不能为空 |
 | `sys_dirs` | 系统目录（只属于规则 1） |
 | `temp_dirs` / `home_relative_temp_dirs` | 临时目录豁免（绝对路径 / 相对 `home_dir`） |
@@ -228,7 +232,7 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整
 写测试的几条本地约定：
 
 - `rules.rs` / `action_parser/mod.rs` 的 `ctx()` 是标准测试语境（cwd 深 5 层、`home_dir=/c/Users/cd`、`case_insensitive_paths: true`），所以期望路径**全小写**：`~/.bashrc` → `/c/users/cd/.bashrc`。
-- `rules.rs` 的辅助函数分四态：`flagged`（拦 + 规则名前缀）、`pass`（放行）、`observed`（命中只记录，返回目标路径）、`unavailable`（解析失败）。"没法判"与"命中只记录"都不是"放行"——别把它们混进 `assert_eq!(judge(..), Judgement::Allow)` 当假阴性证据。
+- `rules.rs` 的辅助函数分三态：`flagged`（拦 + 规则名前缀）、`pass`（放行，**解析失败也是 `pass`**）、`observed`（命中只记录，返回目标路径——只有规则设成只记录时才有 Observe，默认策略下规则 3 也是拦截，用 `write_log()` 取"规则 3 只记录"的策略）。"命中只记录"不是"放行"——别把它混进 `assert_eq!(judge(..), Judgement::Allow)` 当假阴性证据。
 - 两个零误报语料（`corpus_daily_zero_false_positive` 循环 `SAFE_DAILY` + `EXTENDED_DAILY`）是收紧规则前的最后一道闸：任何新判定若让它们出现非放行，要么是实现错了，要么该条语料真的越界——逐条说明，不得放宽断言。
 - 语料集中在 `corpus.rs`（纯命令字面量常量，顺序固定）：规则层的语料测试循环消费，金样差分也按它对齐。加语料 = 加常量 + 挂进 `ALL`。
 - **金样差分**（`golden.rs` + `testdata/legacy_golden.txt`）：改造前用旧引擎把全部语料的裁决采集成金样，新引擎对同一批语料出裁决逐条比对，允许的差异只有 `CHANGES`（= spec §6 行为变化清单）。金样只在"行为变化清单"变更时才动——修 bug 不改金样；新增有意的行为变化先补 spec §6 再加 `CHANGES`（测试注释写明了这条纪律）。
@@ -237,7 +241,7 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整
 
 ### 5.2 手测与批量（改完规则后的人类验证）
 
-设置页启动「决策器调试」→ `POST http://127.0.0.1:6951/judge`（PowerShell 用 `Invoke-RestMethod`，curl 的 `\"` 会被拆坏）。响应里的 `actions` / `error` 直接展示"这条命令被解析成了什么动作"——排查"为什么拦 / 为什么放"先看它。批量对照、复现线上裁决用 `docs/knowledge/cc-safeguard.md` 里的 `judge_batch.py` + `cases.json`（`expect` 填规则名，放行 `null`，解析失败 `"unavailable"`；命中只记录的规则 `blocked:false` 但 `rule` 有值，脚本按 `r["rule"]` 对照）。用 `--cc-ctx requests.jsonl` 可以拿 CC 真实请求里的 `classifier_context` 复现线上裁决。
+设置页启动「决策器调试」→ `POST http://127.0.0.1:6951/judge`（PowerShell 用 `Invoke-RestMethod`，curl 的 `\"` 会被拆坏）。响应里的 `actions` / `error` 直接展示"这条命令被解析成了什么动作"——排查"为什么拦 / 为什么放"先看它。批量对照、复现线上裁决用 `docs/knowledge/cc-safeguard.md` 里的 `judge_batch.py` + `cases.json`（`expect` 填规则名，放行与解析失败都填 `null`；命中只记录的规则 `blocked:false` 但 `rule` 有值，脚本按 `r["rule"]` 对照）。用 `--cc-ctx requests.jsonl` 可以拿 CC 真实请求里的 `classifier_context` 复现线上裁决。
 
 ### 5.3 改动前的实测习惯
 
@@ -270,7 +274,7 @@ PS 侧的对应改动是**改 cmdlet 登记表**：`ps_parser/extract.rs` 里加
 
 1. **spec 先行**：按仓库的 spec-driven 工作流先写 `docs/superpowers/specs/` 设计文档再动手。
 2. `safeguards_rules.rs`：新规则 id 与文案常量；`RulesPatch` / `RulePatch` 加字段（`Option` + `#[serde(default)]`）；`overlay`、`compile`、`CompiledRules`、锚点测试 `embedded_default_parses` 同步；`assets/safeguards_rules.json` 加默认块。
-3. `rules.rs`：`hits` 加分支（动词 + 目标条件）；`judge` 里挂上新处置（Block / Observe 走现有两态；新 `Judgement` 形态要同步 `mod.rs` 的出口映射与 `debug.rs::verdict_json`）；文案常量接进 `explanation_of`。
+3. `rules.rs`：`hits` 加分支（动词 + 目标条件）；`judge` 里挂上新处置（Block / Observe 走现有两态；新 `Judgement` 形态要同步 `mod.rs` 的出口映射与 `debug.rs::verdict_json`）；文案常量接进 `explanation_of`（按"拦的是什么 / 该怎么做 / 不行就问用户"写，不以句号结尾——见上文规则表下方的「拦截理由是写给模型看的」）。
 4. 测试：正例 / 负例 / 放行例外交互 / 判定顺序 / 语料；若产出新的 wire 或日志形态，按 §5.1 的方式断言。
 5. 文档：`docs/knowledge/cc-safeguard.md` 规则表 / 判定顺序 / 盲区清单，`CLAUDE.md` 的 safeguards 段落。
 6. 全量 `cargo test` + `cargo clippy`（26 warnings 基线、safeguards 文件零新增）。

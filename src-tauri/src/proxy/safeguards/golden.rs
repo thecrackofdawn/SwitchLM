@@ -11,11 +11,14 @@ pub(crate) fn key(j: &Judgement) -> String {
     }
     match j {
         Judgement::Allow => "Allow".to_string(),
-        Judgement::Block { source, explanation } => {
+        Judgement::Block { source, explanation, .. } => {
             format!("Block:{source:?}:{}", rule(explanation))
         }
-        Judgement::Observe { explanation, target } => format!("Observe:{}:{target}", rule(explanation)),
-        Judgement::Unavailable(reason) => format!("Unavailable:{reason}"),
+        Judgement::Observe { hits } => match hits.as_slice() {
+            [h] => format!("Observe:{}:{}", h.rule, h.target),
+            many => format!("Observe:{}:{}", many[0].rule,
+                many.iter().map(|h| format!("{}:{}", h.action, h.target)).collect::<Vec<_>>().join(" ")),
+        },
     }
 }
 
@@ -50,6 +53,32 @@ pub(crate) const CHANGES: &[(&str, &str)] = &[
     ("mv ~/.x a", "Block:Builtin:outside_trusted_delete"),
     // dd 的 of= 进入写入看护
     ("dd if=a of=~/.x", "Observe:outside_trusted_write:/c/users/cd/.x"),
+    // 整条命令解析失败放通（2026-12-21 晚，spec §6）：原来记 Unavailable:error 的语料全部变 Allow
+    ("else rm -rf /etc", "Allow"),
+    ("elif rm -rf /etc; then echo; fi", "Allow"),
+    (r"ls && rm -rf C:\", "Allow"),
+    (r"rm -rf c:\", "Allow"),
+    (r#"rm -rf "c:\""#, "Allow"),
+    (r"del /s /q C:\", "Allow"),
+    (r"rd /s /q C:\", "Allow"),
+    (r"Remove-Item -Recurse -Force C:\", "Allow"),
+    ("sudo $X apt-get install curl", "Allow"),
+    ("env $X python x.py", "Allow"),
+    (r#"bash $X -c "rm -rf /etc""#, "Allow"),
+    (r#"bash --future-opt x -c "rm -rf /etc""#, "Allow"),
+    ("bash $X deploy.sh -c y", "Allow"),
+    (r#"bash -c "$X" "rm -rf /etc""#, "Allow"),
+    ("bash $FLAGS deploy.sh --verbose", "Allow"),
+    (r#"sh -c 'rm -rf "'"#, "Allow"),
+    (r#"env $X -S "git push" origin main"#, "Allow"),
+    (r#"env -S "rm\_ -rf /etc""#, "Allow"),
+    (r#"env -S "\c rm -rf /etc""#, "Allow"),
+    (r#"env -S "rm\n-rf /etc""#, "Allow"),
+    (r#"rm -rf "/etc"#, "Allow"),
+    ("rm -rf '/etc", "Allow"),
+    ("rm -rf /etc |", "Allow"),
+    ("rm -rf /etc &&", "Allow"),
+    ("if true; then echo hi", "Allow"),
 ];
 
 /// 命令在 spec §6 的行为变化清单里时，返回它的新裁决键
@@ -60,9 +89,16 @@ pub(crate) fn expected_change(cmd: &str) -> Option<&'static str> {
 /// 新旧引擎差分（spec §9）：全部语料的裁决必须与旧引擎留下的金样逐条一致，例外只有 `CHANGES`。
 /// 出现任何不在 `CHANGES` 里的差异都是回归——修新引擎，不要改金样、不要往 `CHANGES` 里加条目
 /// （除非确认它是 spec §6 清单里漏列的建模后果，那就先补 spec 再加）。
+///
+/// 差分验的是**解析器**（命令 → 动作 → 规则命中），不是策略默认值：金样是旧引擎在规则 3 = log
+/// （只记录）下留下的，所以这里固定用同一档策略跑。规则 3 的默认处置已于 2026-12-21 改为 flag，
+/// 默认行为由 `rules.rs` 的测试钉着；跟着默认值跑差分只会把 59 条 Observe 金样变成噪音。
 #[test]
 fn new_engine_matches_legacy_golden() {
-    let (ctx, policy) = (ctx(), crate::safeguards_rules::load_embedded());
+    // 与金样同档的策略：内置默认 + 规则 3 只记录
+    let policy = crate::safeguards_rules::compile_custom(
+        r#"{ "rules": { "outside_trusted_write": { "on_hit": "log" } } }"#).unwrap();
+    let (ctx, policy) = (ctx(), policy);
     let golden: Vec<&str> = GOLDEN.lines().collect();
     let all = all();
     assert_eq!(golden.len(), all.len(), "金样条数与语料条数不一致");

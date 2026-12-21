@@ -4,13 +4,13 @@
 use brush_parser::{ast, word, Parser, ParserOptions};
 use serde_json::Value;
 
-/// 命令替换与 shell -c / env -S 嵌套递归的最大深度；超深返回 Judgement::Unavailable("error")。
+/// 命令替换与 shell -c / env -S 嵌套递归的最大深度；超深按解析失败处理（`Actions.error` → 放通）。
 pub(crate) const MAX_RECURSION_DEPTH: usize = 4;
 
 /// 防御性解析上限:单个解析单元里 `(` 的最大嵌套深度(单引号内的字面括号除外;双引号内也计,
 /// 见 `paren_depth`)。brush-parser 是递归下降解析器,超深嵌套(实测约 1500 层起)会栈溢出——
 /// 栈溢出 = 进程 abort,绝不能发生在判定热路径上;真实命令的括号嵌套深度是个位数。超过上限
-/// 按"无法解析"处理(Err / Unavailable),对原始输入零改写。上限每个解析层级独立生效:藏进
+/// 按"无法解析"处理(Err → Actions.error,规则层放通),对原始输入零改写。上限每个解析层级独立生效:藏进
 /// `$(…)` 里的深括号在外层与内层 parse_bash 时同样被拦。
 pub(crate) const MAX_PAREN_DEPTH: usize = 512;
 
@@ -18,7 +18,7 @@ pub(crate) const MAX_PAREN_DEPTH: usize = 512;
 /// 单引号内是字面量不计,双引号内**计数**:双引号里的 `$(…)`/`$((…))` 是真实执行的命令替换,
 /// brush 会为它递归下降,藏进双引号的深括号同样打穿解析栈(P1-1)。双引号内的裸字面括号因此被
 /// 过度计数——扫描器可能与 Bash 的引号状态有出入,但分歧只会导致两种结果:真实语法错
-/// (brush 照样 Err)或误报 Unavailable,都不会放行。
+/// (brush 照样 Err)或误报解析失败(→ 放通),都不会误拦。
 fn paren_depth(s: &str) -> usize {
     let (mut depth, mut max) = (0usize, 0usize);
     let mut quote: Option<char> = None;
@@ -54,7 +54,7 @@ use super::ps_parser::interp::DYNAMIC as DYNAMIC_PLACEHOLDER;
 /// 直接按解析失败处理(防递归下降栈溢出,见常量文档)。
 pub(crate) fn parse_bash(cmd: &str) -> Result<ast::Program, brush_parser::ParseError> {
     if paren_depth(cmd) > MAX_PAREN_DEPTH {
-        // 错误文案不会离开本模块:所有调用方都把 Err 映射成 Unavailable("error")
+        // 错误文案不会离开本模块:所有调用方都把 Err 映射成 Actions.error / "error"
         return Err(brush_parser::ParseError::ParsingNear(Default::default()));
     }
     let opts = ParserOptions::default();
@@ -65,7 +65,7 @@ pub(crate) fn parse_bash(cmd: &str) -> Result<ast::Program, brush_parser::ParseE
 /// 词求值（实参/命令名模式，严格 GNU Bash 语义）：
 /// - Ok(Some(s)): 静态可确定字符串（引号/转义/ANSI-C/已知 ~ 与 $HOME/${HOME}/$USERPROFILE 已展开）
 /// - Ok(None): 含动态部分（未知变量、命令替换、算术展开、~user 等，或所需 home_dir/live_cwd 缺失）
-/// - Err(()): 词法解析失败（调用方应视作 Unavailable("error")）
+/// - Err(()): 词法解析失败（调用方记 Actions.error）
 pub(crate) fn eval_word(word_str: &str, context: &Value) -> Result<Option<String>, ()> {
     let opts = ParserOptions::default();
     let pieces = word::parse(word_str, &opts).map_err(|_| ())?;
