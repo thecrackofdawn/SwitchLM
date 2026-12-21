@@ -142,6 +142,10 @@ const vendorDefaults: Record<string, { openai_base_url: string; anthropic_base_u
     openai_base_url: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
     anthropic_base_url: "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
   },
+  opencodego: {
+    openai_base_url: "https://opencode.ai/inference/go/openai/v1",
+    anthropic_base_url: "https://opencode.ai/inference/go/anthropic",
+  },
 };
 
 // Default account name for a vendor: the vendor label, auto-suffixed " 2", " 3"…

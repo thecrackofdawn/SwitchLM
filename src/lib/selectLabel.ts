@@ -46,6 +46,7 @@ export const vendorOptions = [
   { label: "火山 · agent plan", value: "volcengine-agent" },
   { label: "火山 · coding plan", value: "volcengine-coding" },
   { label: "千问 · token plan", value: "qianwen-token" },
+  { label: "OpenCode", value: "opencodego" },
   { label: "其他", value: OTHER_VENDOR },
 ];
 
