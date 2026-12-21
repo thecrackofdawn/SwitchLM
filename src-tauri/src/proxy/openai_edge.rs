@@ -153,4 +153,58 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["model"], "glm-5.2"); // echoed, not glm-4.6
     }
+
+    /// gzip 透传金丝雀(spec 2026-12-21 §3.3 / §7 风险表):reqwest 以
+    /// `default-features = false` 构建,无自动解压——上游 `content-encoding: gzip`
+    /// 的响应体必须字节级原样到达客户端。若日后给 reqwest 启用解压 feature,
+    /// 本测试最先变红(客户端会收到解压后的 JSON 而非 gzip 字节)。
+    /// 字面量是合法 gzip 流(85 字节,解压出 70 字节 OpenAI JSON),已离线探针验证。
+    const GZIP_BODY_HEX: &str = "1f8b08000000000002ffab56ca4c51b252aa50d2514acec8cf4c4e2d56b28aae56ca4d2d2e4e4c4f55b2aa562acacf01d24a89c5c599c5258979252095f97925a94096955246a6526d6d6c2d00380cc86c46000000";
+
+    fn gzip_body() -> Vec<u8> {
+        (0..GZIP_BODY_HEX.len() / 2)
+            .map(|i| u8::from_str_radix(&GZIP_BODY_HEX[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn gzip_content_encoding_body_passes_through_byte_identical() {
+        let gzip = gzip_body();
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(gzip.clone()),
+            )
+            .mount(&mock)
+            .await;
+
+        let app = build_router(test_state(&mock.uri()).await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        // 响应头原样转发(passthrough 非 JSON 不可解 → 字节回退)
+        assert_eq!(resp.headers().get("content-encoding").unwrap(), "gzip");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        // 字面量本身合法(gzip magic + §3.3 探针的 85 字节),字节级断言才有反向意义
+        assert_eq!(bytes.len(), 85);
+        assert_eq!(bytes[0], 0x1f);
+        assert_eq!(bytes[1], 0x8b);
+        assert_eq!(&bytes[..], gzip.as_slice()); // 字节级透传,解压即反
+    }
 }

@@ -133,6 +133,79 @@ mod tests {
         assert!(out.contains("\"model\":\"glm-5.2\""));
     }
 
+    /// spec 2026-12-21 §6:translate 路径同样端到端转发——客户端头穿过翻译落到上游,
+    /// 上游响应头对称转回客户端(非流式)。
+    #[tokio::test]
+    async fn translate_non_stream_forwards_headers_both_ways() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(200)
+                .insert_header("x-request-id", "req_t1")
+                .set_body_json(
+                    serde_json::json!({"id":"c1","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}),
+                ))
+            .mount(&mock).await;
+
+        let app = build_router(state_with_openai_backend(&mock.uri()).await);
+        let resp = app.oneshot(
+            Request::builder().method("POST").uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("anthropic-beta", "claude-code-20250219")
+                .body(Body::from(serde_json::json!({
+                    "model":"glm-5.2",
+                    "max_tokens":100,
+                    "messages":[{"role":"user","content":"hi"}]
+                }).to_string())).unwrap()
+        ).await.unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-request-id").unwrap(), "req_t1"); // 上游头转回
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["model"], "glm-5.2"); // echo 行为不变
+        // 客户端头穿过翻译落到上游
+        let received = &mock.received_requests().await.unwrap()[0];
+        assert_eq!(
+            received.headers.get("anthropic-beta").and_then(|v| v.to_str().ok()).unwrap(),
+            "claude-code-20250219"
+        );
+    }
+
+    /// spec 2026-12-21 §6:流式 translate——上游响应头转发落在合成 200 SSE 响应上
+    /// (translate_stream_commit 的 fwd 应用;body 是翻译出的 anthropic 形帧)。
+    #[tokio::test]
+    async fn translate_stream_forwards_upstream_headers_on_synthesized_sse() {
+        let mock = wiremock::MockServer::start().await;
+        let sse = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n\
+                   data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n\
+                   data: [DONE]\n\n";
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-request-id", "req_t2")
+                .set_body_bytes(sse.as_bytes()))
+            .mount(&mock).await;
+
+        let app = build_router(state_with_openai_backend(&mock.uri()).await);
+        let resp = app.oneshot(
+            Request::builder().method("POST").uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"model":"glm-5.2","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}).to_string())).unwrap()
+        ).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // 合成响应仍带上游头 + SSE content-type
+        assert_eq!(resp.headers().get("x-request-id").unwrap(), "req_t2");
+        assert_eq!(resp.headers().get("content-type").unwrap(), "text/event-stream");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let out = String::from_utf8_lossy(&bytes);
+        assert!(out.contains("content_block_delta"), "translate 流应产出 anthropic 形帧: {out}");
+        assert!(out.contains("\"text\":\"Hel\""));
+        assert!(out.contains("\"text\":\"lo\""));
+        assert!(out.contains("\"type\":\"message_stop\""));
+    }
+
     async fn state_with_anthropic_backend(upstream_base: &str) -> AppState {
         let mut cfg = AppConfig::default();
         cfg.providers.push(Provider {

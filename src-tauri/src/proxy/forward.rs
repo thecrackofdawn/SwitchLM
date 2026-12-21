@@ -105,6 +105,9 @@ pub(crate) fn upstream_client() -> &'static reqwest::Client {
 /// 出站请求构建器（§3.2）：过滤后的客户端头为基础 → 鉴权替换为 `Authorization: Bearer`
 /// （客户端鉴权头已在 filter 阶段剥掉，这里只写一次）→ accept-encoding 覆写 identity →
 /// content-type 缺失兜底 → opencodego 会话头注入。
+///
+/// 前提：`client` 必须是 [`filter_client_headers`] 的输出（或空 map）——本构建器对
+/// authorization/accept-encoding 是追加而非替换，喂入未过滤的 map 会双写这两类头。
 pub(crate) fn build_upstream_request(
     vendor: &str,
     url: &str,
