@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import {
   NButton,
   NCard,
@@ -32,6 +32,33 @@ const dialog = useDialog();
 const config = useConfigStore();
 
 const { ordered, commit } = useOrdered("switchlm:order:providers", () => config.providers, (p) => p.id);
+
+// 厂商官方用量页链接（catalog 的 `individual_usage_url`，经 get_provider_usage_url 读取）——
+// 与套餐用量页同一来源：卡片名称有链接时可点击跳转。按 vendor 缓存（同厂商多账号共用一次
+// 查询；编辑改 vendor 后自然取新条目）；null = 该厂商无链接。非关键功能，查询失败静默。
+const usageUrls = reactive<Record<string, string | null>>({});
+watch(
+  () => [...new Set(config.providers.map((p) => p.vendor ?? p.id))],
+  async (vendors) => {
+    for (const v of vendors) {
+      if (v in usageUrls) continue;
+      usageUrls[v] = null; // 先占位，避免列表变化期间对同一 vendor 重复查询
+      const p = config.providers.find((x) => (x.vendor ?? x.id) === v);
+      if (!p) continue;
+      try {
+        usageUrls[v] = (await api.getProviderUsageUrl(p.id)) ?? null;
+      } catch (e) {
+        console.warn(`Failed to load usage URL for ${v}:`, e);
+      }
+    }
+  },
+  { immediate: true },
+);
+function openUsageUrl(p: Provider) {
+  const url = usageUrls[p.vendor ?? p.id];
+  if (!url) return;
+  openUrl(url).catch((e) => msg.error(`无法打开链接：${String(e)}`));
+}
 
 interface FormState {
   id: string;            // opaque PK (existing on edit; genId on new; conflict.id on overwrite)
@@ -396,7 +423,13 @@ onUnmounted(() => unlistenStatus?.());
             <NSpace align="center" :size="8">
               <span class="drag-handle" title="拖动排序">⠿</span>
               <div class="provider-head">
-                <span class="name">{{ p.display_name }}</span>
+                <span
+                  v-if="usageUrls[p.vendor ?? p.id]"
+                  class="name clickable"
+                  title="点击跳转到官方用量页面"
+                  @click="openUsageUrl(p)"
+                >{{ p.display_name }}</span>
+                <span v-else class="name">{{ p.display_name }}</span>
                 <NSpace :size="6" align="center">
                   <NTag size="small" type="info">{{ vendorLabel(p.vendor ?? p.id) }}</NTag>
                   <NTag v-if="p.openai_base_url" size="small" type="info">OpenAI接口</NTag>
@@ -616,6 +649,18 @@ onUnmounted(() => unlistenStatus?.());
 <style scoped>
 .name {
   font-weight: 600;
+}
+.name.clickable {
+  cursor: pointer;
+  text-decoration: none;
+  transition: all 0.2s;
+}
+.name.clickable:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--sl-color-accent-6);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
+  color: var(--sl-color-accent-7);
 }
 .provider-head {
   display: flex;

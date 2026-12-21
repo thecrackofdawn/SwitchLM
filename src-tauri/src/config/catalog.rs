@@ -315,6 +315,8 @@ mod tests {
         assert_eq!(volccoding.individual_usage_url, Some("https://console.volcengine.com/ark/region:cn-beijing/subscription/coding-plan".to_string()));
         let qianwen = cat.providers.iter().find(|p| p.provider_id == "qianwen-token").unwrap();
         assert_eq!(qianwen.individual_usage_url, Some("https://platform.qianwenai.com/home/billing/subscription/token-plan-individual".to_string()));
+        let opencodego = cat.providers.iter().find(|p| p.provider_id == "opencodego").unwrap();
+        assert_eq!(opencodego.individual_usage_url, Some("https://opencode.ai/console".to_string()));
     }
 
     #[test]

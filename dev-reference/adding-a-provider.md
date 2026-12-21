@@ -49,6 +49,8 @@ export const vendorOptions = [
 
 `vendorLabel()` 和 `providerLabel()` 自动复用这个表，无需另改。
 
+**同文件还有两份必须手工同步的 vendor 清单（容易漏——接入 opencodego 时漏了其一）**：仅当该服务商有用量适配器（决策表 A 项）时，把 slug 加进 `USAGE_SUPPORTED_VENDORS`（chip 显示/跳过查询）与 `USAGE_ADAPTER_VENDORS`（查询失败时的错误元数据，不加则显示「不支持」）。两份清单的注释都写明须与后端 `usage_provider_for` 保持同步。
+
 ### 2. `src/views/Provider.vue` — base_url 默认值
 
 在 `vendorDefaults` 加该服务商的两个协议端点。选中 vendor 时自动回填：
@@ -77,13 +79,22 @@ const vendorDefaults: Record<string, { openai_base_url: string; anthropic_base_u
 按 `provider_id == vendor` 建键，加该服务商的模型。`context_size` 单位是 token，换算进制看服务商（智谱/DeepSeek 用 1000 进制，1M = `1000000`；火山用 1024 进制，1M = `1024000`）：
 
 ```json
-{ "provider_id": "deepseek", "models": [
-  { "upstream_model_id": "deepseek-v4-flash", "context_size": 1000000 },
-  { "upstream_model_id": "deepseek-v4-pro", "context_size": 1000000 }
+{ "provider_id": "deepseek",
+  "individual_usage_url": "https://platform.deepseek.com/usage",
+  "models": [
+  { "upstream_model_id": "deepseek-v4-flash", "context_size": 1000000, "output_size": 32000 },
+  { "upstream_model_id": "deepseek-v4-pro", "context_size": 1000000, "output_size": 32000 }
 ] }
 ```
 
 `upstream_model_id` 必须是该服务商 API 实际接受的模型名（转发时代码原样发给上游）。`provider_id` 等于该服务商的 vendor slug（不是 opaque 账号 id）。结构按厂商维度组织是为了后续可扩展 provider 级属性（如不同套餐的并发数）；未知字段被旧版本忽略，加字段不会破坏兼容。
+
+**provider 级字段（容易漏——接入 opencodego 时就漏了）**：
+
+- `individual_usage_url`（必填）：「套餐用量」页与「服务商」tab 卡片上「点击名称跳转厂商控制台」的链接。后端命令 `get_provider_usage_url` 按 `vendor == provider_id` 从 catalog 读它，两个页面都以它是否存在条件渲染可点击入口——**不填则卡片名称不可点击**。填该厂商用量/订阅页的直链。
+- 每个模型都必须声明 `output_size`（`catalog.rs` 有守护断言，缺失即测试红）。
+
+进制：若厂商 API 直接给精确 token 数（如 OpenCode Go 的 `1048576`），照字面存，不做换算。
 
 catalog 作用：模型配置页的「识别上下文大小」只读提示，以及 fallback 容量检查（`classify_fallback`）。不填则这两处退化为 Unknown，不影响转发。
 
@@ -167,19 +178,19 @@ assert_eq!(cat.context_size("deepseek", "deepseek-v4-pro"), Some(1000000));
 cd src-tauri && cargo test --lib config::catalog
 
 # 前端：类型检查
-npx vue-tsc --noEmit
+pnpm exec vue-tsc --noEmit
 ```
 
 手动验证：新增服务商配置 → 选 vendor 后 base_url 自动回填 → 填 api_key → 连接测试通过 → 模型配置页新增模型时 upstream_model_id 命中 catalog 显示上下文提示。
 
 ## 完整清单（简单 Bearer-key 服务商）
 
-- [ ] `src/lib/selectLabel.ts` — `vendorOptions` 加一行
+- [ ] `src/lib/selectLabel.ts` — `vendorOptions` 加一行；（有用量适配器时）`USAGE_SUPPORTED_VENDORS` 与 `USAGE_ADAPTER_VENDORS` 同步加 slug
 - [ ] `src/views/Provider.vue` — `vendorDefaults` 加 base_url 默认值
-- [ ] `src-tauri/assets/provider_desc.json` — 加模型 catalog 条目
-- [ ] `src-tauri/src/config/catalog.rs` — 加 catalog 查找断言
+- [ ] `src-tauri/assets/provider_desc.json` — 加模型 catalog 条目 + provider 级 `individual_usage_url`（缺则套餐用量页无跳转）
+- [ ] `src-tauri/src/config/catalog.rs` — 加 catalog 查找断言 + `individual_usage_url` 断言
 - [ ] `src-tauri/src/config/types.rs` — 更新已知 vendor 文档注释
 - [ ] `cargo test --lib config::catalog` 通过
-- [ ] `npx vue-tsc --noEmit` 通过
+- [ ] `pnpm exec vue-tsc --noEmit` 通过
 - [ ]（条件）用量适配器 / AKSK 凭据 / 特殊发现 / 限流码 / 迁移 —— 按决策表判断
 - [ ]（可选）Fallback 页：把新服务商的模型接进兜底链（目标先存在、无环、链长 ≤8、fallback 上下文 ≥ 主模型）

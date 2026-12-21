@@ -96,6 +96,7 @@
     },
     {
       "provider_id": "opencodego",
+      "individual_usage_url": "https://opencode.ai/console",
       "models": [
         { "upstream_model_id": "deepseek-v4.1-flash", "context_size": 1000000, "output_size": 384000 },
         { "upstream_model_id": "deepseek-v4.1-flash-fast", "context_size": 1000000, "output_size": 384000 },
