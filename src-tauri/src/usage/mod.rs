@@ -4,6 +4,7 @@ pub mod deepseek;
 pub mod volcengine;
 pub mod zhipu;
 pub mod keeper;
+pub mod opencodego;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -245,6 +246,7 @@ pub fn usage_provider_for(vendor: &str) -> Option<Box<dyn UsageProvider>> {
                 .expect("matched a volcengine slug above");
             Some(Box::new(volcengine::VolcengineUsageProvider { plan }))
         }
+        "opencodego" => Some(Box::new(opencodego::OpencodegoUsageProvider)),
         "qianwen-token" => Some(Box::new(qianwen::QianwenUsageProvider)),
         _ => None,
     }
@@ -381,6 +383,7 @@ mod tests {
         assert!(usage_provider_for("deepseek").is_some());
         assert!(usage_provider_for("volcengine-coding").is_some());
         assert!(usage_provider_for("volcengine-agent").is_some());
+        assert!(usage_provider_for("opencodego").is_some());
         assert!(usage_provider_for("prov_abc").is_none()); // an opaque id is NOT a vendor
     }
 

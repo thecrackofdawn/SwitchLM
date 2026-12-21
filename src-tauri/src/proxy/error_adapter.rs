@@ -13,6 +13,10 @@ pub fn is_rate_limit_error(vendor: &str, status: Option<u16>, body: &str) -> boo
     if vendor == "deepseek" && status == Some(402) {
         return true;
     }
+    // OpenCode Go PAYG 余额不足（同 DeepSeek 402 语义：余额耗尽该切走）。spec §4.3。
+    if vendor == "opencodego" && status == Some(402) {
+        return true;
+    }
     let v: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => return false, // non-JSON body: only the 429 status check applies
@@ -74,6 +78,16 @@ fn rate_limit_in_json(vendor: &str, v: &Value) -> bool {
                     return true;
                 }
             }
+        }
+        "opencodego" => {
+            // 403 EntitlementError：key 无 Go 订阅/模型未启用 —— 该 key 无法服务，切 fallback
+            // 合理（spec §4.3）。两种信封都扫：Console 原生 {"type":"error","error":{…}} 与
+            // OpenAI 风格 {"error":{…}} 的 error.type 路径相同。
+            let et = v.get("error").and_then(|e| e.get("type")).and_then(|t| t.as_str());
+            if et == Some("EntitlementError") {
+                return true;
+            }
+            // MissingSessionID / authentication_error 等落回通用关键字扫描（均不命中）。
         }
         _ => {}
     }
@@ -290,5 +304,43 @@ mod tests {
         assert!(is_rate_limit_error("volcengine-agent", Some(200), body));
         assert!(is_rate_limit_error("volcengine", Some(200), body)); // bare slug still matches
         assert!(!is_rate_limit_error("prov_abc", Some(200), body));
+    }
+
+    #[test]
+    fn opencodego_402_balance_is_rate_limit() {
+        // Body 故意避开 KEYWORDS（"余额不足"不在表内）——否则会被通用关键字扫描兜中，
+        // 钉不住 vendor 402 状态分支本身。
+        assert!(is_rate_limit_error("opencodego", Some(402), r#"{"error":{"message":"余额不足"}}"#));
+    }
+
+    #[test]
+    fn opencodego_entitlement_error_is_rate_limit_both_envelopes() {
+        // Console 原生信封（usage 端点形状）
+        assert!(is_rate_limit_error(
+            "opencodego", Some(403),
+            r#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#,
+        ));
+        // OpenAI 风格信封
+        assert!(is_rate_limit_error(
+            "opencodego", Some(403),
+            r#"{"error":{"type":"EntitlementError","message":"Model not enabled"}}"#,
+        ));
+    }
+
+    #[test]
+    fn opencodego_missing_session_id_is_not_rate_limit() {
+        // 我方注入缺陷不该熔断/兜底——透传直显（spec §4.3）
+        assert!(!is_rate_limit_error(
+            "opencodego", Some(400),
+            r#"{"type":"error","error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session and cannot be routed efficiently. Please see https://opencode.ai/docs/console/go/#where-can-i-use-it"}}"#,
+        ));
+    }
+
+    #[test]
+    fn opencodego_plain_auth_error_is_not_rate_limit() {
+        assert!(!is_rate_limit_error(
+            "opencodego", Some(401),
+            r#"{"error":{"type":"authentication_error","message":"OpenCode Go requires an API key"}}"#,
+        ));
     }
 }

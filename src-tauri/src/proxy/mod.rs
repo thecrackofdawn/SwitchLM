@@ -2,6 +2,7 @@ pub mod anthropic_edge;
 pub mod dispatch;
 pub mod error;
 pub mod error_adapter;
+pub(crate) mod forward;
 pub mod health;
 pub mod openai_edge;
 pub mod resolve;

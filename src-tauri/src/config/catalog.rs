@@ -336,6 +336,11 @@ mod tests {
         assert_eq!(cat.output_size("zhipu", "glm-4.6"), Some(128000));
         assert_eq!(cat.output_size("deepseek", "deepseek-chat"), Some(384000));
         assert_eq!(cat.output_size("qianwen-token", "glm-5"), Some(16384));
+        // opencodego：混合进制照字面存（绝对 token 数）——1000 进制与 1024 进制并存。
+        assert_eq!(cat.context_size("opencodego", "glm-5.3"), Some(1000000));
+        assert_eq!(cat.context_size("opencodego", "kimi-k3"), Some(1048576));
+        assert_eq!(cat.context_size("opencodego", "deepseek-v4.1-flash"), Some(1000000));
+        assert_eq!(cat.context_size("opencodego", "subq-savant-1.4-free"), Some(4194304));
     }
 
     #[test]

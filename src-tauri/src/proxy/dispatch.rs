@@ -3,12 +3,13 @@ use std::error::Error;
 use std::time::Instant;
 
 use axum::body::{Body, Bytes};
-use axum::http::Response;
+use axum::http::{HeaderMap, Response};
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
 
 use crate::config::SecretStore;
 use crate::proxy::error_adapter::{is_rate_limit_error, sse_event_is_rate_limit};
+use crate::proxy::forward::{build_upstream_request, response_forward_headers};
 use crate::proxy::health::{LocalNow, TripReason};
 use crate::proxy::resolve::resolve_model;
 use crate::proxy::strategies::model_fallback_target;
@@ -58,11 +59,13 @@ struct DispatchOutcome {
 
 /// Unified request dispatch for both edges. Resolves Profile -> Model, then (non-stream) walks
 /// the fallback chain with the circuit breaker, or (stream) does a single attempt (Task 6 adds
-/// the stream walk).
+/// the stream walk). `client` 是已过滤的客户端头（`filter_client_headers` 产物），沿链路
+/// 原样穿透到每个出站点与响应构造点（spec 2026-12-21 §3）。
 pub async fn dispatch(
     state: AppState,
     body: Bytes,
     protocol: ClientProtocol,
+    client: HeaderMap,
 ) -> Result<Response<Body>, ProxyError> {
     let req: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| ProxyError::Translation(format!("invalid json: {e}")))?;
@@ -116,9 +119,9 @@ pub async fn dispatch(
     let start = Instant::now();
     let mut outcome = DispatchOutcome { hops: 0, served_model_id: None };
     let result = if is_stream {
-        dispatch_stream(&state, &req, protocol, &start_model_id, &echo_model, &req_id, &mut outcome, &now_local).await
+        dispatch_stream(&state, &req, protocol, &start_model_id, &echo_model, &req_id, &mut outcome, &now_local, &client).await
     } else {
-        dispatch_non_stream(&state, &req, protocol, &start_model_id, &echo_model, &req_id, &mut outcome, &now_local).await
+        dispatch_non_stream(&state, &req, protocol, &start_model_id, &echo_model, &req_id, &mut outcome, &now_local, &client).await
     };
 
     // FallbackExhausted 的 tried 列表对客户端可见(502 body)且会进日志:按 CLAUDE.md 约定
@@ -336,6 +339,7 @@ async fn dispatch_non_stream(
     req_id: &str,
     outcome: &mut DispatchOutcome,
     now_local: &LocalNow,
+    client: &HeaderMap,
 ) -> Result<Response<Body>, ProxyError> {
     let now = state.clock.now_secs();
     let mut visited: HashSet<String> = HashSet::new();
@@ -414,7 +418,7 @@ async fn dispatch_non_stream(
         match attempt_with_retry(
             state, &model_snap, req, now, req_id, echo_model, &key,
             AttemptKind::NonStream { protocol },
-            model_snap.retry_count, model_snap.retry_delay_secs,
+            model_snap.retry_count, model_snap.retry_delay_secs, client,
         ).await {
             Ok(AttemptWithRetry::Respond(resp, tokens)) => {
                 outcome.served_model_id = Some(current.clone());
@@ -467,6 +471,7 @@ async fn dispatch_stream(
     req_id: &str,
     outcome: &mut DispatchOutcome,
     now_local: &LocalNow,
+    client: &HeaderMap,
 ) -> Result<Response<Body>, ProxyError> {
     let now = state.clock.now_secs();
     let mut visited: HashSet<String> = HashSet::new();
@@ -540,7 +545,7 @@ async fn dispatch_stream(
         match attempt_with_retry(
             state, &snap, req, now, req_id, echo_model, &key,
             AttemptKind::Stream { path },
-            snap.retry_count, snap.retry_delay_secs,
+            snap.retry_count, snap.retry_delay_secs, client,
         ).await {
             // 流式 token 统计由 Task 7 的 tap 在流内完成;此处先忽略。
             Ok(AttemptWithRetry::Respond(resp, _tokens)) => {
@@ -561,6 +566,7 @@ async fn dispatch_stream(
 /// buffer+rate-limit check (else forward raw) → 2xx commit (translate first-event / passthrough).
 /// Returns `RateLimited` only before any content is forwarded (§3.5 boundary). Transport errors
 /// → `Err`. Logging of the non-2xx body stays here; `outcome.served_model_id` is set by the caller.
+#[allow(clippy::too_many_arguments)] // client 头穿透加参,签名由 brief 钉死
 async fn stream_attempt(
     snap: &ModelSnapshot,
     req: &serde_json::Value,
@@ -569,8 +575,9 @@ async fn stream_attempt(
     echo_model: &str,
     req_id: &str,
     sink: &mut Option<RecordOnce>,
+    client: &HeaderMap,
 ) -> Result<AttemptOutcome, ProxyError> {
-    let resp = match send_stream(snap, req, path, key).await {
+    let resp = match send_stream(snap, req, path, key, client).await {
         Ok(r) => r,
         Err(e) => {
             if let Some(s) = sink.as_mut() { s.cancel(); }
@@ -578,6 +585,9 @@ async fn stream_attempt(
         }
     };
     let vendor = snap.vendor.clone();
+    // 上游响应头对称转发(spec 2026-12-21 §3.3):body 消费前一次捕获,非 2xx / 2xx
+    // passthrough / translate 三个响应构造点共用。
+    let fwd_headers = response_forward_headers(resp.headers());
     let upstream_status = resp.status();
 
     // Status-level rate-limit (429 / DeepSeek 402).
@@ -611,12 +621,13 @@ async fn stream_attempt(
         if let Some(s) = sink.as_mut() { s.cancel(); }
         let mut out = Response::builder().status(upstream_status);
         if let Some(ct) = ct { out = out.header("content-type", ct); }
+        for (n, v) in &fwd_headers { out = out.header(n, v.clone()); }
         return Ok(AttemptOutcome::Respond(out.body(Body::from(bytes)).unwrap(), (None, None)));
     }
 
     // 2xx: commit.
     match path {
-        StreamPath::Translate => match translate_stream_commit(resp.bytes_stream(), echo_model.to_string(), &vendor, sink).await {
+        StreamPath::Translate => match translate_stream_commit(resp.bytes_stream(), echo_model.to_string(), &vendor, sink, fwd_headers).await {
             StreamCommit::RateLimited => Ok(AttemptOutcome::RateLimited),
             StreamCommit::Respond(r) => Ok(AttemptOutcome::Respond(r, (None, None))),
             StreamCommit::TransportErr(e) => {
@@ -651,6 +662,7 @@ async fn stream_attempt(
             };
             let mut out = Response::builder().status(status);
             if let Some(ct) = ct { out = out.header("content-type", ct); }
+            for (n, v) in &fwd_headers { out = out.header(n, v.clone()); }
             Ok(AttemptOutcome::Respond(out.body(Body::from_stream(wrapped)).unwrap(), (None, None)))
         }
     }
@@ -709,6 +721,7 @@ async fn send_stream(
     req: &serde_json::Value,
     path: StreamPath,
     key: &str,
+    client: &HeaderMap,
 ) -> Result<reqwest::Response, String> {
     let upstream = snap.upstream_model_id.clone();
     let (body, url): (Vec<u8>, String) = match path {
@@ -735,11 +748,7 @@ async fn send_stream(
             (serde_json::to_vec(&oai).unwrap_or_default(), join_url(snap.openai_base_url.as_deref().unwrap(), BackendProtocol::OpenAI))
         }
     };
-    reqwest::Client::new()
-        .post(&url)
-        .bearer_auth(key)
-        .header("content-type", "application/json")
-        .body(body)
+    build_upstream_request(&snap.vendor, &url, body, key, client, req)
         .send()
         .await
         .map_err(|e| fmt_send_error(&e))
@@ -754,12 +763,14 @@ async fn send_stream(
 /// response body stream, a `StreamingTokenCollector` is fed each parsed chunk
 /// alongside `t.ingest`, and when the stream ends the sink fires with the
 /// collected tokens. On a rate-limit or transport error the sink is cancelled
-/// so Drop does not emit a false record (Task 7).
+/// so Drop does not emit a false record (Task 7). `fwd` 是上游响应头的转发清单
+/// （spec 2026-12-21 §3.3），落到最终 200 响应；`empty_sse_response` 分支无上游头可带。
 async fn translate_stream_commit(
     upstream: impl futures::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
     echo_model: String,
     vendor: &str,
     sink: &mut Option<RecordOnce>,
+    fwd: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
 ) -> StreamCommit {
     let mut sse = Box::pin(upstream.eventsource());
     let first = match sse.next().await {
@@ -821,13 +832,13 @@ async fn translate_stream_commit(
             s.send();
         }
     };
-    StreamCommit::Respond(
-        Response::builder()
-            .status(200)
-            .header("content-type", "text/event-stream")
-            .body(Body::from_stream(stream))
-            .unwrap(),
-    )
+    let mut out = Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream");
+    for (n, v) in fwd {
+        out = out.header(n, v);
+    }
+    StreamCommit::Respond(out.body(Body::from_stream(stream)).unwrap())
 }
 
 fn empty_sse_response() -> Response<Body> {
@@ -868,6 +879,7 @@ async fn select_and_call(
     protocol: ClientProtocol,
     echo_model: &str,
     key: &str,
+    client: &HeaderMap,
 ) -> Result<AttemptOutcome, ProxyError> {
     match protocol {
         ClientProtocol::OpenAI => {
@@ -878,12 +890,13 @@ async fn select_and_call(
                 key,
                 echo_model,
                 &snap.vendor,
+                client,
             )
             .await
         }
         ClientProtocol::Anthropic => {
             if let Some(url) = snap.anthropic_base_url.as_deref() {
-                anthropic_passthrough(url, &snap.upstream_model_id, req, key, echo_model, &snap.vendor).await
+                anthropic_passthrough(url, &snap.upstream_model_id, req, key, echo_model, &snap.vendor, client).await
             } else {
                 translate_via_openai(
                     snap.openai_base_url.as_deref().unwrap(),
@@ -892,6 +905,7 @@ async fn select_and_call(
                     key,
                     echo_model,
                     &snap.vendor,
+                    client,
                 )
                 .await
             }
@@ -908,20 +922,25 @@ async fn openai_passthrough(
     key: &str,
     echo_model: &str,
     vendor: &str,
+    client: &HeaderMap,
 ) -> Result<AttemptOutcome, ProxyError> {
     let mut fwd = req.clone();
     fwd["model"] = serde_json::Value::String(upstream_model_id.to_string());
     let url = join_url(base_url, BackendProtocol::OpenAI);
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .bearer_auth(key)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&fwd).unwrap_or_default())
-        .send()
-        .await
-        .map_err(|e| ProxyError::Upstream(fmt_send_error(&e)))?;
+    let resp = build_upstream_request(
+        vendor,
+        &url,
+        serde_json::to_vec(&fwd).unwrap_or_default(),
+        key,
+        client,
+        req,
+    )
+    .send()
+    .await
+    .map_err(|e| ProxyError::Upstream(fmt_send_error(&e)))?;
 
     let status = resp.status();
+    let fwd_headers = response_forward_headers(resp.headers());
     let ct = resp.headers().get("content-type").cloned();
     let bytes = resp
         .bytes()
@@ -946,6 +965,9 @@ async fn openai_passthrough(
     if let Some(ct) = ct {
         out = out.header("content-type", ct);
     }
+    for (n, v) in fwd_headers {
+        out = out.header(n, v);
+    }
     Ok(AttemptOutcome::Respond(
         out.body(body).map_err(|e| ProxyError::Upstream(e.to_string()))?,
         tokens,
@@ -961,6 +983,7 @@ pub(crate) async fn anthropic_passthrough(
     key: &str,
     echo_model: &str,
     vendor: &str,
+    client: &HeaderMap,
 ) -> Result<AttemptOutcome, ProxyError> {
     let mut fwd = req.clone();
     fwd["model"] = serde_json::Value::String(upstream_model_id.to_string());
@@ -968,16 +991,20 @@ pub(crate) async fn anthropic_passthrough(
     // 记录层记的是入站原始 req,不受影响。
     if let Some(obj) = fwd.as_object_mut() { obj.remove("safeguards"); }
     let url = join_url(base_url, BackendProtocol::Anthropic);
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .bearer_auth(key)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&fwd).unwrap_or_default())
-        .send()
-        .await
-        .map_err(|e| ProxyError::Upstream(fmt_send_error(&e)))?;
+    let resp = build_upstream_request(
+        vendor,
+        &url,
+        serde_json::to_vec(&fwd).unwrap_or_default(),
+        key,
+        client,
+        req,
+    )
+    .send()
+    .await
+    .map_err(|e| ProxyError::Upstream(fmt_send_error(&e)))?;
 
     let status = resp.status();
+    let fwd_headers = response_forward_headers(resp.headers());
     let bytes = resp
         .bytes()
         .await
@@ -995,12 +1022,14 @@ pub(crate) async fn anthropic_passthrough(
     if v.is_object() {
         v["model"] = serde_json::Value::String(echo_model.to_string());
     }
+    let mut out = Response::builder()
+        .status(status)
+        .header("content-type", "application/json");
+    for (n, v) in fwd_headers {
+        out = out.header(n, v);
+    }
     Ok(AttemptOutcome::Respond(
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&v).unwrap_or_default()))
-            .unwrap(),
+        out.body(Body::from(serde_json::to_vec(&v).unwrap_or_default())).unwrap(),
         tokens,
     ))
 }
@@ -1014,13 +1043,15 @@ pub(crate) async fn translate_via_openai(
     key: &str,
     echo_model: &str,
     vendor: &str,
+    client: &HeaderMap,
 ) -> Result<AttemptOutcome, ProxyError> {
-    translate_openai(base_url, upstream_model_id, req, key, echo_model, vendor, |_| {}).await
+    translate_openai(base_url, upstream_model_id, req, key, echo_model, vendor, |_| {}, client).await
 }
 
 /// safeguards 判定走 OpenAI 协议后端时用:同 `translate_via_openai`,但请求体补
 /// `max_tokens`(`anthropic_to_openai` 不映射该字段;判定输出须有上限,spec §13)。
 /// 主转发路径保持不映射——透传客户端的 max_tokens 可能触发部分厂商"超出模型上限"的 400。
+#[allow(clippy::too_many_arguments)] // client 头穿透加参,签名由 brief 钉死
 pub(crate) async fn translate_via_openai_capped(
     base_url: &str,
     upstream_model_id: &str,
@@ -1029,13 +1060,15 @@ pub(crate) async fn translate_via_openai_capped(
     echo_model: &str,
     vendor: &str,
     max_tokens: u32,
+    client: &HeaderMap,
 ) -> Result<AttemptOutcome, ProxyError> {
     translate_openai(base_url, upstream_model_id, req, key, echo_model, vendor, |oai| {
         oai["max_tokens"] = serde_json::Value::from(max_tokens);
-    })
+    }, client)
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // client 头穿透加参,签名由 brief 钉死
 async fn translate_openai(
     base_url: &str,
     upstream_model_id: &str,
@@ -1044,22 +1077,27 @@ async fn translate_openai(
     echo_model: &str,
     vendor: &str,
     tweak: impl FnOnce(&mut serde_json::Value),
+    client: &HeaderMap,
 ) -> Result<AttemptOutcome, ProxyError> {
     let mut oai = anthropic_to_openai(req);
     tweak(&mut oai);
     oai["model"] = serde_json::Value::String(upstream_model_id.to_string());
     oai["stream"] = serde_json::Value::Bool(false);
     let url = join_url(base_url, BackendProtocol::OpenAI);
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .bearer_auth(key)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&oai).unwrap_or_default())
-        .send()
-        .await
-        .map_err(|e| ProxyError::Upstream(fmt_send_error(&e)))?;
+    let resp = build_upstream_request(
+        vendor,
+        &url,
+        serde_json::to_vec(&oai).unwrap_or_default(),
+        key,
+        client,
+        req,
+    )
+    .send()
+    .await
+    .map_err(|e| ProxyError::Upstream(fmt_send_error(&e)))?;
 
     let status = resp.status();
+    let fwd_headers = response_forward_headers(resp.headers());
     let bytes = resp
         .bytes()
         .await
@@ -1076,12 +1114,14 @@ async fn translate_openai(
     // 按"上游协议"提取(此处上游是 OpenAI,尽管客户端收到 Anthropic)— spec §Protocol note。
     let tokens = extract_tokens_from_json(&oai_resp, ClientProtocol::OpenAI);
     let an = openai_to_anthropic(&oai_resp, echo_model);
+    let mut out = Response::builder()
+        .status(status)
+        .header("content-type", "application/json");
+    for (n, v) in fwd_headers {
+        out = out.header(n, v);
+    }
     Ok(AttemptOutcome::Respond(
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&an).unwrap_or_default()))
-            .unwrap(),
+        out.body(Body::from(serde_json::to_vec(&an).unwrap_or_default())).unwrap(),
         tokens,
     ))
 }
@@ -1264,6 +1304,7 @@ async fn attempt_with_retry(
     kind: AttemptKind,
     retry_count: u32,
     retry_delay_secs: u64,
+    client: &HeaderMap,
 ) -> Result<AttemptWithRetry, ProxyError> {
     let mut attempt: u32 = 0;
     let mut first_rec: Option<Recover> = None;
@@ -1277,10 +1318,10 @@ async fn attempt_with_retry(
         };
         let outcome = match kind {
             AttemptKind::NonStream { protocol } => {
-                select_and_call(snap, req, protocol, echo_model, key).await?
+                select_and_call(snap, req, protocol, echo_model, key, client).await?
             }
             AttemptKind::Stream { path } => {
-                stream_attempt(snap, req, path, key, echo_model, req_id, &mut stream_sink).await?
+                stream_attempt(snap, req, path, key, echo_model, req_id, &mut stream_sink, client).await?
             }
         };
         match outcome {

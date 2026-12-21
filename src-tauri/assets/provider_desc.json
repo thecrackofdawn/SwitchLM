@@ -93,6 +93,43 @@
         { "upstream_model_id": "qwen3.6-plus", "context_size": 1000000, "output_size": 65536 },
         { "upstream_model_id": "MiniMax-M2.5", "context_size": 196608, "output_size": 32768 }
       ]
+    },
+    {
+      "provider_id": "opencodego",
+      "models": [
+        { "upstream_model_id": "deepseek-v4.1-flash", "context_size": 1000000, "output_size": 384000 },
+        { "upstream_model_id": "deepseek-v4.1-flash-fast", "context_size": 1000000, "output_size": 384000 },
+        { "upstream_model_id": "deepseek-v4-pro", "context_size": 1000000, "output_size": 384000 },
+        { "upstream_model_id": "glm-5.3", "context_size": 1000000, "output_size": 131072 },
+        { "upstream_model_id": "glm-5.3-flash", "context_size": 1000000, "output_size": 131072 },
+        { "upstream_model_id": "glm-5.3-fast", "context_size": 1000000, "output_size": 131072 },
+        { "upstream_model_id": "glm-5.4", "context_size": 1000000, "output_size": 131072 },
+        { "upstream_model_id": "grok-4.7", "context_size": 500000, "output_size": 500000 },
+        { "upstream_model_id": "gpt-5.6-luna", "context_size": 1050000, "output_size": 128000 },
+        { "upstream_model_id": "gpt-6-luna", "context_size": 1050000, "output_size": 128000 },
+        { "upstream_model_id": "claude-haiku-5-5", "context_size": 1000000, "output_size": 128000 },
+        { "upstream_model_id": "kimi-k3", "context_size": 1048576, "output_size": 1048576 },
+        { "upstream_model_id": "mimo-v2.6-flash", "context_size": 1048576, "output_size": 131072 },
+        { "upstream_model_id": "mimo-v2.6-pro", "context_size": 1048576, "output_size": 131072 },
+        { "upstream_model_id": "kimi-k3.1-pro", "context_size": 1048576, "output_size": 1048576 },
+        { "upstream_model_id": "kimi-k3.1-pro-fast", "context_size": 1048576, "output_size": 1048576 },
+        { "upstream_model_id": "iceman-contributor-free", "context_size": 1048576, "output_size": 131072 },
+        { "upstream_model_id": "gemini-4-argon", "context_size": 1048576, "output_size": 65536 },
+        { "upstream_model_id": "hy4", "context_size": 1048576, "output_size": 65536 },
+        { "upstream_model_id": "qwen4-max", "context_size": 1000000, "output_size": 262144 },
+        { "upstream_model_id": "longcat-2.5", "context_size": 1000000, "output_size": 262144 },
+        { "upstream_model_id": "step-5", "context_size": 1000000, "output_size": 65536 },
+        { "upstream_model_id": "hy4-flash", "context_size": 1048576, "output_size": 65536 },
+        { "upstream_model_id": "beam-contributor", "context_size": 1048576, "output_size": 131072 },
+        { "upstream_model_id": "muse-ember-1.1", "context_size": 1048576, "output_size": 270000 },
+        { "upstream_model_id": "subq-savant-1.4-free", "context_size": 4194304, "output_size": 4194304 },
+        { "upstream_model_id": "minimax-m3", "context_size": 1000000, "output_size": 131072 },
+        { "upstream_model_id": "minimax-m3.1-flash", "context_size": 1000000, "output_size": 524288 },
+        { "upstream_model_id": "minimax-m4", "context_size": 1000000, "output_size": 262144 },
+        { "upstream_model_id": "qwen3.8-max", "context_size": 1000000, "output_size": 131072 },
+        { "upstream_model_id": "qwen3.8-flash", "context_size": 1000000, "output_size": 131072 },
+        { "upstream_model_id": "qwen3.7-plus", "context_size": 1000000, "output_size": 65536 }
+      ]
     }
   ]
 }
