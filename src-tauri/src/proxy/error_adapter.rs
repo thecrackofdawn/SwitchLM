@@ -308,7 +308,9 @@ mod tests {
 
     #[test]
     fn opencodego_402_balance_is_rate_limit() {
-        assert!(is_rate_limit_error("opencodego", Some(402), r#"{"error":{"message":"Insufficient balance"}}"#));
+        // Body 故意避开 KEYWORDS（"余额不足"不在表内）——否则会被通用关键字扫描兜中，
+        // 钉不住 vendor 402 状态分支本身。
+        assert!(is_rate_limit_error("opencodego", Some(402), r#"{"error":{"message":"余额不足"}}"#));
     }
 
     #[test]
