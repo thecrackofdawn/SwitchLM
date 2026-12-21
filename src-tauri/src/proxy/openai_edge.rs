@@ -1,16 +1,20 @@
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::Response;
+use axum::http::{HeaderMap, Response};
 
 use crate::proxy::dispatch::{dispatch, ClientProtocol};
+use crate::proxy::forward;
 use crate::proxy::{AppState, ProxyError};
 
 /// OpenAI edge (`POST /v1/chat/completions`): thin wrapper over the shared `dispatch`.
+/// 客户端头经 `filter_client_headers` 剥离鉴权/逐跳/失实编码声明后随 dispatch
+/// 端到端转发（spec 2026-12-21 §3）。
 pub async fn chat_completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ProxyError> {
-    dispatch(state, body, ClientProtocol::OpenAI).await
+    dispatch(state, body, ClientProtocol::OpenAI, forward::filter_client_headers(&headers)).await
 }
 
 #[cfg(test)]

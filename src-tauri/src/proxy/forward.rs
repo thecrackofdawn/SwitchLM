@@ -31,8 +31,6 @@ const STRIP_HEADERS: &[&str] = &[
 const SESSION_HEADERS: &[&str] =
     &["x-opencode-session", "x-claude-code-session-id", "x-session-id"];
 
-/// Task 2/3 接入 dispatch 前暂无调用方，dead_code 静默；接线后连同本 allow 一并移除。
-#[allow(dead_code)]
 pub(crate) fn filter_client_headers(client: &HeaderMap) -> HeaderMap {
     // RFC 7230 §6.1：Connection 值中列出的头名同样是逐跳头；多条 Connection 行均有效
     // （controller ruling 2026-12-21），get_all 合并全部值再拆分。
@@ -60,8 +58,6 @@ pub(crate) fn filter_client_headers(client: &HeaderMap) -> HeaderMap {
 
 /// opencodego 会话头（§3.4）：vendor 非命中、或客户端已带识别头 → None（原样转发即可）；
 /// 否则注入 `x-opencode-session`（请求体哈希 → 常量兜底）。其他 vendor 永不附加。
-/// Task 2/3 接入 dispatch 前暂无调用方，dead_code 静默；接线后连同本 allow 一并移除。
-#[allow(dead_code)]
 pub(crate) fn session_header_for(
     vendor: &str,
     client: &HeaderMap,
@@ -99,11 +95,16 @@ fn conversation_hash(req: &serde_json::Value) -> String {
     format!("switchlm-{digest:x}").chars().take(25).collect()
 }
 
+/// 共享上游客户端（controller ruling 2026-12-21）：每请求新建 `Client` 会丢连接池
+/// 复用，代理热路径统一走本单例；不穿透签名，构建器内部取用。
+pub(crate) fn upstream_client() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(reqwest::Client::new)
+}
+
 /// 出站请求构建器（§3.2）：过滤后的客户端头为基础 → 鉴权替换为 `Authorization: Bearer`
 /// （客户端鉴权头已在 filter 阶段剥掉，这里只写一次）→ accept-encoding 覆写 identity →
 /// content-type 缺失兜底 → opencodego 会话头注入。
-/// Task 3 接入 dispatch 前暂无调用方，dead_code 静默；接线后连同本 allow 一并移除。
-#[allow(dead_code)]
 pub(crate) fn build_upstream_request(
     vendor: &str,
     url: &str,
@@ -112,7 +113,7 @@ pub(crate) fn build_upstream_request(
     client: &HeaderMap,
     req: &serde_json::Value,
 ) -> reqwest::RequestBuilder {
-    let mut rb = reqwest::Client::new().post(url);
+    let mut rb = upstream_client().post(url);
     for (name, value) in client.iter() {
         rb = rb.header(name, value.clone());
     }
@@ -140,8 +141,6 @@ const RESPONSE_STRIP: &[&str] = &[
     "content-type",
 ];
 
-/// Task 3 接入 dispatch 前暂无调用方，dead_code 静默；接线后连同本 allow 一并移除。
-#[allow(dead_code)]
 pub(crate) fn response_forward_headers(
     upstream: &reqwest::header::HeaderMap,
 ) -> Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {

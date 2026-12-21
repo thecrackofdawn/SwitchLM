@@ -332,14 +332,16 @@ async fn judge_served(
     // 直连 attempt 层单次调用:不走 fallback walk、不重试(spec §4.2);
     // 30s 总超时包住整个调用(tokio::time::timeout)。
     let attempt = tokio::time::timeout(Duration::from_secs(JUDGE_TIMEOUT_SECS), async {
+        // 判定通道是内部合成请求,无客户端头可转发 → 传空头(spec 2026-12-21 §3 穿透链之外)。
         if let Some(base) = snap.anthropic_base_url.as_deref() {
             anthropic_passthrough(base, &snap.upstream_model_id, &req, &key,
-                &snap.upstream_model_id, &snap.vendor).await
+                &snap.upstream_model_id, &snap.vendor, &axum::http::HeaderMap::new()).await
         } else if let Some(base) = snap.openai_base_url.as_deref() {
             // 判定走 OpenAI 协议后端:补 max_tokens 上限(anthropic_to_openai 不映射该
             // 字段;判定输出须有界,spec §13)。主转发路径不动。
             translate_via_openai_capped(base, &snap.upstream_model_id, &req, &key,
-                &snap.upstream_model_id, &snap.vendor, prompt::JUDGE_MAX_TOKENS).await
+                &snap.upstream_model_id, &snap.vendor, prompt::JUDGE_MAX_TOKENS,
+                &axum::http::HeaderMap::new()).await
         } else {
             // 已服务的模型必有后端;防御性兜底。
             use axum::body::Body;
