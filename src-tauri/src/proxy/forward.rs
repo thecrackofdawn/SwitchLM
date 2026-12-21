@@ -34,13 +34,16 @@ const SESSION_HEADERS: &[&str] =
 /// Task 2/3 接入 dispatch 前暂无调用方，dead_code 静默；接线后连同本 allow 一并移除。
 #[allow(dead_code)]
 pub(crate) fn filter_client_headers(client: &HeaderMap) -> HeaderMap {
-    // RFC 7230 §6.1：Connection 值中列出的头名同样是逐跳头。
+    // RFC 7230 §6.1：Connection 值中列出的头名同样是逐跳头；多条 Connection 行均有效
+    // （controller ruling 2026-12-21），get_all 合并全部值再拆分。
     let mut dynamic: Vec<String> = Vec::new();
-    if let Some(conn) = client.get("connection").and_then(|v| v.to_str().ok()) {
-        for part in conn.split(',') {
-            let p = part.trim();
-            if !p.is_empty() {
-                dynamic.push(p.to_ascii_lowercase());
+    for conn in client.get_all("connection") {
+        if let Ok(conn) = conn.to_str() {
+            for part in conn.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    dynamic.push(p.to_ascii_lowercase());
+                }
             }
         }
     }
@@ -94,6 +97,73 @@ fn conversation_hash(req: &serde_json::Value) -> String {
     });
     let digest = Sha256::digest(serde_json::to_vec(&payload).unwrap_or_default());
     format!("switchlm-{digest:x}").chars().take(25).collect()
+}
+
+/// 出站请求构建器（§3.2）：过滤后的客户端头为基础 → 鉴权替换为 `Authorization: Bearer`
+/// （客户端鉴权头已在 filter 阶段剥掉，这里只写一次）→ accept-encoding 覆写 identity →
+/// content-type 缺失兜底 → opencodego 会话头注入。
+/// Task 3 接入 dispatch 前暂无调用方，dead_code 静默；接线后连同本 allow 一并移除。
+#[allow(dead_code)]
+pub(crate) fn build_upstream_request(
+    vendor: &str,
+    url: &str,
+    body: Vec<u8>,
+    key: &str,
+    client: &HeaderMap,
+    req: &serde_json::Value,
+) -> reqwest::RequestBuilder {
+    let mut rb = reqwest::Client::new().post(url);
+    for (name, value) in client.iter() {
+        rb = rb.header(name, value.clone());
+    }
+    rb = rb.header("authorization", format!("Bearer {key}"));
+    rb = rb.header("accept-encoding", "identity");
+    if client.get("content-type").is_none() {
+        rb = rb.header("content-type", "application/json");
+    }
+    if let Some((name, value)) = session_header_for(vendor, client, req) {
+        rb = rb.header(name, value);
+    }
+    rb.body(body)
+}
+
+/// 响应侧剥离清单（§3.3）：逐跳头 + content-length。content-type 不在此转发——
+/// 各响应构造点保留既有 content-type 逻辑（passthrough 取上游的、translate 合成的）。
+const RESPONSE_STRIP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+    "content-type",
+];
+
+/// Task 3 接入 dispatch 前暂无调用方，dead_code 静默；接线后连同本 allow 一并移除。
+#[allow(dead_code)]
+pub(crate) fn response_forward_headers(
+    upstream: &reqwest::header::HeaderMap,
+) -> Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+    let mut dynamic: Vec<String> = Vec::new();
+    for conn in upstream.get_all("connection") {
+        if let Ok(conn) = conn.to_str() {
+            for part in conn.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    dynamic.push(p.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    upstream
+        .iter()
+        .filter(|(n, _)| {
+            let name = n.as_str();
+            !RESPONSE_STRIP.contains(&name) && !dynamic.iter().any(|d| d == name)
+        })
+        .map(|(n, v)| (n.clone(), v.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -192,5 +262,86 @@ mod tests {
         let req = serde_json::json!({"model":"m"});
         let (_, value) = session_header_for("opencodego", &HeaderMap::new(), &req).unwrap();
         assert_eq!(value, "switchlm-anon");
+    }
+
+    #[tokio::test]
+    async fn upstream_request_carries_client_headers_and_overrides() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/messages"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})))
+            .mount(&mock)
+            .await;
+
+        let client = filter_client_headers(&hm(&[
+            ("anthropic-beta", "claude-code-20250219"),
+            ("authorization", "Bearer local"), // 应被替换
+            ("accept-encoding", "gzip"),       // 应被覆写 identity
+            ("content-type", "application/json"),
+        ]));
+        let req = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        let rb = build_upstream_request(
+            "zhipu",
+            &format!("{}/v1/messages", mock.uri()),
+            br#"{"model":"m"}"#.to_vec(),
+            "sk-upstream",
+            &client,
+            &req,
+        );
+        rb.send().await.unwrap();
+
+        let r = &mock.received_requests().await.unwrap()[0];
+        let get = |n: &str| r.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(get("anthropic-beta"), "claude-code-20250219");
+        assert_eq!(get("authorization").to_lowercase(), "bearer sk-upstream");
+        assert_eq!(get("accept-encoding"), "identity");
+        // 不双写（brief 原稿用 get(..).len()，那是 HeaderValue 字节长度而非条目数）
+        assert_eq!(r.headers.get_all("authorization").iter().count(), 1);
+        assert_eq!(get("content-type"), "application/json");
+    }
+
+    #[tokio::test]
+    async fn upstream_request_content_type_fallback_and_session_injection() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})))
+            .mount(&mock)
+            .await;
+        let req = serde_json::json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        // opencodego：客户端无 content-type、无会话头 → 兜底 + 注入
+        let rb = build_upstream_request(
+            "opencodego", &mock.uri(), b"{}".to_vec(), "k", &HeaderMap::new(), &req,
+        );
+        rb.send().await.unwrap();
+        let r = &mock.received_requests().await.unwrap()[0];
+        assert_eq!(r.headers.get("content-type").unwrap(), "application/json");
+        assert!(r.headers.get("x-opencode-session").is_some());
+    }
+
+    #[test]
+    fn response_headers_forward_excludes_strip_and_content_type() {
+        let mut hm = reqwest::header::HeaderMap::new();
+        hm.insert("content-type", "application/json".parse().unwrap());
+        hm.insert("content-length", "10".parse().unwrap());
+        hm.insert("transfer-encoding", "chunked".parse().unwrap());
+        hm.insert("x-request-id", "req_1".parse().unwrap());
+        hm.insert("anthropic-ratelimit-requests-limit", "100".parse().unwrap());
+        hm.insert("connection", "close".parse().unwrap());
+        let out = response_forward_headers(&hm);
+        let names: Vec<_> = out.iter().map(|(n, _)| n.as_str().to_string()).collect();
+        assert_eq!(names, vec!["x-request-id", "anthropic-ratelimit-requests-limit"]);
+    }
+
+    // controller ruling 2026-12-21：Connection 允许多条行，所有值都要并入逐跳清单。
+    #[test]
+    fn response_headers_strip_connection_named_header_from_second_line() {
+        let mut hm = reqwest::header::HeaderMap::new();
+        hm.insert("connection", "close".parse().unwrap());
+        hm.append("connection", "x-hop".parse().unwrap());
+        hm.insert("x-hop", "drop-me".parse().unwrap());
+        hm.insert("x-keep", "keep-me".parse().unwrap());
+        let out = response_forward_headers(&hm);
+        let names: Vec<_> = out.iter().map(|(n, _)| n.as_str().to_string()).collect();
+        assert_eq!(names, vec!["x-keep"]);
     }
 }
