@@ -173,7 +173,7 @@ pub struct Provider {
     pub id: String,
     /// Vendor kind slug — the routing key (usage adapter, Volcengine plan discovery, catalog
     /// lookup, rate-limit classification) and source of base_url defaults + the list-row tag.
-    /// Known: `zhipu`, `deepseek`, `volcengine-agent`, `volcengine-coding`, `qianwen-token`;
+    /// Known: `zhipu`, `deepseek`, `volcengine-agent`, `volcengine-coding`, `qianwen-token`, `opencodego`;
     /// else custom. `id` is the opaque PK. `deepseek`/`zhipu`/`qianwen-token` are Bearer-key only
     /// for inference (no AKSK usage_creds); `qianwen-token` usage goes through the cookie-based
     /// `usage/qianwen.rs` adapter (qianwenai console cookie captured by the in-app login window).
