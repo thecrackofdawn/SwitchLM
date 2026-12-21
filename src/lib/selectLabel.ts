@@ -70,7 +70,7 @@ export function providerLabel(p: Provider): string {
 // vendor renders real data or "查询失败". Keep in sync with `usage_provider_for` in
 // src-tauri/src/usage/mod.rs. Use hasUsageAdapter for the data-availability check; this gates
 // only chip visibility/skipping.
-const USAGE_SUPPORTED_VENDORS = ["zhipu", "deepseek", "volcengine-agent", "volcengine-coding", "qianwen-token"];
+const USAGE_SUPPORTED_VENDORS = ["zhipu", "deepseek", "volcengine-agent", "volcengine-coding", "qianwen-token", "opencodego"];
 export function isUsageSupportedVendor(vendor?: string | null): boolean {
   return !!vendor && USAGE_SUPPORTED_VENDORS.includes(vendor);
 }
@@ -81,7 +81,7 @@ export function isUsageSupportedVendor(vendor?: string | null): boolean {
 // before it has an *adapter* (real data). A known vendor that lacks an adapter renders "不支持" for
 // a null snapshot, whereas an adapted vendor (all current ones, incl. qianwen-token) renders
 // "查询失败". Keep in sync with `usage_provider_for` in src-tauri/src/usage/mod.rs.
-const USAGE_ADAPTER_VENDORS = ["zhipu", "deepseek", "volcengine-agent", "volcengine-coding", "qianwen-token"];
+const USAGE_ADAPTER_VENDORS = ["zhipu", "deepseek", "volcengine-agent", "volcengine-coding", "qianwen-token", "opencodego"];
 export function hasUsageAdapter(vendor?: string | null): boolean {
   return !!vendor && USAGE_ADAPTER_VENDORS.includes(vendor);
 }
