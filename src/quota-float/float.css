@@ -1,0 +1,157 @@
+/* 浮窗页面：透明底 + 两种布局（完整浮窗 / 贴边竖线）。spec §4、§7。 */
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+}
+body {
+  color: var(--sl-ink);
+  font-family: var(--sl-font-sans);
+  font-size: 13px;
+  line-height: 1;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.root {
+  box-sizing: border-box;
+  height: 100%;
+  width: 100%;
+}
+.root.is-full {
+  padding: 6px; /* 四周透明边：放 CSS 阴影 */
+}
+
+/* ---- 完整浮窗（§4） ---- */
+.panel {
+  box-sizing: border-box;
+  height: 100%;
+  padding: 0 12px 6px;
+  border: 1px solid var(--sl-line);
+  border-radius: var(--sl-radius);
+  background: var(--sl-panel);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 26px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sl-text-3);
+}
+.close {
+  all: unset;
+  cursor: pointer;
+  color: var(--sl-text-3);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.close:hover {
+  color: var(--sl-ink);
+}
+.rows {
+  max-height: 352px; /* 16 × 22 */
+  overflow-y: auto;
+}
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.row:hover {
+  background: rgba(127, 127, 127, 0.14);
+}
+.row.empty {
+  cursor: default;
+  color: var(--sl-text-3);
+}
+.name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.value {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+.st-ok {
+  color: var(--sl-ink);
+}
+.st-warn {
+  color: var(--sl-cool);
+}
+.st-danger {
+  color: var(--sl-trip);
+}
+.st-neutral {
+  color: var(--sl-text-3);
+}
+
+/* ---- 贴边竖线（§7）：竖线 8×40，间距 4，四周留白 6 → 高 52、宽 8 + 12n ---- */
+.strip {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  padding: 6px;
+  border-radius: 4px;
+  background: var(--sl-panel);
+}
+/* 拖动中钉住（§7）：窗口还是完整大小、左上角已在贴边位置，小条画在左上角，其余透明 */
+.root.is-preview {
+  position: relative;
+  padding: 0;
+}
+.strip.is-preview {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 52px;
+}
+.bar {
+  position: relative;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  width: 8px;
+  height: 40px;
+  border: 1px solid var(--bar-color, var(--sl-text-3));
+  background: var(--sl-line); /* 上段「已用」灰 */
+}
+.bar.is-empty {
+  background: transparent; /* 占位行：只有灰框 */
+}
+.bar-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: var(--bar-color); /* 下段「剩余」服务商色 */
+}
+.v-zhipu {
+  --bar-color: var(--sl-vendor-zhipu);
+}
+.v-volcengine {
+  --bar-color: var(--sl-vendor-volcengine);
+}
+.v-deepseek {
+  --bar-color: var(--sl-vendor-deepseek);
+}
+.v-qianwen {
+  --bar-color: var(--sl-vendor-qianwen);
+}
+.v-opencode {
+  --bar-color: var(--sl-vendor-opencode);
+}

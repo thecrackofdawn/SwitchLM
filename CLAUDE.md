@@ -25,7 +25,7 @@ cargo test --manifest-path src-tauri/Cargo.toml fallback_on_rate_limit   # one t
 
 Backend tests are co-located as `#[cfg(test)] mod tests` in each `.rs` file. HTTP behavior is tested with `wiremock` mock servers; breaker/cache logic is made deterministic by an injectable `Clock` (`FakeClock`) and an in-memory `MemoryStore` secret backend.
 
-Windows build prerequisites: Node ≥ 20, Rust stable, MSVC C++ Build Tools, WebView2. Linux build prerequisites: Node ≥ 20, Rust stable, plus webkit2gtk/system dependencies per Tauri docs.
+Windows build prerequisites: Node ≥ 22.12, Rust stable, MSVC C++ Build Tools, WebView2. Linux build prerequisites: Node ≥ 22.12, Rust stable, plus webkit2gtk/system dependencies per Tauri docs. (Node 22.12+ is required by `pnpm test`'s vitest 5; builds alone might work on older Node.)
 
 ## Architecture
 

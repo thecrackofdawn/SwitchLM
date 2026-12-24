@@ -9,6 +9,7 @@ pub mod safeguards_rules;
 pub mod statistics;
 pub mod translate;
 pub mod tray;
+pub mod quota_float;
 pub mod usage;
 pub mod logging;
 
@@ -168,6 +169,7 @@ pub fn run() {
                 crate::logging::level_filter_for(&cfg.settings.log_level),
             );
             let cfg_for_tray = cfg.clone();
+            let quota_float_at_boot = cfg.settings.quota_float_enabled;
             // 请求记录:按配置挂载记录器。开启则 spawn 后台写盘任务并持有发送端,
             // dispatch 末端据此落 JSONL;关闭则不挂载(零开销)。热切换见 set_request_recording。
             let recorder: Option<std::sync::Arc<crate::recording::RequestRecorder>> =
@@ -213,6 +215,7 @@ pub fn run() {
             let state_for_keeper = state.clone();
             app.manage(crate::idle_destroy::IdleDestroyHandle::default());
             app.manage(state);
+            app.manage(crate::quota_float::QuotaFloatHandle::default());
             // Claude Code 上下文声明自动同步（默认关）：后台 30s 轮询，开关在每轮内检查。
             let sync_status = std::sync::Arc::new(crate::agent_sync::SyncBookkeeping::default());
             crate::agent_sync::spawn_sync_task(state_for_sync, sync_status.clone());
@@ -243,6 +246,15 @@ pub fn run() {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 }
             });
+            // 套餐浮窗：开关开着就按记忆位置/贴边态创建（不抢焦点，§3）。
+            if quota_float_at_boot {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = crate::quota_float::on_startup(&app_handle).await {
+                        tracing::warn!("浮窗启动创建失败：{e}");
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -257,6 +269,9 @@ pub fn run() {
                         crate::idle_destroy::arm_idle_destroy(&app).await;
                     });
                 }
+            }
+            if window.label() == crate::quota_float::FLOAT_LABEL {
+                crate::quota_float::on_window_event(window, event);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -327,6 +342,11 @@ pub fn run() {
             commands::open_request_log_dir,
             commands::set_request_recording,
             commands::set_background_destroy,
+            commands::set_quota_float,
+            commands::quota_float_resize,
+            commands::quota_float_close,
+            commands::quota_float_hover,
+            commands::show_main_window,
             commands::set_sync_claude_context,
             commands::get_agent_sync_status,
             commands::clear_request_log,

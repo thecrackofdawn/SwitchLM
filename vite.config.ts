@@ -29,4 +29,14 @@ export default defineConfig(async () => ({
       ignored: ["**/src-tauri/**"],
     },
   },
+
+  // 套餐浮窗是独立入口（spec §2）：产物 dist/quota-float.html 与 dist/index.html 并列。
+  build: {
+    rollupOptions: {
+      input: {
+        main: "index.html",
+        quotaFloat: "quota-float.html",
+      },
+    },
+  },
 }));

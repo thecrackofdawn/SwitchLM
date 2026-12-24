@@ -20,6 +20,12 @@
   --sl-trip: #dc2626; /* tripped / error red */
   --sl-trip-weak: #fdecec;
   --sl-ok: #1f9d63; /* healthy (used sparingly) */
+  /* 套餐浮窗竖线的厂商色（§7）；只用于 CSS，不进 Naive UI 主题覆盖 */
+  --sl-vendor-zhipu: #3b5bdb;
+  --sl-vendor-volcengine: #d97706;
+  --sl-vendor-deepseek: #7c3aed;
+  --sl-vendor-qianwen: #0d9488;
+  --sl-vendor-opencode: #1f9d63;
   /* type */
   --sl-font-sans: "IBM Plex Sans", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
   --sl-font-mono: "IBM Plex Mono", "Cascadia Mono", Consolas, "Courier New", monospace;
@@ -47,6 +53,11 @@
     --sl-trip: #ff6b6b;
     --sl-trip-weak: #2a1414;
     --sl-ok: #3fd17f;
+    --sl-vendor-zhipu: #5b7cfa;
+    --sl-vendor-volcengine: #f0b429;
+    --sl-vendor-deepseek: #a78bfa;
+    --sl-vendor-qianwen: #2dd4bf;
+    --sl-vendor-opencode: #3fd17f;
   }
 }
 

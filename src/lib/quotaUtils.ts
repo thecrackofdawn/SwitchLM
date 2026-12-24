@@ -1,5 +1,5 @@
 import type { Provider, UsageEntry, UsageSnapshot, UsageTier } from "./types";
-import { hasUsageAdapter, isUsageSupportedVendor } from "./selectLabel";
+import { hasUsageAdapter, isUsageSupportedVendor } from "./vendors";
 import { errorMeta } from "./usageError";
 
 // Low-balance warn floor for consumption providers, in the same units as `snapshot.remaining`.
@@ -95,6 +95,18 @@ function statusFor(m: QuotaMath): "ok" | "warn" | "danger" {
     return m.remaining <= 0 ? "danger" : m.remaining < LOW_BALANCE_THRESHOLD ? "warn" : "ok";
   }
   return m.remaining < 10 ? "danger" : m.remaining < 30 ? "warn" : "ok";
+}
+
+/**
+ * 主值剩余量：套餐为主窗口剩余 %（0–100），按量付费为余额（原单位）；算不出返回 null。
+ * 供套餐浮窗的行与贴边竖线复用（与 chips / node 同一份 quotaMathFor，不新写口径）。
+ */
+export function quotaRemaining(
+  snap: UsageSnapshot | null | undefined,
+): { billing: "plan" | "consumption"; remaining: number } | null {
+  if (!snap) return null;
+  const m = quotaMathFor(snap);
+  return m ? { billing: m.billing, remaining: m.remaining } : null;
 }
 
 /** Shared tooltip body — same copy on chip and node. `used` is always set for plan. */

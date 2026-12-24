@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   NAlert,
   NButton,
@@ -15,6 +15,7 @@ import {
   useDialog,
   useMessage,
 } from "naive-ui";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useSystemStore } from "../stores/system";
 import { usePolling } from "../lib/usePolling";
 import { useConfigStore } from "../stores/config";
@@ -177,6 +178,17 @@ async function toggleBackgroundDestroy(on: boolean) {
     msg.error(`设置失败：${String(e)}`);
   }
 }
+async function toggleQuotaFloat(on: boolean) {
+  try {
+    await system.saveQuotaFloat(on);
+    msg.success(on ? "已开启套餐浮窗" : "已关闭套餐浮窗");
+  } catch (e) {
+    msg.error(`设置失败：${String(e)}`);
+  }
+}
+
+// 浮窗上点 ✕ / Alt+F4 / 托盘勾选都会改设置：收到事件重读（§8 一致性）。
+let unlistenQuotaFloat: UnlistenFn | null = null;
 async function toggleSyncClaudeContext(on: boolean) {
   try {
     await system.saveSyncClaudeContext(on);
@@ -338,6 +350,18 @@ onMounted(async () => {
     config.loadAll().catch(() => {}), // 判定模型下拉需要 models/providers；失败不影响设置页其余部分
   ]);
 });
+onMounted(() => {
+  listen("quota-float-changed", () => {
+    system.loadSettings().catch(() => {});
+  })
+    .then((un) => {
+      unlistenQuotaFloat = un;
+    })
+    .catch(() => {});
+});
+onBeforeUnmount(() => {
+  unlistenQuotaFloat?.();
+});
 
 // 最近一轮同步结果轮询：状态由后台异步任务更新，停留设置页时每 60s 拉一次。
 usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
@@ -377,6 +401,18 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
         </NInputNumber>
         <NButton type="primary" @click="saveRefresh">保存</NButton>
         <span class="muted">最小 {{ MIN_USAGE_REFRESH_SECS }}s · 默认 60s · 停留用量/概览页面时自动刷新的频率</span>
+      </NSpace>
+    </NCard>
+
+    <NCard title="套餐浮窗" size="small">
+      <NSpace align="center" :size="12">
+        <NSwitch
+          :value="system.settings?.quota_float_enabled ?? false"
+          @update:value="(v: boolean) => toggleQuotaFloat(v)"
+        />
+        <span class="muted">
+          在桌面显示一个置顶小窗，常驻显示各套餐剩余额度，刷新跟随用量刷新间隔。浮窗开着时界面进程常驻，约多占 150 MB 内存。
+        </span>
       </NSpace>
     </NCard>
 

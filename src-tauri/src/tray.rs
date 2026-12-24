@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
@@ -28,6 +28,8 @@ pub struct TrayMenuSpec {
     pub accounts: Vec<AccountUsageSpec>,
     /// Native tray-icon tooltip text (套餐用量 summary). "SwitchLM" when no usage.
     pub tooltip: String,
+    /// 「套餐浮窗」勾选项状态（与 Settings.quota_float_enabled 一致）。§7。
+    pub quota_float_enabled: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -169,7 +171,7 @@ pub fn tray_menu_spec(
         })
         .collect();
     let tooltip = last_served_tooltip(cfg, usage, last_served);
-    TrayMenuSpec { accounts, tooltip }
+    TrayMenuSpec { accounts, tooltip, quota_float_enabled: cfg.settings.quota_float_enabled }
 }
 
 // ---- Native tray (Tauri v2) ----
@@ -199,6 +201,16 @@ fn build_menu(app: &AppHandle, spec: &TrayMenuSpec) -> tauri::Result<Menu<tauri:
         }
         menu.append(&usage_sub)?;
     }
+
+    // 套餐浮窗开关勾选项（§8）：与设置页、✕ 同一设置。
+    menu.append(&CheckMenuItem::with_id(
+        app,
+        "quota_float",
+        "套餐浮窗",
+        true,
+        spec.quota_float_enabled,
+        None::<&str>,
+    )?)?;
 
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?)?;
@@ -350,9 +362,18 @@ fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
         // request is delivered - same reason the async `quit_app` IPC command works. Returning
         // here lets TrackPopupMenu close; the worker's request_exit is then pumped and the app
         // quits. Do NOT "simplify" back to a direct `app.exit(0)` - it silently no-ops on Windows.
+        "quota_float" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = crate::quota_float::toggle(&app).await {
+                    tracing::warn!("切换套餐浮窗失败：{e}");
+                }
+            });
+        }
         "quit" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
+                crate::quota_float::flush_pending_position(&app, true).await;
                 app.exit(0);
             });
         }
@@ -558,6 +579,16 @@ mod tests {
         cfg.providers.push(mk_provider("custom", "自定义"));
         let spec = tray_menu_spec(&cfg, &HashMap::new(), None);
         assert!(spec.accounts.is_empty());
+    }
+
+    #[test]
+    fn spec_quota_float_flag_follows_settings() {
+        let mut cfg = AppConfig::default();
+        cfg.providers.push(mk_provider("zhipu", "智谱"));
+        let usage = HashMap::new();
+        assert!(!tray_menu_spec(&cfg, &usage, None).quota_float_enabled);
+        cfg.settings.quota_float_enabled = true;
+        assert!(tray_menu_spec(&cfg, &usage, None).quota_float_enabled);
     }
 
     #[test]

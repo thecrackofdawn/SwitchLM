@@ -14,6 +14,7 @@ import type {
   Profile,
   Provider,
   ProviderStats,
+  QuotaFloatMode,
   RouteEffective,
   SafeguardsRulesStatus,
   SecretStatusView,
@@ -202,3 +203,11 @@ export async function checkProviderConflict(
     apiKey: apiKey ?? null,
   });
 }
+
+// ---- quota float（套餐浮窗，spec §2） ----
+export const setQuotaFloat = (enabled: boolean) => invoke<void>("set_quota_float", { enabled });
+export const resizeQuotaFloat = (rows: number) =>
+  invoke<QuotaFloatMode>("quota_float_resize", { rows });
+export const closeQuotaFloat = () => invoke<void>("quota_float_close");
+export const hoverQuotaFloat = (over: boolean) => invoke<void>("quota_float_hover", { over });
+export const showMainWindow = () => invoke<void>("show_main_window");

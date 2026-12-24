@@ -127,6 +127,11 @@ export const useSystemStore = defineStore("system", () => {
     await loadSettings();
   }
 
+  async function saveQuotaFloat(enabled: boolean) {
+    await api.setQuotaFloat(enabled);
+    await loadSettings();
+  }
+
   async function loadAgentSyncStatus() {
     agentSyncStatus.value = await api.getAgentSyncStatus();
   }
@@ -190,6 +195,7 @@ export const useSystemStore = defineStore("system", () => {
     reloadSafeguardsRules,
     openCustomSafeguardsRules,
     saveBackgroundDestroy,
+    saveQuotaFloat,
     loadAgentSyncStatus,
     saveSyncClaudeContext,
     clearRequestLog,

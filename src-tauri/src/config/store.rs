@@ -126,7 +126,7 @@ mod tests {
         let dir = tempdir().unwrap();
         // 往返保真用 builtin 验证:served 会被 load 归一成 builtin(模型判定暂时停用,spec §15)。
         let cfg = AppConfig {
-            settings: Settings { port: 7000, autostart: true, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: false, sync_claude_context: false, auto_mode_safeguards: SafeguardsMode::Off, safeguards_judge: SafeguardsJudge::Builtin, safeguards_judge_model_id: None },
+            settings: Settings { port: 7000, autostart: true, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: false, sync_claude_context: false, auto_mode_safeguards: SafeguardsMode::Off, safeguards_judge: SafeguardsJudge::Builtin, safeguards_judge_model_id: None, quota_float_enabled: false, quota_float_pos: None, quota_float_dock: None },
             ..AppConfig::default()
         };
         save(dir.path(), &cfg).unwrap();

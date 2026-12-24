@@ -1030,9 +1030,45 @@ pub async fn restart_server(state: State<'_, AppState>) -> Result<Option<u16>, S
     }
 }
 
+/// 开关套餐浮窗（设置页/托盘共用）。见 docs/superpowers/specs/2026-12-23-quota-float-window-design.md §8。
+#[tauri::command]
+pub async fn set_quota_float(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    crate::quota_float::set_enabled(&app, enabled).await
+}
+
+/// 浮窗页面按行数上报尺寸（§3 首帧契约）。返回值是当前形态，页面首帧靠它选布局。
+#[tauri::command]
+pub async fn quota_float_resize(
+    app: tauri::AppHandle,
+    rows: u32,
+) -> Result<crate::quota_float::QuotaFloatMode, String> {
+    crate::quota_float::resize(&app, rows)
+}
+
+/// 浮窗上的 ✕：写回开关并销毁窗口（§3）。
+#[tauri::command]
+pub async fn quota_float_close(app: tauri::AppHandle) -> Result<(), String> {
+    crate::quota_float::set_enabled(&app, false).await
+}
+
+/// 浮窗悬停展开/收回（§7）。
+#[tauri::command]
+pub async fn quota_float_hover(app: tauri::AppHandle, over: bool) -> Result<(), String> {
+    crate::quota_float::hover(&app, over);
+    Ok(())
+}
+
+/// 点浮窗某一行：显示并聚焦主窗口（§6）。
+#[tauri::command]
+pub async fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    crate::idle_destroy::summon_main_window(&app).await;
+    Ok(())
+}
+
 /// Quit the whole application (tray "退出").
 #[tauri::command]
 pub async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    crate::quota_float::flush_pending_position(&app, true).await;
     app.exit(0);
     Ok(())
 }
@@ -1114,6 +1150,7 @@ pub struct SettingsView {
     /// 模型判定(served / specified)是否开放;false 时设置页只显示内置规则引擎。
     /// 见 `SAFEGUARDS_MODEL_JUDGE_ENABLED`。
     pub safeguards_model_judge_enabled: bool,
+    pub quota_float_enabled: bool,
 }
 
 #[tauri::command]
@@ -1131,6 +1168,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, St
         safeguards_judge: cfg.settings.safeguards_judge,
         safeguards_judge_model_id: cfg.settings.safeguards_judge_model_id.clone(),
         safeguards_model_judge_enabled: SAFEGUARDS_MODEL_JUDGE_ENABLED,
+        quota_float_enabled: cfg.settings.quota_float_enabled,
     })
 }
 
@@ -1743,7 +1781,7 @@ pub(crate) fn bind_error_message(port: u16, e: &std::io::Error) -> String {
     }
 }
 
-fn persist(app: &tauri::AppHandle, cfg: &AppConfig) -> Result<(), String> {
+pub(crate) fn persist(app: &tauri::AppHandle, cfg: &AppConfig) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     crate::config::store::save(&dir, cfg).map_err(|e| e.to_string())
 }
@@ -2517,6 +2555,7 @@ mod tests {
             safeguards_judge: cfg.settings.safeguards_judge,
             safeguards_judge_model_id: cfg.settings.safeguards_judge_model_id.clone(),
             safeguards_model_judge_enabled: SAFEGUARDS_MODEL_JUDGE_ENABLED,
+            quota_float_enabled: cfg.settings.quota_float_enabled,
         };
         assert!(v.sync_claude_context);
     }

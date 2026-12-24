@@ -188,6 +188,8 @@ export interface SettingsView {
   log_level: string;
   request_recording: boolean;
   background_destroy: boolean;
+  /** 套餐浮窗开关（默认关）。§8。 */
+  quota_float_enabled: boolean;
   sync_claude_context: boolean;
   auto_mode_safeguards: 'off' | 'on';
   safeguards_judge: 'served' | 'builtin' | 'specified';
@@ -270,4 +272,19 @@ export interface QianwenLoginStatus {
   provider_id: string;
   status: "captured" | "closed-empty" | "error";
   message?: string;
+}
+
+/** 浮窗形态载荷：`quota_float_resize` 的返回值与 `quota-float-mode` 事件同型。§7。 */
+export interface QuotaFloatMode {
+  docked: boolean;
+  expanded: boolean;
+  /** 贴边态贴靠的边；非贴边时为 null（§7）。 */
+  edge?: "left" | "right" | null;
+  /** 形态变化那一刻鼠标是否在浮窗矩形内：变成小条时压在上面不算悬停（§7）。 */
+  pointer_inside: boolean;
+}
+
+/** `quota-float-dock-preview` 载荷：拖动中已钉住，页面把贴边小条画在窗口左上角、其余透明。§7。 */
+export interface DockPreview {
+  edge: "left" | "right";
 }

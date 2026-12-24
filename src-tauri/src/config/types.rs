@@ -118,6 +118,37 @@ pub struct Settings {
     /// -> 运行时回退"回答本条请求的模型"。见 2026-12-01 spec §13。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safeguards_judge_model_id: Option<String>,
+    /// 套餐浮窗开关（默认关）。见 docs/superpowers/specs/2026-12-23-quota-float-window-design.md §8。
+    #[serde(default)]
+    pub quota_float_enabled: bool,
+    /// 浮窗普通态左上角（物理像素）。None 不落盘。§5。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_float_pos: Option<WindowPos>,
+    /// 浮窗贴边收缩态（贴靠的边 + 小条顶边物理像素）。None 不落盘。§7。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_float_dock: Option<QuotaFloatDockState>,
+}
+
+/// 浮窗普通态的窗口左上角（物理像素）。§5。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowPos {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// 贴边收缩条贴靠的竖直屏幕边。§7。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DockEdge {
+    Left,
+    Right,
+}
+
+/// 浮窗贴边收缩态：贴靠的边 + 小条顶边（物理像素）。§7。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaFloatDockState {
+    pub edge: DockEdge,
+    pub y: i32,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -133,6 +164,9 @@ impl Default for Settings {
             auto_mode_safeguards: SafeguardsMode::Off,
             safeguards_judge: SafeguardsJudge::Served,
             safeguards_judge_model_id: None,
+            quota_float_enabled: false,
+            quota_float_pos: None,
+            quota_float_dock: None,
         }
     }
 }
@@ -417,7 +451,7 @@ mod tests {
             }],
             usage_order: vec![],
             route_order: vec![],
-            settings: Settings { port: 6950, autostart: false, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: true, sync_claude_context: false, auto_mode_safeguards: SafeguardsMode::Off, safeguards_judge: SafeguardsJudge::Served, safeguards_judge_model_id: None },
+            settings: Settings { port: 6950, autostart: false, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: true, sync_claude_context: false, auto_mode_safeguards: SafeguardsMode::Off, safeguards_judge: SafeguardsJudge::Served, safeguards_judge_model_id: None, quota_float_enabled: false, quota_float_pos: None, quota_float_dock: None },
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
@@ -705,6 +739,41 @@ mod tests {
         let back: Provider = serde_json::from_str(&j).unwrap();
         assert_eq!(back.keeper_schedule, Some(KeeperSchedule { start_minute: 1320, end_minute: 360 }));
         assert!(!serde_json::to_string(&legacy).unwrap().contains("keeper_schedule"));
+    }
+
+    #[test]
+    fn quota_float_settings_default_off_and_omitted_from_json() {
+        let s = Settings::default();
+        assert!(!s.quota_float_enabled);
+        assert_eq!(s.quota_float_pos, None);
+        assert_eq!(s.quota_float_dock, None);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"quota_float_enabled\":false"));
+        assert!(!json.contains("quota_float_pos"));
+        assert!(!json.contains("quota_float_dock"));
+    }
+
+    #[test]
+    fn old_config_without_quota_float_fields_still_reads() {
+        let old = r#"{"port":6950,"autostart":false,"usage_refresh_interval_secs":60,"log_level":"info"}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert!(!s.quota_float_enabled);
+        assert_eq!(s.quota_float_pos, None);
+        assert_eq!(s.quota_float_dock, None);
+    }
+
+    #[test]
+    fn quota_float_pos_and_dock_roundtrip() {
+        let s = Settings {
+            quota_float_enabled: true,
+            quota_float_pos: Some(WindowPos { x: -320, y: 48 }),
+            quota_float_dock: Some(QuotaFloatDockState { edge: DockEdge::Right, y: 300 }),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"edge\":\"right\""));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
     }
 }
 

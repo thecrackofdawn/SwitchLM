@@ -63,26 +63,6 @@ export function providerLabel(p: Provider): string {
   return p.display_name;
 }
 
-// Vendors eligible for a usage chip slot — they may render a real value, a "查询失败", or a
-// "不支持" placeholder. This is a POSITIVE list, intentionally independent of `vendorOptions`:
-// the dropdown also holds the "其他" sentinel (a selectable preset with no quota to query), which
-// is absent here so custom providers get no chip (and no tray usage entry). Distinct from
-// hasUsageAdapter: a supported vendor without an adapter renders "不支持", whereas an adapted
-// vendor renders real data or "查询失败". Keep in sync with `usage_provider_for` in
-// src-tauri/src/usage/mod.rs. Use hasUsageAdapter for the data-availability check; this gates
-// only chip visibility/skipping.
-const USAGE_SUPPORTED_VENDORS = ["zhipu", "deepseek", "volcengine-agent", "volcengine-coding", "qianwen-token", "opencodego"];
-export function isUsageSupportedVendor(vendor?: string | null): boolean {
-  return !!vendor && USAGE_SUPPORTED_VENDORS.includes(vendor);
-}
-
-// Vendors that have a backend usage adapter (can actually query quota). Distinct from
-// isUsageSupportedVendor (USAGE_SUPPORTED_VENDORS): both lists hold the same slugs today, but they
-// are intentionally separate — a future vendor could be usage-*supported* (chip renders "不支持")
-// before it has an *adapter* (real data). A known vendor that lacks an adapter renders "不支持" for
-// a null snapshot, whereas an adapted vendor (all current ones, incl. qianwen-token) renders
-// "查询失败". Keep in sync with `usage_provider_for` in src-tauri/src/usage/mod.rs.
-const USAGE_ADAPTER_VENDORS = ["zhipu", "deepseek", "volcengine-agent", "volcengine-coding", "qianwen-token", "opencodego"];
-export function hasUsageAdapter(vendor?: string | null): boolean {
-  return !!vendor && USAGE_ADAPTER_VENDORS.includes(vendor);
-}
+// 厂商判定已拆到 vendors.ts（浮窗独立入口不能引本文件，免得带上 Naive UI）；
+// 这里保留导出，其它引用不动。
+export { isUsageSupportedVendor, hasUsageAdapter } from "./vendors";
