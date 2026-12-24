@@ -11,6 +11,7 @@ use crate::config::SecretStore;
 use crate::proxy::error_adapter::{is_rate_limit_error, sse_event_is_rate_limit};
 use crate::proxy::forward::{build_upstream_request, response_forward_headers};
 use crate::proxy::health::{LocalNow, TripReason};
+use crate::proxy::mcp_flatten::{self, Normalized};
 use crate::proxy::resolve::resolve_model;
 use crate::proxy::strategies::model_fallback_target;
 use crate::proxy::{AppState, AppStateInner, ProxyError};
@@ -329,6 +330,24 @@ async fn log_hop(
     );
 }
 
+/// 本跳出站请求体的 MCP 块压平结果(spec 2026-12-21 §3.5):`mcp_flatten::normalize` 命中
+/// (厂商实测拒绝 `mcp_tool_use` / `mcp_tool_result` 且请求含此类块)时为 `Some`,调用方改发
+/// 副本;否则 `None`,沿用入站 `req`(忠实转发)。回退链每一跳各自调用——入站 `req` 不被
+/// 改写,回落到智谱等支持厂商的那一跳发出的仍是原始块。
+/// 改写后的请求体在入站请求记录里看不到,所以命中时留一条 info:改了哪个厂商 / 模型、
+/// 换了几块(不记内容)。
+fn mcp_flattened(snap: &ModelSnapshot, req: &serde_json::Value, req_id: &str) -> Option<Normalized> {
+    let flat = mcp_flatten::normalize(&snap.vendor, req)?;
+    tracing::info!(
+        target: "switchlm::proxy",
+        req = %req_id,
+        model = %format!("{}/{}", snap.vendor, snap.upstream_model_id),
+        blocks = flat.blocks,
+        "mcp blocks flattened to text (upstream rejects them)"
+    );
+    Some(flat)
+}
+
 /// Non-stream path: breaker + fallback walk (Task 5).
 async fn dispatch_non_stream(
     state: &AppState,
@@ -415,8 +434,10 @@ async fn dispatch_non_stream(
             }
         };
 
+        let mcp_flat = mcp_flattened(&model_snap, req, req_id);
+        let hop_req = mcp_flat.as_ref().map_or(req, |n| &n.body);
         match attempt_with_retry(
-            state, &model_snap, req, now, req_id, echo_model, &key,
+            state, &model_snap, hop_req, now, req_id, echo_model, &key,
             AttemptKind::NonStream { protocol },
             model_snap.retry_count, model_snap.retry_delay_secs, client,
         ).await {
@@ -542,8 +563,10 @@ async fn dispatch_stream(
             }
         };
 
+        let mcp_flat = mcp_flattened(&snap, req, req_id);
+        let hop_req = mcp_flat.as_ref().map_or(req, |n| &n.body);
         match attempt_with_retry(
-            state, &snap, req, now, req_id, echo_model, &key,
+            state, &snap, hop_req, now, req_id, echo_model, &key,
             AttemptKind::Stream { path },
             snap.retry_count, snap.retry_delay_secs, client,
         ).await {
@@ -1548,6 +1571,7 @@ mod tests {
     use super::quota_restored;
     use super::reconcile_breakers;
     use super::snapshot_model;
+    use super::{mcp_flattened, ModelSnapshot};
     use super::{body_excerpt, fmt_req_id, human_dur, cooling_reason_detail, ratelimit_reason_detail, model_tag};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -3009,6 +3033,44 @@ mod tests {
         let resp = app.oneshot(oai_post()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert!(state.health.is_cooling("m_a", clock.now_secs()));
+    }
+
+    /// MCP 块压平改写的是发往上游的请求体(入站请求记录里看不到),日志必须能看出来,
+    /// 且遵循日志约定(vendor + 上游模型名,不记内部 id)。直接驱动本跳的计算函数(无网络
+    /// 往返),只验证日志内容;接线由 mcp_flatten 的 router 级测试覆盖。
+    #[test]
+    fn mcp_flatten_is_logged_with_vendor_and_upstream_model() {
+        let snap = ModelSnapshot {
+            upstream_model_id: "deepseek-v4.1-flash".into(),
+            openai_base_url: None,
+            anthropic_base_url: Some("https://x".into()),
+            provider_id: "m_oc".into(), // 内部 id:不得进日志
+            vendor: "opencodego".into(),
+            cooldown_seconds: None,
+            retry_count: 0,
+            retry_delay_secs: 5,
+        };
+        let req = serde_json::json!({"messages": [{"role": "assistant", "content": [
+            {"type": "mcp_tool_use", "id": "c1", "name": "webReader", "input": {}},
+            {"type": "mcp_tool_result", "tool_use_id": "c1", "content": "ok"}
+        ]}]});
+
+        // callsite 启用状态是进程级缓存,说明与重试理由同上一个测试。
+        let mut logs = String::new();
+        for _ in 0..3 {
+            let captured = capture_logs(|| {
+                mcp_flattened(&snap, &req, "a1b2");
+            });
+            if !captured.is_empty() {
+                logs = captured;
+                break;
+            }
+        }
+
+        assert!(logs.contains("mcp blocks flattened"), "logs: {logs}");
+        assert!(logs.contains("opencodego/deepseek-v4.1-flash"), "logs: {logs}");
+        assert!(logs.contains("blocks=2"), "logs: {logs}");
+        assert!(!logs.contains("m_oc"), "internal id leaked into logs: {logs}");
     }
 
     /// 解封要留痕,且遵循日志约定(vendor + 上游模型名,不记内部 id):否则事后看到模型突然

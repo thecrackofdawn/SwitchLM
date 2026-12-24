@@ -105,6 +105,55 @@
 
 其他 vendor 永不附加任何头。GET 请求（模型发现/用量）不注入（enforcement 只查 POST【实测】）。
 
+### 3.5 请求体兼容改写：MCP 块压平
+
+§3.1–3.2 只约束请求头；请求体默认同样原样转发（每跳只改 `model` / `stream`、剥 `safeguards`、
+流式 OpenAI 路径注入 `stream_options`）。本节是请求体侧新增的"必须改动"条目，按 §3.1 的
+要求在此论证。
+
+**问题**：Claude Code 会把 MCP 工具调用以 `mcp_tool_use` / `mcp_tool_result` 块回放进
+`messages` 历史（智谱的 Anthropic 端点会产出并接受这两种块）。会话一旦带着这种历史从智谱
+切到、或因额度耗尽回落到不认识这两种块的厂商，每一轮都被整个拒绝，直到 compact 或新开会话。
+
+**证据**【实测 2026-12-24，最小请求体，Anthropic 边】：
+
+| vendor | 带 `mcp_*` 块的历史 | 同体换成 `tool_use` / `tool_result` |
+|---|---|---|
+| `opencodego` | 400。deepseek 系：`content type mcp_tool_use requires a native Anthropic Messages target`（网关翻译层）；claude / qwen / minimax 系过了网关后被各自上游拒。8 个模型全拒 | 200 |
+| `deepseek`（自家 `/anthropic`） | 422 `unknown variant mcp_tool_use` | 200 |
+| `zhipu` | 200（同一段带块历史 129 次请求全 200） | — |
+
+**规则**：仅当本跳 vendor 在 `proxy/mcp_flatten.rs` 的 `vendor_rejects_mcp_blocks` 名单内
+（`opencodego`、`deepseek`），且请求体 `messages[*].content[*]` 确实含这两种块时，在**副本**上
+把每个块原位替换成一个 `text` 块（字段缺失则省略对应片段）：
+
+- `mcp_tool_use` → `[MCP tool call] server=<server_name> name=<name> id=<id>` + 换行 + `input=<参数 JSON>`
+- `mcp_tool_result` → `[MCP tool result] id=<tool_use_id>[ is_error=true]` + 换行 + 返回内容
+  （content 是块数组时 text 块取文本、其余块整块序列化成一行，逐行拼接）
+
+其余块、顺序、消息角色、顶层字段一律不动。
+
+**为什么是 text 而不是 `tool_use` / `tool_result`**：CC 回放的真实形状里 `mcp_tool_result` 与
+`mcp_tool_use` 同处一条 assistant 消息、与 thinking 块交错，且工具通常已不在 `tools` 声明里。
+改成结构化工具块需要重排消息，并会触发工具配对 / thinking 签名校验；text 在任何位置都合法。
+代价是模型看到的是纯文本而非结构化调用——对已执行完的历史只是上下文。
+
+**与忠实转发的关系**：
+
+- 入站 `req` 只读、永不被改写。回退链每一跳按该跳 vendor 各自决定；回落到智谱等支持厂商时
+  发出的仍是原始块，提示词缓存前缀不受影响。
+- 未命中（vendor 不在名单、或请求不含 MCP 块）时不产生副本，请求体与改前一致。
+- 该跳的全部出站路径（Anthropic 透传的流式 / 非流式、Anthropic→OpenAI 翻译的流式 / 非流式）
+  共用同一份归一化后的请求体；翻译路径由此从"静默丢弃 MCP 块"变为"以文本保留"。
+- 只看 `messages[*].content[*]` 这一层，不深入 `tool_result.content` 等嵌套数组（CC 回放形状
+  里不出现）。
+- 入站请求记录（request_log）仍是原始请求；命中时记一条 info `mcp blocks flattened to text`
+  （req id、vendor / 上游模型名、块数，不记内容）。
+
+**名单准入**：新增 vendor 前必须先用最小请求体实测其 Anthropic 端点确实拒绝（流程见
+`dev-reference/adding-a-provider.md` 条件改动项 F）。对支持这两种块的厂商登记，等于无故改动
+一个能正常工作的请求。
+
 ## 4. opencodego 接入设计
 
 ### 4.1 vendor 注册与默认值

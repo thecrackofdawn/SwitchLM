@@ -28,9 +28,10 @@
 | AKSK 用量凭据表单 | `Provider.vue` (`needsUsageCreds`) + `commands.rs` | ❌ 仅 Bearer 则跳过 |
 | 特殊模型发现 | `commands.rs` (`volcengine_plan_action` + discover 路径) | ❌ 走通用 `/models` 则跳过 |
 | 限流错误码识别 | `src-tauri/src/proxy/error_adapter.rs` | ❌ 429+关键字兜底够用则跳过 |
+| Anthropic MCP 块兼容 | `src-tauri/src/proxy/mcp_flatten.rs` (`vendor_rejects_mcp_blocks`) | ❌ 端点接受 `mcp_tool_use`/`mcp_tool_result` 则跳过 |
 | 遗留配置迁移 | `src-tauri/src/config/store.rs` (`normalize_legacy_vendors`) | ❌ 全新服务商无需 |
 
-**关键结论**：DeepSeek 这类纯 Bearer-key、无用量 API、走标准 `/models` 发现的服务商，**后端逻辑零改动**——所有按 vendor 路由的代码对未知 vendor 都有合理默认（用量→None、发现→通用 `/models`、冲突→按 api_key、限流→429+关键字）。只需前端注册 + catalog 数据。
+**关键结论**：DeepSeek 这类纯 Bearer-key、无用量 API、走标准 `/models` 发现的服务商，**后端逻辑零改动**——所有按 vendor 路由的代码对未知 vendor 都有合理默认（用量→None、发现→通用 `/models`、冲突→按 api_key、限流→429+关键字）。只需前端注册 + catalog 数据。唯一的例外是条件改动项 F：其 Anthropic 端点若拒绝 `mcp_*` 块，需要在 `mcp_flatten.rs` 登记（DeepSeek 实测需要）。
 
 ## 必改项（简单 Bearer-key 服务商）
 
@@ -152,6 +153,18 @@ assert_eq!(cat.context_size("deepseek", "deepseek-v4-pro"), Some(1000000));
 ### E. 遗留配置迁移（`store.rs::normalize_legacy_vendors`）
 
 仅当存在「用 vendor slug 当 provider id 的旧配置」需要迁移时相关。全新服务商无历史配置，跳过。
+
+### F. Anthropic MCP 块兼容（`proxy/mcp_flatten.rs::vendor_rejects_mcp_blocks`）
+
+Claude Code 会把 MCP 工具调用以 `mcp_tool_use` / `mcp_tool_result` 块回放进 `messages` 历史。智谱的 Anthropic 端点产出并接受这两种块；不认识的端点会把**整个请求**拒掉——带过 MCP 调用的会话一切到这家厂商就每轮报错，直到 compact 或新开会话。
+
+登记 slug 后，`dispatch` 的每一跳会在副本上把这些块原位压平成 text 再发出；入站请求不改，回落到智谱等支持厂商时仍是原始块。设计见 [`2026-12-21-opencodego-support-design.md`](../docs/superpowers/specs/2026-12-21-opencodego-support-design.md) §3.5。
+
+**登记前必须先实测**（2026-12-24 对 `opencodego`、`deepseek` 做过，结论见该 spec 的证据表）：
+
+1. 向该厂商 Anthropic 端点发一个最小请求，历史里带一对 `mcp_tool_use` + `mcp_tool_result`，看是否被拒；
+2. 同一请求体把块类型换成 `tool_use` / `tool_result`，看是否 200；
+3. 两步都符合（拒 / 200）才登记。对支持这两种块的厂商登记，等于无故改动一个能正常工作的请求。
 
 ## 配置模型 fallback（可选 · 运行时配置，非代码改动）
 
