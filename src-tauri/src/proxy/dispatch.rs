@@ -1261,9 +1261,15 @@ async fn next_fallback_id(state: &AppState, model_id: &str, now: &LocalNow) -> O
 }
 
 /// Quota utilization at/above which a window counts as exhausted (-> defer recovery to the
-/// package reset time). Below this a 429 is treated as a transient throttle and the model
-/// retries on the short `cooldown_seconds`.
+/// package reset time). Below this a 429 is a transient throttle (see `compute_recover_at` for
+/// how long it cools).
 const EXHAUSTED_PCT: f64 = 100.0;
+
+/// Cooldown for a 429 whose provider quota is *positively* available — a transient throttle, not
+/// exhaustion, so the model should come back quickly; `cooldown_seconds` (kept for a quota that
+/// can't be determined) would sideline it far longer than needed. A product decision (30s,
+/// 2026-12-22), not calibrated against measured throttle durations: treat it as tunable.
+const TRANSIENT_COOLDOWN_SECS: i64 = 30;
 
 /// Result of `compute_recover_at`: when to retry, and whether the trip was caused by actual quota
 /// exhaustion (→ wait for the package reset) or a transient throttle (→ short cooldown). Both
@@ -1276,14 +1282,28 @@ struct Recover {
 }
 
 /// `recover_at` for a tripped model + *why*. Queries the provider's quota **in real time**
-/// (bypassing the usage cache so the exhaustion check is accurate at trip time): if the quota is
-/// actually exhausted (any window at 100%), defer to the package reset time (Exhausted);
-/// otherwise this is a transient throttle (quota still available) and the model retries on
-/// `cooldown_seconds` (default 300s) (Transient). `recover_at` is always `Some`.
+/// (bypassing the usage cache so the exhaustion check is accurate at trip time):
+/// - a window at 100% with a reset time → defer to the package reset time (Exhausted);
+/// - the quota is *positively* available → a transient throttle; short cooldown
+///   (`TRANSIENT_COOLDOWN_SECS`, anchored at the first rate-limit instant);
+/// - otherwise (exhausted but no reset time, or the quota can't be determined: no adapter /
+///   query failed / nothing readable) → the model's `cooldown_seconds` (default 300s).
+///
+/// `recover_at` is always `Some`; every case but the first is `Transient`.
 async fn compute_recover_at(state: &AppState, snap: &ModelSnapshot, now: i64) -> Recover {
     if let Some(usage) = usage_snapshot_realtime(state, snap, now).await {
         if let Some(reset) = exhausted_reset_at(&usage) {
             return Recover { recover_at: Some(reset), reason: TripReason::Exhausted };
+        }
+        // 额度明确没用完 -> 瞬时限流,短冷却(spec §4.2)。
+        if quota_restored(&usage) {
+            // 锚定首次限流时刻(实时用量查询返回之后),而不是派发起点 `now`:短冷却只有 30s,
+            // 派发到首次限流之间的首包等待 + 用量查询耗时会把它吃掉,极端情况下一熔断就已到期。
+            let first_rate_limit = now.max(state.clock.now_secs());
+            return Recover {
+                recover_at: Some(first_rate_limit + TRANSIENT_COOLDOWN_SECS),
+                reason: TripReason::Transient,
+            };
         }
     }
     let cooldown = snap.cooldown_seconds.unwrap_or(DEFAULT_COOLDOWN_SECS) as i64;
@@ -1312,10 +1332,11 @@ enum AttemptWithRetry {
 /// immediately (today's behavior). On recovery the response is served and the breaker is NOT
 /// tripped. `tokio::time::sleep` auto-advances under paused test time (no wall-clock delay).
 ///
-/// `recover_at` note (spec §8): `now` is captured once per request (frozen at dispatch start),
-/// so the transient `recover_at` from `compute_recover_at` is anchored to the first rate-limit
-/// instant T0, not the post-sleep trip instant — the effective breaker cooldown from trip is
-/// ≈ `cooldown_seconds − (retry_count × retry_delay_secs)`.
+/// `recover_at` note (spec §8): the `cooldown_seconds` branch of `compute_recover_at` uses `now`,
+/// captured once per request (frozen at dispatch start), so its transient `recover_at` is anchored
+/// to the first rate-limit instant T0, not the post-sleep trip instant — the effective breaker
+/// cooldown from trip is ≈ `cooldown_seconds − (retry_count × retry_delay_secs)`. The short
+/// cooldown branch reads the clock itself (30s leaves no room for that approximation).
 async fn attempt_with_retry(
     state: &AppState,
     snap: &ModelSnapshot,
@@ -1403,6 +1424,9 @@ async fn usage_snapshot_realtime(state: &AppState, snap: &ModelSnapshot, now: i6
 /// 口径对称——任一窗口 ≥ `EXHAUSTED_PCT` 即视为仍未恢复。要求正面证据:一个窗口的百分比
 /// 都读不出来(或快照根本没有额度数据)时返回 `false`,断路器维持按时间恢复——"不知道"不等于
 /// "已恢复",否则适配器的 raw 兜底快照会把熔断器冲掉。
+///
+/// 熔断时复用同一判定区分"额度明确没用完"(→ 短冷却)与"查不到额度"(→ `cooldown_seconds`),
+/// 见 `compute_recover_at`:两处口径必须一致。
 fn quota_restored(usage: &UsageSnapshot) -> bool {
     if !usage.tiers.is_empty() {
         let mut readable = false;
@@ -1568,6 +1592,7 @@ mod tests {
     use crate::proxy::{AppState, AppStateInner, Clock};
     use crate::usage::{UsageSnapshot, UsageTier};
     use super::exhausted_reset_at;
+    use super::compute_recover_at;
     use super::quota_restored;
     use super::reconcile_breakers;
     use super::snapshot_model;
@@ -2822,8 +2847,10 @@ mod tests {
         assert_eq!(state.health.get("m_a").trip_reason, TripReason::Exhausted);
     }
 
+    /// 额度明确没用完的 429 是瞬时限流,不是额度耗尽:短冷却 30s,而不是模型的
+    /// `cooldown_seconds`。熔断的依据是"此刻这个模型不可用",冷却时长按"多久后值得再试"定。
     #[tokio::test]
-    async fn rate_limit_with_available_quota_uses_cooldown() {
+    async fn rate_limit_with_available_quota_uses_short_cooldown() {
         let mock_a = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -2841,9 +2868,135 @@ mod tests {
         let app = build_router(state.clone());
         let resp = app.oneshot(oai_post()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-        // Available quota -> transient throttle -> recover_at = now + cooldown (1300).
-        assert_eq!(state.health.get("m_a").recover_at, Some(1300));
         assert_eq!(state.health.get("m_a").trip_reason, TripReason::Transient);
+        // Available quota -> transient throttle -> recover_at = now + 30s (1030), NOT now + cooldown (1300).
+        assert_eq!(state.health.get("m_a").recover_at, Some(1030));
+        assert!(state.health.is_cooling("m_a", 1029));
+        assert!(!state.health.is_cooling("m_a", 1030));
+    }
+
+    /// 查不到额度(用量接口失败)不等于"额度没用完":额度可能真用完了,仍按模型的
+    /// `cooldown_seconds`——否则每个请求都会去撞一个已耗尽的模型。
+    #[tokio::test]
+    async fn rate_limit_with_unknown_quota_keeps_cooldown_seconds() {
+        let mock_a = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":{"code":1302}})))
+            .mount(&mock_a).await;
+        // 用量接口 5xx + 非 JSON 体:熔断时读不到额度。
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("internal error"))
+            .mount(&mock_a).await;
+
+        let state = chain_state(Arc::new(FakeClock::new(1000)), &mock_a.uri(), None, None, None).await;
+        {
+            let mut cfg = state.config.write().await;
+            cfg.models.iter_mut().find(|m| m.id == "m_a").unwrap().cooldown_seconds = Some(120);
+        }
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(state.health.get("m_a").trip_reason, TripReason::Transient);
+        assert_eq!(state.health.get("m_a").recover_at, Some(1120)); // now(1000) + cooldown_seconds(120)
+    }
+
+    /// 窗口已用 100% 但上游没给重置时间:额度确实用完了(只是不知道何时恢复),不是
+    /// "额度没用完"——不能落进短冷却。
+    #[tokio::test]
+    async fn rate_limit_with_exhausted_window_without_reset_keeps_cooldown_seconds() {
+        let mock_a = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":{"code":1302}})))
+            .mount(&mock_a).await;
+        // 5h 窗口 100%,无 nextResetTime -> exhausted_reset_at = None(无重置时间可等)。
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":100}]}
+            })))
+            .mount(&mock_a).await;
+
+        let state = chain_state(Arc::new(FakeClock::new(1000)), &mock_a.uri(), None, None, None).await;
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(state.health.get("m_a").trip_reason, TripReason::Transient);
+        assert_eq!(state.health.get("m_a").recover_at, Some(1300)); // now(1000) + cooldown_seconds(300)
+    }
+
+    /// 请求级行为:短冷却期内不探测(直接走 fallback),到点后重新探测——上游限流若已
+    /// 恢复,模型 30s 内就回来;若仍在限流,则按 30s 的节奏探测,而不是每个请求都去撞。
+    #[tokio::test]
+    async fn short_cooldown_skips_then_reprobes_after_30s() {
+        let mock_a = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":{"code":1302}})))
+            .mount(&mock_a).await;
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":85,"nextResetTime":"2023-11-14T22:13:20Z"}]}
+            })))
+            .mount(&mock_a).await;
+        let mock_b = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"x","choices":[{"message":{"role":"assistant","content":"from-b"}}]}),
+            ))
+            .mount(&mock_b).await;
+
+        let clock = Arc::new(FakeClock::new(1000));
+        let state = chain_state(clock.clone(), &mock_a.uri(), Some(&mock_b.uri()), None, None).await;
+
+        // t=1000:A 429 -> 熔断(recover_at=1030),B 兜底。
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_str(resp).await.contains("from-b"));
+        assert_eq!(chat_hits(&mock_a).await, 1);
+
+        // t=1020:冷却中 -> 不探测 A。
+        clock.advance(20);
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert!(body_str(resp).await.contains("from-b"));
+        assert_eq!(chat_hits(&mock_a).await, 1);
+
+        // t=1030:到点 -> 重新探测 A;仍 429 -> 再冷却 30s。
+        clock.advance(10);
+        let app = build_router(state.clone());
+        let resp = app.oneshot(oai_post()).await.unwrap();
+        assert!(body_str(resp).await.contains("from-b"));
+        assert_eq!(chat_hits(&mock_a).await, 2);
+        assert_eq!(state.health.get("m_a").recover_at, Some(1060));
+    }
+
+    /// 短冷却只有 30s:recover_at 锚定**首次限流时刻**而不是派发起点。派发起点到首次限流
+    /// 之间有首包等待和实时用量查询,锚定起点会让冷却窗口被这段耗时吃掉,极端情况下一
+    /// 熔断就已到期(等于不冷却)。
+    #[tokio::test]
+    async fn short_cooldown_is_anchored_at_rate_limit_instant() {
+        let mock_a = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":85,"nextResetTime":"2023-11-14T22:13:20Z"}]}
+            })))
+            .mount(&mock_a).await;
+
+        let clock = Arc::new(FakeClock::new(1000));
+        let state = chain_state(clock.clone(), &mock_a.uri(), None, None, None).await;
+        // 派发起点 now=1000;到首次限流、算 recover_at 时墙钟已是 1025。
+        clock.advance(25);
+        let snap = snapshot_model(&state, "m_a").await.unwrap();
+        let rec = compute_recover_at(&state, &snap, 1000).await;
+        assert_eq!(rec.reason, TripReason::Transient);
+        assert_eq!(rec.recover_at, Some(1055)); // 1025 + 30, not 1000 + 30
     }
 
     /// 远端额度提前恢复的回归(spec §4.5):熔断时额度 100% → Exhausted(等待窗口重置),之后
@@ -2974,10 +3127,12 @@ mod tests {
         let resp = app.oneshot(oai_post()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(state.health.get("m_a").trip_reason, TripReason::Transient);
-        assert_eq!(state.health.get("m_a").recover_at, Some(1300)); // now + cooldown(300)
+        assert_eq!(state.health.get("m_a").recover_at, Some(1030)); // now + short cooldown(30)
 
-        // 冷却期内(t=1061 < 1300)来了一份"额度可用"的新鲜快照。
-        clock.advance(61);
+        // 冷却期内(t=1010 < 1030)来了一份"额度可用"的新鲜快照。熔断时的实时查询已写进
+        // 用量缓存(60s 内命中),先失效它,query_usage 才会真的重新拉取并对账。
+        clock.advance(10);
+        state.usage_cache.invalidate("zhipu");
         crate::commands::query_usage(&state, "zhipu").await.unwrap();
 
         // Transient 不受对账影响:仍按时间冷却,不发探测请求。

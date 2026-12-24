@@ -192,12 +192,18 @@ ModelHealth {
 
 ### 4.2 熔断触发与 recover_at 计算
 
-模型在流前返回 429/资源耗尽 → 置 `cooling_down=true` → 计算 `recover_at`:
+模型在流前返回 429/资源耗尽 → 置 `cooling_down=true` → 实时查一次用量(绕过缓存)→ 按结果计算 `recover_at`:
 
 ```
-若 用量适配器能返回 套餐重置时间 → recover_at = 重置时间   (官方口径,最准)
-否则                              → recover_at = now + cooldown_duration
+有窗口已用 ≥100% 且带重置时间   → recover_at = 该窗口重置时间          (官方口径,最准;Exhausted)
+额度明确没用完                  → recover_at = 首次限流时刻 + 30s      (Transient,短冷却)
+否则                            → recover_at = now + cooldown_seconds  (默认 300s;Transient)
 ```
+
+- **"额度明确没用完"要求正面证据**,与 §4.5 的 `quota_restored` 是同一个判定:每个窗口都读得出已用百分比且都 < 100%(按余额计费的:余额 > 0)。
+- **"否则"覆盖两种情况**:额度已用完但上游没给重置时间;查不到额度(无用量适配器 / 查询失败 / 读不出百分比)。后者额度可能真用完了,不能当短冷却。
+- **短冷却(30s,2026-12-22 定)的依据**:429 不一定是额度用完——OpenCode Go 在其上游厂商被限流时同样回 429(`provider_rate_limit_exceeded`),与订阅者额度无关。这种情况下模型随时可能恢复,按 `cooldown_seconds` 冷却会让可用的模型被旁路过久。30s 是产品取值,未按实测的限流持续时长校准。
+- **口径**:30s 自**首次限流时刻**起算(实时用量查询返回后取时钟),不是自熔断那一刻。默认的原地重试(2 次 × 5s)算在这 30s 之内,所以重试耗尽、熔断之后实际跳过约 20s。
 
 ### 4.3 路由结合熔断
 
@@ -365,6 +371,8 @@ enum UsageError {
 模型流前 429 → 熔断时调该 provider 的 `usage_provider.query()`:
 - 返回了 `reset_at` → `recover_at = reset_at`。
 - 没返回 / 查询失败 → `recover_at = now + cooldown_duration`。
+
+(额度可用时的短冷却是第三种结果,完整判定见 §4.2。)
 
 熔断之后额度若在远端提前恢复,由用量快照对账提前解封(§4.5)——`recover_at` 只是兜底的上限,不再是唯一出路。
 
