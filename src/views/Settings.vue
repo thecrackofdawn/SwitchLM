@@ -24,6 +24,7 @@ import {
   LOG_LEVEL_OPTIONS,
   MAX_USAGE_REFRESH_SECS,
   MIN_USAGE_REFRESH_SECS,
+  type PlanUsageDisplay,
 } from "../lib/types";
 
 const msg = useMessage();
@@ -182,6 +183,16 @@ async function toggleQuotaFloat(on: boolean) {
   try {
     await system.saveQuotaFloat(on);
     msg.success(on ? "已开启套餐浮窗" : "已关闭套餐浮窗");
+  } catch (e) {
+    msg.error(`设置失败：${String(e)}`);
+  }
+}
+
+/** 切换套餐用量展示口径（已用/剩余），radio 即时保存；用量页/概览/浮窗/托盘统一跟随。 */
+async function changeUsageDisplay(v: string) {
+  try {
+    await system.savePlanUsageDisplay(v as PlanUsageDisplay);
+    msg.success(v === "used" ? "已切换为按已用显示" : "已切换为按剩余显示");
   } catch (e) {
     msg.error(`设置失败：${String(e)}`);
   }
@@ -404,6 +415,19 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
       </NSpace>
     </NCard>
 
+    <NCard title="套餐用量显示口径" size="small">
+      <NSpace align="center" :size="12">
+        <NRadioGroup
+          :value="system.settings?.plan_usage_display ?? 'used'"
+          @update:value="(v: string) => changeUsageDisplay(v)"
+        >
+          <NRadioButton value="used">已用</NRadioButton>
+          <NRadioButton value="remaining">剩余</NRadioButton>
+        </NRadioGroup>
+        <span class="muted">用量页 / 概览 / 浮窗 / 托盘统一跟随 · 默认按已用显示</span>
+      </NSpace>
+    </NCard>
+
     <NCard title="套餐浮窗" size="small">
       <NSpace align="center" :size="12">
         <NSwitch
@@ -411,7 +435,7 @@ usePolling(() => system.loadAgentSyncStatus(), () => 60_000);
           @update:value="(v: boolean) => toggleQuotaFloat(v)"
         />
         <span class="muted">
-          在桌面显示一个置顶小窗，常驻显示各套餐剩余额度，刷新跟随用量刷新间隔。浮窗开着时界面进程常驻，约多占 150 MB 内存。
+          在桌面显示一个置顶小窗，常驻显示各套餐额度（口径跟随「套餐用量显示口径」），刷新跟随用量刷新间隔。浮窗开着时界面进程常驻，约多占 150 MB 内存。
         </span>
       </NSpace>
     </NCard>

@@ -9,12 +9,15 @@ export const LOW_BALANCE_THRESHOLD = 10.0;
 
 export type ChipStatus = "ok" | "warn" | "danger" | "neutral";
 
+/** 套餐用量的展示口径：已用（默认）/ 剩余。所有展示面统一跟随；后端字段 settings.plan_usage_display。 */
+export type PlanUsageDisplay = "used" | "remaining";
+
 export interface QuotaChip {
   /** provider_id — stable Vue v-for key. */
   key: string;
   /** provider.display_name (concise; vendor is NOT appended). */
   label: string;
-  /** Chip body: "剩 8%" | "CNY 48.77" | "无数据" | "查询失败" | "不支持". */
+  /** Chip body: "已用 80%" | "剩 8%" | "CNY 48.77" | "无数据" | "查询失败" | "不支持". */
   text: string;
   /** Hover detail. */
   tooltip?: string;
@@ -99,7 +102,7 @@ function statusFor(m: QuotaMath): "ok" | "warn" | "danger" {
 
 /**
  * 主值剩余量：套餐为主窗口剩余 %（0–100），按量付费为余额（原单位）；算不出返回 null。
- * 供套餐浮窗的行与贴边竖线复用（与 chips / node 同一份 quotaMathFor，不新写口径）。
+ * 仅供贴边竖线的填充复用（竖条不随口径翻转，恒编码剩余比例）；数值列请用 quotaValueText。
  */
 export function quotaRemaining(
   snap: UsageSnapshot | null | undefined,
@@ -109,26 +112,31 @@ export function quotaRemaining(
   return m ? { billing: m.billing, remaining: m.remaining } : null;
 }
 
-/** Shared tooltip body — same copy on chip and node. `used` is always set for plan. */
-function tooltipFor(m: QuotaMath): string {
+/** Shared tooltip body — same copy on chip and node. 单方向输出：只写当前口径那一项。 */
+function tooltipFor(m: QuotaMath, display: PlanUsageDisplay): string {
   if (m.billing === "consumption") return "按量付费余额（耗尽停机）";
-  let tip = `${windowLabel(m.window)}：可用 ${round1(m.remaining)}%（已用 ${round1(m.used!)}%）`;
+  const value =
+    display === "used" ? `已用 ${round1(m.used!)}%` : `剩 ${round1(m.remaining)}%`;
+  let tip = `${windowLabel(m.window)}：${value}`;
   if (m.resetAt != null) tip += `，重置于 ${fmtReset(m.resetAt)}`;
   return tip;
 }
 
-/** Chip text: plan keeps the explicit "剩" prefix. */
-function textForChip(m: QuotaMath): string {
+/** Chip text: plan carries the explicit direction prefix ("已用"/"剩"). */
+function textForChip(m: QuotaMath, display: PlanUsageDisplay): string {
   return m.billing === "consumption"
     ? `${m.unit} ${m.remaining.toFixed(2)}`
-    : `剩 ${round1(m.remaining)}%`;
+    : display === "used"
+      ? `已用 ${round1(m.used!)}%`
+      : `剩 ${round1(m.remaining)}%`;
 }
 
 /**
  * Build the Dashboard's per-provider quota chips. Pure & order-stable.
  *
- * - plan providers → primary window (5h → 周 → 月) remaining % (status by remaining thresholds)
- * - consumption providers → balance (red at ≤0 / below LOW_BALANCE_THRESHOLD, else green)
+ * - plan providers → primary window (5h → 周 → 月) value per `display` 口径
+ *   （status 阈值恒按剩余算，与口径无关）
+ * - consumption providers → balance（无口径之分）(red at ≤0 / below LOW_BALANCE_THRESHOLD, else green)
  * - unsupported vendor → skipped; query failure → 查询失败; parseable but missing data → 无数据; known vendor without a usage adapter → 不支持
  *
  * Sort: by the shared usage_order (unlisted sink to end); chip color still reflects urgency.
@@ -137,6 +145,7 @@ export function deriveQuotaChips(
   usage: UsageEntry[],
   providers: Provider[],
   order: string[],
+  display: PlanUsageDisplay,
 ): QuotaChip[] {
   const chips: QuotaChip[] = [];
   for (const entry of usage) {
@@ -181,8 +190,8 @@ export function deriveQuotaChips(
     chips.push({
       key: entry.provider_id,
       label,
-      text: textForChip(m),
-      tooltip: tooltipFor(m),
+      text: textForChip(m, display),
+      tooltip: tooltipFor(m, display),
       status: statusFor(m),
     });
   }
@@ -215,11 +224,13 @@ export interface NodeQuota {
   tooltip?: string;
 }
 
-/** Node text: plan is the bare remaining number (no "剩"). */
-function textForNode(m: QuotaMath): string {
+/** Node text: bare number, flips meaning with the 口径 (used % / remaining %). */
+function textForNode(m: QuotaMath, display: PlanUsageDisplay): string {
   return m.billing === "consumption"
     ? `${m.unit} ${m.remaining.toFixed(2)}`
-    : `${round1(m.remaining)}%`;
+    : display === "used"
+      ? `${round1(m.used!)}%`
+      : `${round1(m.remaining)}%`;
 }
 
 /**
@@ -227,11 +238,29 @@ function textForNode(m: QuotaMath): string {
  * (unsupported vendor / query failed / tier or balance missing) → render no badge.
  * Pure; consumes the same core as deriveQuotaChips, so chip and node cannot drift.
  */
-export function deriveNodeQuota(entry: UsageEntry, provider: Provider): NodeQuota | null {
+export function deriveNodeQuota(
+  entry: UsageEntry,
+  provider: Provider,
+  display: PlanUsageDisplay,
+): NodeQuota | null {
   if (!isUsageSupportedVendor(provider.vendor)) return null;
   const snap = entry.snapshot;
   if (!snap) return null;
   const m = quotaMathFor(snap);
   if (!m) return null;
-  return { text: textForNode(m), status: statusFor(m), tooltip: tooltipFor(m) };
+  return { text: textForNode(m, display), status: statusFor(m), tooltip: tooltipFor(m, display) };
+}
+
+/**
+ * 浮窗数值列的裸数值（不带「已用/剩」前缀）：套餐随口径取已用或剩余 %，按量付费为余额金额。
+ * 算不出返回 null（调用方自行回退占位文案）。与 chips/node 共用同一份 quotaMathFor，不会漂移。
+ */
+export function quotaValueText(snap: UsageSnapshot, display: PlanUsageDisplay): string | null {
+  const m = quotaMathFor(snap);
+  if (!m) return null;
+  return m.billing === "consumption"
+    ? `${m.unit} ${m.remaining.toFixed(2)}`
+    : display === "used"
+      ? `${round1(m.used!)}%`
+      : `${round1(m.remaining)}%`;
 }

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import * as api from "../lib/commands";
-import type { DockPreview, Provider, QuotaFloatMode, SettingsView, UsageEntry } from "../lib/types";
+import type { DockPreview, PlanUsageDisplay, Provider, QuotaFloatMode, SettingsView, UsageEntry } from "../lib/types";
 import { DEFAULT_USAGE_REFRESH_SECS, MAX_USAGE_REFRESH_SECS, MIN_USAGE_REFRESH_SECS } from "../lib/types";
 import { floatRows, stripBars } from "./rows";
 
@@ -11,12 +11,16 @@ const data = ref<{ usage: UsageEntry[]; providers: Provider[]; order: string[] }
   providers: [],
   order: [],
 });
-const rowsData = computed(() => floatRows(data.value.usage, data.value.providers, data.value.order));
+/** 套餐用量展示口径（默认已用）。每轮轮询随 settings 刷新：设置页改动最多一个周期后生效。 */
+const display = ref<PlanUsageDisplay>("used");
+const rowsData = computed(() => floatRows(data.value.usage, data.value.providers, data.value.order, display.value));
 const bars = computed(() => {
-  const b = stripBars(data.value.usage, data.value.providers, data.value.order);
+  const b = stripBars(data.value.usage, data.value.providers, data.value.order, display.value);
   // 没有任何可显示的套餐时画 1 根灰色空框（§7）
   return b.length > 0 ? b : [{ key: "__empty__", fill: null, vendor: null, tooltip: "" }];
 });
+/** 面板标题随口径切换：已用 → 「套餐用量」；剩余 → 「套餐余量」。 */
+const panelTitle = computed(() => (display.value === "used" ? "套餐用量" : "套餐余量"));
 const mode = ref<QuotaFloatMode>({ docked: false, expanded: false, edge: null, pointer_inside: false });
 /** 首次 resize 返回前不渲染（窗口此时不可见，避免贴边启动时闪一下完整布局）。 */
 const ready = ref(false);
@@ -30,6 +34,7 @@ const rootClass = computed(() => (isPreview.value ? "is-preview" : stripMode.val
 let pollTimer: number | null = null;
 let unlistenMode: UnlistenFn | null = null;
 let unlistenPreview: UnlistenFn | null = null;
+let unlistenDisplay: UnlistenFn | null = null;
 let enterTimer: number | null = null;
 let leaveTimer: number | null = null;
 let modeSeq = 0;
@@ -61,6 +66,13 @@ async function refresh() {
     data.value = { usage, providers, order };
   } catch {
     // 某一轮失败静默，下一轮重试（§4）
+  }
+  try {
+    // 口径跟随设置（改动最多一个轮询周期生效）；间隔仍在挂载时定死（现状行为）。
+    const s: SettingsView = await api.getSettings();
+    display.value = s.plan_usage_display ?? "used";
+  } catch {
+    // 保住上一轮口径
   }
   try {
     // 首帧契约（§3）：拖完数据就报行数，后端据此定尺寸并显示窗口；返回值带当前形态（§7）。
@@ -141,6 +153,14 @@ onMounted(async () => {
       unlistenMode = un;
     })
     .catch(() => {});
+  // 口径设置变更即时跟随（set_plan_usage_display 落盘后广播）；轮询拉 settings 是兜底。
+  listen<PlanUsageDisplay>("plan-usage-display-changed", (e) => {
+    display.value = e.payload ?? "used";
+  })
+    .then((un) => {
+      unlistenDisplay = un;
+    })
+    .catch(() => {});
   await refresh();
   pollTimer = window.setInterval(() => {
     refresh().catch(() => {});
@@ -153,6 +173,7 @@ onBeforeUnmount(() => {
   if (leaveTimer != null) clearTimeout(leaveTimer);
   unlistenMode?.();
   unlistenPreview?.();
+  unlistenDisplay?.();
 });
 </script>
 
@@ -173,7 +194,7 @@ onBeforeUnmount(() => {
     </div>
     <div v-else class="panel">
       <div class="titlebar" data-tauri-drag-region>
-        <span data-tauri-drag-region>套餐余量</span>
+        <span data-tauri-drag-region>{{ panelTitle }}</span>
         <button class="close" title="关闭" @click="onClose">✕</button>
       </div>
       <div class="rows">

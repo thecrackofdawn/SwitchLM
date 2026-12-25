@@ -10,6 +10,7 @@ import { usePolling } from "../lib/usePolling";
 import { vendorLabel } from "../lib/selectLabel";
 import { getProviderUsageUrl } from "../lib/commands";
 import { errorMeta } from "../lib/usageError";
+import type { PlanUsageDisplay } from "../lib/quotaUtils";
 import { openUrl } from '@tauri-apps/plugin-opener';
 
 const msg = useMessage();
@@ -145,6 +146,18 @@ function fmtBalance(n: number): string {
 }
 function status(p: number): "success" | "warning" | "error" {
   return p >= 90 ? "error" : p >= 70 ? "warning" : "success";
+}
+/** 套餐用量展示口径（默认已用）。用量页 tier 行/进度条跟随；颜色阈值恒按已用算。 */
+const usageDisplay = computed<PlanUsageDisplay>(() => system.settings?.plan_usage_display ?? "used");
+/** tier 行数值文案：已用口径 "80%"；剩余口径 "剩 20%"（自带量词防歧义）。 */
+function pctText(row: TierRow): string {
+  if (row.pct == null) return "";
+  return usageDisplay.value === "used" ? `${fmtPct(row.pct)}%` : `剩 ${fmtPct(100 - row.pct)}%`;
+}
+/** 进度条填充：已用口径填充已用比例；剩余口径填充剩余比例（同一根条，同一语义）。 */
+function pctFill(row: TierRow): number {
+  const p = row.pct ?? 0;
+  return usageDisplay.value === "used" ? fmtPct(p) : fmtPct(100 - p);
 }
 /** 重置时间的完整精确表示（悬浮展示用），如 2026/8/15 16:10:09。 */
 function resetFull(at: number | null): string {
@@ -309,10 +322,10 @@ usePolling(() => runtime.refresh(), () => refreshSecs.value * 1000);
             <div v-for="row in c.rows" :key="row.label" class="tier">
               <span class="tier__label">{{ row.label }}</span>
               <template v-if="row.pct != null">
-                <span class="tier__pct mono">{{ fmtPct(row.pct) }}%</span>
+                <span class="tier__pct mono">{{ pctText(row) }}</span>
                 <NProgress
                   class="tier__bar tier__bar--short"
-                  :percentage="fmtPct(row.pct)"
+                  :percentage="pctFill(row)"
                   :status="status(row.pct)"
                   :show-indicator="false"
                 />
@@ -417,7 +430,7 @@ usePolling(() => runtime.refresh(), () => refreshSecs.value * 1000);
   color: var(--sl-text-2);
 }
 .tier__pct {
-  width: 48px;
+  width: 64px; /* 容纳剩余口径的 "剩 100%" */
   flex-shrink: 0;
   text-align: right;
   font-weight: 600;

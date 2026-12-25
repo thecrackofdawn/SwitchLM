@@ -13,7 +13,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
 use crate::commands;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, PlanUsageDisplay};
 use crate::proxy::AppState;
 use crate::usage::{
     primary_used, UsageSnapshot, TIER_FIVE_HOUR, TIER_WEEKLY_LIMIT, TIER_MONTHLY,
@@ -51,8 +51,9 @@ fn tier_window_label(window: &str) -> &str {
 
 /// Three-window plan-usage summary for an account row, e.g. "5h:80% 周:40% 月:10%".
 /// A window without data renders "–". `None` when no window has a concrete value (row hidden).
-/// Plan only - consumption is handled separately in `account_label`.
-fn tier_summary(u: &UsageSnapshot) -> Option<String> {
+/// Plan only - consumption is handled separately in `account_display`.
+/// `disp` = 已用/剩余口径：Used → "5h:80%"；Remaining → "5h剩20%"（带「剩」字防歧义）。
+fn tier_summary(u: &UsageSnapshot, disp: PlanUsageDisplay) -> Option<String> {
     let any = u.tiers.iter().any(|t| t.used_pct.is_some());
     if !any {
         return None;
@@ -61,34 +62,45 @@ fn tier_summary(u: &UsageSnapshot) -> Option<String> {
         .iter()
         .map(|&w| {
             let pct = u.tiers.iter().find(|t| t.window == w).and_then(|t| t.used_pct);
-            match pct {
-                Some(p) => format!("{}:{}%", tier_window_label(w), p.round() as u32),
-                None => format!("{}:–", tier_window_label(w)),
+            match (disp, pct) {
+                // 已用口径："5h:80%"（历史格式）；剩余口径带「剩」字："5h剩20%"——裸 "5h:20%"
+                // 读不出是已用还是剩余，菜单行里必须自带量词。
+                (PlanUsageDisplay::Remaining, Some(p)) => {
+                    format!("{}剩{}%", tier_window_label(w), (100.0 - p).max(0.0).round() as u32)
+                }
+                (PlanUsageDisplay::Remaining, None) => format!("{}:–", tier_window_label(w)),
+                (_, Some(p)) => format!("{}:{}%", tier_window_label(w), p.round() as u32),
+                (_, None) => format!("{}:–", tier_window_label(w)),
             }
         })
         .collect();
     Some(parts.join(" "))
 }
 
-/// Primary value for the tray-icon tooltip: plan -> "剩 20%" (primary window *remaining* %,
-/// falling back 5h -> 周 -> 月; `100 - used`, floored at 0); consumption -> "CNY 48.77"
-/// (remaining balance). `None` when no value can be derived.
+/// Primary value for the tray-icon tooltip. Plan: Used → "已用 80%" (primary window used %,
+/// falling back 5h -> 周 -> 月); Remaining → "剩 20%" (100 − used, floored at 0).
+/// Consumption → "CNY 48.77" (remaining balance). `None` when no value can be derived.
 ///
-/// Shows *remaining* (not used) so the hover matches the Dashboard chip (`剩 X%`) and the
-/// function's own stated intent ("the balance of the plan"). Both branches now surface what's
-/// left, not what's spent.
-fn tooltip_value(u: &UsageSnapshot) -> Option<String> {
+/// 单值输出（与设置页的「套餐用量显示口径」一致）：不再同时展示已用与剩余，口径由
+/// `settings.plan_usage_display` 决定，账户行/浮窗/chips 全局统一。
+fn tooltip_value(u: &UsageSnapshot, disp: PlanUsageDisplay) -> Option<String> {
     if u.billing_model == "consumption" {
         u.remaining.map(|r| format!("{} {:.2}", u.unit, r))
     } else {
         let (used, _) = primary_used(&u.tiers)?;
-        let remaining = (100.0 - used).max(0.0).round() as u32;
-        Some(format!("剩 {}%", remaining))
+        match disp {
+            PlanUsageDisplay::Used => Some(format!("已用 {}%", used.round() as u32)),
+            PlanUsageDisplay::Remaining => {
+                let remaining = (100.0 - used).max(0.0).round() as u32;
+                Some(format!("剩 {}%", remaining))
+            }
+        }
     }
 }
 
-/// Tray-icon tooltip text: the *remaining* balance of the plan the last request actually used
-/// (the "currently effective" plan), one line e.g. "火山 · coding plan 剩 79%". Showing only the
+/// Tray-icon tooltip text: the usage of the plan the last request actually used (the "currently
+/// effective" plan), one line e.g. "火山 · coding plan 剩 79%" / "火山 · coding plan 已用 21%"
+/// (口径随 `settings.plan_usage_display`). Showing only the
 /// active plan keeps the tooltip well under the Windows 64-char tray-tooltip limit (listing every
 /// plan overflows it and gets mid-value-truncated by the OS). `None` (no request served yet), an
 /// unknown provider id, or a plan whose usage has no concrete value -> app name ("SwitchLM").
@@ -100,7 +112,9 @@ fn last_served_tooltip(
     match last_served {
         Some(pid) => {
             let p = cfg.providers.iter().find(|p| p.id == pid);
-            let v = p.and_then(|p| usage.get(&p.id)).and_then(tooltip_value);
+            let v = p
+                .and_then(|p| usage.get(&p.id))
+                .and_then(|u| tooltip_value(u, cfg.settings.plan_usage_display));
             match (p, v) {
                 (Some(p), Some(v)) => format!("{} {v}", p.display_name),
                 _ => "SwitchLM".to_string(),
@@ -112,8 +126,13 @@ fn last_served_tooltip(
 
 /// Tray label for one account's usage: display name + (multi-account) vendor tag + usage display.
 /// `None` when the account has no concrete usage value - the caller hides that account.
-fn account_label(display_name: &str, vendor_tag: Option<&str>, u: &UsageSnapshot) -> Option<String> {
-    let display = account_display(u)?;
+fn account_label(
+    display_name: &str,
+    vendor_tag: Option<&str>,
+    u: &UsageSnapshot,
+    disp: PlanUsageDisplay,
+) -> Option<String> {
+    let display = account_display(u, disp)?;
     let mut s = display_name.to_string();
     if let Some(v) = vendor_tag {
         s.push_str(&format!(" [{v}]"));
@@ -125,12 +144,12 @@ fn account_label(display_name: &str, vendor_tag: Option<&str>, u: &UsageSnapshot
 
 /// Account-row usage text (no leading name): plan -> tier summary; consumption -> "CNY 48.77".
 /// `None` hides the row.
-fn account_display(u: &UsageSnapshot) -> Option<String> {
+fn account_display(u: &UsageSnapshot, disp: PlanUsageDisplay) -> Option<String> {
     if u.billing_model == "consumption" {
         u.remaining.map(|r| format!("{} {:.2}", u.unit, r))
     } else {
         // Plan rows without tier data are hidden (tier_summary returns None).
-        tier_summary(u)
+        tier_summary(u, disp)
     }
 }
 
@@ -155,7 +174,7 @@ pub fn tray_menu_spec(
             let tag = if multi.contains(p.vendor.as_str()) { Some(p.vendor.as_str()) } else { None };
             let has_value = usage
                 .get(&p.id)
-                .map(|u| account_display(u).is_some())
+                .map(|u| account_display(u, cfg.settings.plan_usage_display).is_some())
                 .unwrap_or(false);
             if has_value { Some((p, tag)) } else { None }
         })
@@ -167,7 +186,7 @@ pub fn tray_menu_spec(
         .iter()
         .map(|(p, tag)| AccountUsageSpec {
             provider_id: p.id.clone(),
-            label: account_label(p.display_name.as_str(), *tag, usage.get(&p.id).unwrap()).unwrap(),
+            label: account_label(p.display_name.as_str(), *tag, usage.get(&p.id).unwrap(), cfg.settings.plan_usage_display).unwrap(),
         })
         .collect();
     let tooltip = last_served_tooltip(cfg, usage, last_served);
@@ -433,7 +452,20 @@ mod tests {
     #[test]
     fn account_label_plan_shows_tiers() {
         let u = snap_tiers(Some(80.0), Some(40.0), Some(10.0));
-        assert_eq!(account_label("智谱", None, &u).unwrap(), "智谱 5h:80% 周:40% 月:10%");
+        assert_eq!(
+            account_label("智谱", None, &u, PlanUsageDisplay::Used).unwrap(),
+            "智谱 5h:80% 周:40% 月:10%"
+        );
+    }
+
+    #[test]
+    fn account_label_plan_remaining_marks_each_window() {
+        // 剩余口径：每个窗口带「剩」字（裸 "5h:20%" 无法和已用区分）。
+        let u = snap_tiers(Some(80.0), Some(40.0), Some(10.0));
+        assert_eq!(
+            account_label("智谱", None, &u, PlanUsageDisplay::Remaining).unwrap(),
+            "智谱 5h剩20% 周剩60% 月剩90%"
+        );
     }
 
     #[test]
@@ -450,14 +482,14 @@ mod tests {
             plan_info: None,
             window_inactive: None,
         };
-        assert_eq!(account_label("DS工作号", None, &u).unwrap(), "DS工作号 CNY 48.77");
+        assert_eq!(account_label("DS工作号", None, &u, PlanUsageDisplay::Used).unwrap(), "DS工作号 CNY 48.77");
     }
 
     #[test]
     fn account_label_appends_vendor_tag() {
         let u = snap_tiers(Some(45.0), Some(30.0), Some(10.0));
         assert_eq!(
-            account_label("火山号A", Some("volcengine"), &u).unwrap(),
+            account_label("火山号A", Some("volcengine"), &u, PlanUsageDisplay::Used).unwrap(),
             "火山号A [volcengine] 5h:45% 周:30% 月:10%"
         );
     }
@@ -476,7 +508,7 @@ mod tests {
             plan_info: None,
             window_inactive: None,
         };
-        assert!(account_label("自定义", None, &none).is_none());
+        assert!(account_label("自定义", None, &none, PlanUsageDisplay::Used).is_none());
     }
 
     #[test]
@@ -592,6 +624,20 @@ mod tests {
     }
 
     #[test]
+    fn spec_accounts_follow_plan_usage_display_setting() {
+        // 账户行口径读 cfg.settings.plan_usage_display（默认已用；剩余模式带「剩」字）。
+        let mut cfg = AppConfig::default();
+        cfg.providers.push(mk_provider("zhipu", "智谱"));
+        let mut usage = HashMap::new();
+        usage.insert("zhipu".into(), snap_tiers(Some(80.0), None, None));
+        let spec = tray_menu_spec(&cfg, &usage, None);
+        assert_eq!(spec.accounts[0].label, "智谱 5h:80% 周:– 月:–");
+        cfg.settings.plan_usage_display = PlanUsageDisplay::Remaining;
+        let spec = tray_menu_spec(&cfg, &usage, None);
+        assert_eq!(spec.accounts[0].label, "智谱 5h剩20% 周:– 月:–");
+    }
+
+    #[test]
     fn spec_accounts_ordered_by_usage_order() {
         let mut cfg = AppConfig::default();
         cfg.providers.push(mk_provider("a", "A"));
@@ -642,12 +688,21 @@ mod tests {
 
     #[test]
     fn spec_tooltip_shows_last_served_provider_balance() {
-        // Tooltip shows ONLY the plan the last request used (one line), as *remaining*.
+        // Tooltip shows ONLY the plan the last request used (one line), 口径随设置（默认已用）。
         let (cfg, usage) = tooltip_cfg_usage();
         let plan = tray_menu_spec(&cfg, &usage, Some("zhipu"));
-        assert_eq!(plan.tooltip, "智谱 剩 20%");
+        assert_eq!(plan.tooltip, "智谱 已用 80%");
         let consumption = tray_menu_spec(&cfg, &usage, Some("deepseek"));
         assert_eq!(consumption.tooltip, "DS CNY 48.77");
+    }
+
+    #[test]
+    fn spec_tooltip_remaining_mode_shows_remaining() {
+        // 剩余口径：tooltip 翻为「剩」（与账户行/浮窗同一口径）。
+        let (mut cfg, usage) = tooltip_cfg_usage();
+        cfg.settings.plan_usage_display = PlanUsageDisplay::Remaining;
+        let plan = tray_menu_spec(&cfg, &usage, Some("zhipu"));
+        assert_eq!(plan.tooltip, "智谱 剩 20%");
     }
 
     #[test]
@@ -705,29 +760,54 @@ mod tests {
 
     #[test]
     fn tier_summary_three_windows() {
-        let s = tier_summary(&snap_tiers(Some(79.6), Some(40.0), Some(10.0)));
+        let s = tier_summary(&snap_tiers(Some(79.6), Some(40.0), Some(10.0)), PlanUsageDisplay::Used);
         assert_eq!(s.as_deref(), Some("5h:80% 周:40% 月:10%")); // 79.6 rounds to 80
     }
 
     #[test]
+    fn tier_summary_remaining_marks_each_window() {
+        // 剩余口径：有值窗口 "5h剩20%"，缺数据窗口仍为 "周:–"。
+        let s = tier_summary(&snap_tiers(Some(80.0), None, None), PlanUsageDisplay::Remaining);
+        assert_eq!(s.as_deref(), Some("5h剩20% 周:– 月:–"));
+    }
+
+    #[test]
     fn tier_summary_marks_missing_window() {
-        let s = tier_summary(&snap_tiers(Some(80.0), None, None));
+        let s = tier_summary(&snap_tiers(Some(80.0), None, None), PlanUsageDisplay::Used);
         assert_eq!(s.as_deref(), Some("5h:80% 周:– 月:–"));
     }
 
     #[test]
     fn tier_summary_none_when_no_tier_data() {
-        assert!(tier_summary(&snap_tiers(None, None, None)).is_none());
+        assert!(tier_summary(&snap_tiers(None, None, None), PlanUsageDisplay::Used).is_none());
     }
 
     #[test]
-    fn tooltip_value_uses_five_hour_then_falls_back_weekly() {
-        // 5h 有 -> 5h 为主值（显示剩余 = 100 − 已用）。
-        assert_eq!(tooltip_value(&snap_tiers(Some(80.0), None, None)).as_deref(), Some("剩 20%"));
+    fn tooltip_value_used_mode_shows_used() {
+        // 5h 有 -> 5h 为主值（默认已用口径）。
+        assert_eq!(
+            tooltip_value(&snap_tiers(Some(80.0), None, None), PlanUsageDisplay::Used).as_deref(),
+            Some("已用 80%")
+        );
         // 5h 缺、周档有 -> 周档为主值（千问 regression：此前因 used=None 被 tooltip 丢弃）。
-        assert_eq!(tooltip_value(&snap_tiers(None, Some(40.0), None)).as_deref(), Some("剩 60%"));
+        assert_eq!(
+            tooltip_value(&snap_tiers(None, Some(40.0), None), PlanUsageDisplay::Used).as_deref(),
+            Some("已用 40%")
+        );
         // 所有窗口都无值 -> None（账号从 tooltip 隐藏）。
-        assert_eq!(tooltip_value(&snap_tiers(None, None, None)).as_deref(), None);
+        assert_eq!(tooltip_value(&snap_tiers(None, None, None), PlanUsageDisplay::Used).as_deref(), None);
+    }
+
+    #[test]
+    fn tooltip_value_remaining_mode_shows_remaining() {
+        assert_eq!(
+            tooltip_value(&snap_tiers(Some(80.0), None, None), PlanUsageDisplay::Remaining).as_deref(),
+            Some("剩 20%")
+        );
+        assert_eq!(
+            tooltip_value(&snap_tiers(None, Some(40.0), None), PlanUsageDisplay::Remaining).as_deref(),
+            Some("剩 60%")
+        );
     }
 
     #[test]
@@ -738,7 +818,9 @@ mod tests {
             tiers: vec![], billing_model: "consumption".into(), plan_info: None,
             window_inactive: None,
         };
-        assert_eq!(tooltip_value(&u).as_deref(), Some("CNY 48.77"));
+        // 按量付费无口径之分：两种设置下都是余额。
+        assert_eq!(tooltip_value(&u, PlanUsageDisplay::Used).as_deref(), Some("CNY 48.77"));
+        assert_eq!(tooltip_value(&u, PlanUsageDisplay::Remaining).as_deref(), Some("CNY 48.77"));
     }
 
 }

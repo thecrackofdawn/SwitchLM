@@ -20,6 +20,7 @@ import type {
   SecretStatusView,
   ServerStatus,
   SettingsView,
+  PlanUsageDisplay,
   Strategy,
   UsageEntry,
   UsageSnapshot,
@@ -152,6 +153,8 @@ export const getSettings = () => invoke<SettingsView>("get_settings");
 export const setPort = (port: number) => invoke<void>("set_port", { port });
 export const setUsageRefreshInterval = (seconds: number) =>
   invoke<void>("set_usage_refresh_interval", { seconds });
+export const setPlanUsageDisplay = (display: PlanUsageDisplay) =>
+  invoke<void>("set_plan_usage_display", { display });
 export const setLogLevel = (level: string) => invoke<void>("set_log_level", { level });
 export const openLogDir = () => invoke<void>("open_log_dir");
 export const openRequestLogDir = () => invoke<void>("open_request_log_dir");

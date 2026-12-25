@@ -82,6 +82,16 @@ pub enum SafeguardsJudge {
 /// (设置页选项随后端下发的开关自动恢复;已归一的存量配置不会自动还原)。
 pub const SAFEGUARDS_MODEL_JUDGE_ENABLED: bool = false;
 
+/// 套餐用量的展示口径：已用 / 剩余（默认已用）。用量页、概览、浮窗、托盘的数值与 tooltip
+/// 统一跟随此设置；贴边竖条的填充恒为剩余比例（一根条同时编码两侧，不跟随）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanUsageDisplay {
+    #[default]
+    Used,
+    Remaining,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     #[serde(default = "default_port")]
@@ -127,6 +137,9 @@ pub struct Settings {
     /// 浮窗贴边收缩态（贴靠的边 + 小条顶边物理像素）。None 不落盘。§7。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_float_dock: Option<QuotaFloatDockState>,
+    /// 套餐用量展示口径（默认已用）。
+    #[serde(default)]
+    pub plan_usage_display: PlanUsageDisplay,
 }
 
 /// 浮窗普通态的窗口左上角（物理像素）。§5。
@@ -167,6 +180,7 @@ impl Default for Settings {
             quota_float_enabled: false,
             quota_float_pos: None,
             quota_float_dock: None,
+            plan_usage_display: PlanUsageDisplay::Used,
         }
     }
 }
@@ -451,7 +465,7 @@ mod tests {
             }],
             usage_order: vec![],
             route_order: vec![],
-            settings: Settings { port: 6950, autostart: false, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: true, sync_claude_context: false, auto_mode_safeguards: SafeguardsMode::Off, safeguards_judge: SafeguardsJudge::Served, safeguards_judge_model_id: None, quota_float_enabled: false, quota_float_pos: None, quota_float_dock: None },
+            settings: Settings { port: 6950, autostart: false, usage_refresh_interval_secs: 60, log_level: "info".into(), secret_store_fallback: None, request_recording: false, background_destroy: true, sync_claude_context: false, auto_mode_safeguards: SafeguardsMode::Off, safeguards_judge: SafeguardsJudge::Served, safeguards_judge_model_id: None, quota_float_enabled: false, quota_float_pos: None, quota_float_dock: None, plan_usage_display: PlanUsageDisplay::Used },
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();

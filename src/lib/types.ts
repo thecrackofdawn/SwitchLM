@@ -181,6 +181,9 @@ export interface EnvSnippet {
   openai_base_url: string;
 }
 
+/** 套餐用量的展示口径（默认 used 已用）。镜像 Rust `config::PlanUsageDisplay`。 */
+export type PlanUsageDisplay = 'used' | 'remaining';
+
 export interface SettingsView {
   port: number;
   autostart: boolean;
@@ -200,6 +203,8 @@ export interface SettingsView {
    * false 时只允许 builtin,设置页不显示另两个选项。
    */
   safeguards_model_judge_enabled: boolean;
+  /** 套餐用量展示口径：用量页/概览/浮窗/托盘统一跟随（贴边竖条除外）。 */
+  plan_usage_display: PlanUsageDisplay;
 }
 
 // Mirrors src-tauri `LastRound` (agent_sync.rs).

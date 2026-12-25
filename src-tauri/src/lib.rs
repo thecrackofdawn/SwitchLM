@@ -330,6 +330,7 @@ pub fn run() {
             commands::get_settings,
             commands::set_port,
             commands::set_usage_refresh_interval,
+            commands::set_plan_usage_display,
             commands::set_log_level,
             commands::set_auto_mode_safeguards,
             commands::get_judge_debug_server,

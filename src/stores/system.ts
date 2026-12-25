@@ -3,6 +3,7 @@ import { ref } from "vue";
 import type {
   AgentSyncStatus,
   EnvSnippet,
+  PlanUsageDisplay,
   SafeguardsRulesStatus,
   SecretStatusView,
   ServerStatus,
@@ -73,6 +74,11 @@ export const useSystemStore = defineStore("system", () => {
 
   async function saveUsageRefreshInterval(seconds: number) {
     await api.setUsageRefreshInterval(seconds);
+    await loadSettings();
+  }
+
+  async function savePlanUsageDisplay(display: PlanUsageDisplay) {
+    await api.setPlanUsageDisplay(display);
     await loadSettings();
   }
 
@@ -185,6 +191,7 @@ export const useSystemStore = defineStore("system", () => {
     loadSettings,
     savePort,
     saveUsageRefreshInterval,
+    savePlanUsageDisplay,
     saveLogLevel,
     saveRequestRecording,
     saveAutoModeSafeguards,

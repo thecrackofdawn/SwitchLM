@@ -18,7 +18,7 @@ import { fitWindowToRoutes } from "../lib/fitRouteWindow";
 import { useConfigStore } from "../stores/config";
 import { usePolling } from "../lib/usePolling";
 import { providerLabel } from "../lib/selectLabel";
-import { deriveQuotaChips, deriveNodeQuota, type ChipStatus, type NodeQuota } from "../lib/quotaUtils";
+import { deriveQuotaChips, deriveNodeQuota, type ChipStatus, type NodeQuota, type PlanUsageDisplay } from "../lib/quotaUtils";
 import { useRuntimeStore } from "../stores/runtime";
 import { useSystemStore } from "../stores/system";
 import { DEFAULT_USAGE_REFRESH_SECS, MIN_USAGE_REFRESH_SECS, type Model, type Profile } from "../lib/types";
@@ -57,19 +57,25 @@ function failoverLabelOf(p: Profile | undefined): string {
   const m = config.models.find((x) => x.id === id);
   return m ? modelLabelOf(m) : "";
 }
-/** Provider → route-node quota (remaining % / balance), or null when no usable number. */
+/** 套餐用量展示口径（默认已用；设置页可切剩余）。概览 chips/路由角标/小节标题统一跟随。 */
+const usageDisplay = computed<PlanUsageDisplay>(() => system.settings?.plan_usage_display ?? "used");
+/** Provider → route-node quota (口径随 usageDisplay；remaining % / balance), or null when no usable number. */
 function nodeQuotaForProvider(providerId: string): NodeQuota | null {
   const entry = runtime.usage.find((u) => u.provider_id === providerId);
   const provider = config.providers.find((p) => p.id === providerId);
-  return entry && provider ? deriveNodeQuota(entry, provider) : null;
+  return entry && provider ? deriveNodeQuota(entry, provider, usageDisplay.value) : null;
 }
 function nodeQuotaForProfile(p: Profile | undefined): NodeQuota | null {
   const m = effectiveModelFor(p);
   return m ? nodeQuotaForProvider(m.provider_id) : null;
 }
-/** 概览「可用额度」标签条：每家服务商一个 chip——plan 显示 5h 可用%、消费显示余额。
+/** 概览额度标签条：每家服务商一个 chip——plan 显示主窗口数值（口径随 usageDisplay），消费显示余额。
  *  推导逻辑在 lib/quotaUtils（pure），此处只做响应式包装。 */
-const quotaChips = computed(() => deriveQuotaChips(runtime.usage, config.providers, config.usageOrder));
+const quotaChips = computed(() =>
+  deriveQuotaChips(runtime.usage, config.providers, config.usageOrder, usageDisplay.value),
+);
+/** 小节标题随口径切换：已用 → 「套餐用量」；剩余 → 「可用额度」。 */
+const quotaSectionTitle = computed(() => (usageDisplay.value === "used" ? "套餐用量" : "可用额度"));
 
 /** chip 状态 → NTag type。 */
 function tagType(s: ChipStatus): "success" | "warning" | "error" | "default" {
@@ -159,7 +165,7 @@ onUnmounted(() => {
 });
 
 // Auto-refresh usage + effective models while the user stays on this page
-// (drives "可用额度", per-route quota, and the strategy-aware effective model),
+// (drives the 额度 chips, per-route quota, and the strategy-aware effective model),
 // at the configured interval (clamped to the 30s floor).
 usePolling(
   async () => { await runtime.refresh(); await config.refreshEffective(); },
@@ -233,7 +239,7 @@ const hasRoutes = computed(() => config.profiles.length > 0);
       </NGi>
     </NGrid>
 
-    <NCard v-if="hasProviders" title="可用额度">
+    <NCard v-if="hasProviders" :title="quotaSectionTitle">
       <NSpace v-if="quotaChips.length" :size="6" wrap align="center">
         <NTooltip v-for="c in quotaChips" :key="c.key" placement="top">
           <template #trigger>

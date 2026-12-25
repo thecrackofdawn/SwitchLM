@@ -2,15 +2,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::agent_sync;
 use crate::config::{
     clamp_usage_refresh_secs, normalize_log_level, AppConfig, BackendKind, ContextCheckResult,
     ContextCheckStatus, FileSecretStore, MAX_USAGE_REFRESH_SECS, MIN_USAGE_REFRESH_SECS, Model,
-    ProviderCatalog, Profile, Provider, SafeguardsJudge, SafeguardsMode, SecretStore, Strategy,
-    StrategyKind, SAFEGUARDS_MODEL_JUDGE_ENABLED,
+    PlanUsageDisplay, ProviderCatalog, Profile, Provider, SafeguardsJudge, SafeguardsMode,
+    SecretStore, Strategy, StrategyKind, SAFEGUARDS_MODEL_JUDGE_ENABLED,
 };
 use crate::logging::LogHandle;
 use crate::proxy::{server, AppState, ModelHealth};
@@ -1151,6 +1151,8 @@ pub struct SettingsView {
     /// 见 `SAFEGUARDS_MODEL_JUDGE_ENABLED`。
     pub safeguards_model_judge_enabled: bool,
     pub quota_float_enabled: bool,
+    /// 套餐用量展示口径（默认已用）。见 `config::PlanUsageDisplay`。
+    pub plan_usage_display: PlanUsageDisplay,
 }
 
 #[tauri::command]
@@ -1169,6 +1171,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, St
         safeguards_judge_model_id: cfg.settings.safeguards_judge_model_id.clone(),
         safeguards_model_judge_enabled: SAFEGUARDS_MODEL_JUDGE_ENABLED,
         quota_float_enabled: cfg.settings.quota_float_enabled,
+        plan_usage_display: cfg.settings.plan_usage_display,
     })
 }
 
@@ -1294,6 +1297,24 @@ pub async fn set_usage_refresh_interval(
         config.settings.usage_refresh_interval_secs = seconds;
         persist(&app, &config)?;
     }
+    Ok(())
+}
+
+/// 更新套餐用量展示口径（已用/剩余）。枚举值由 serde 反序列化校验；落盘后立即重建托盘菜单
+/// （托盘的账户行与 tooltip 都跟随此口径），并广播事件让浮窗立即跟随（不等下一个轮询周期）。
+#[tauri::command]
+pub async fn set_plan_usage_display(
+    state: State<'_, AppState>,
+    display: PlanUsageDisplay,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    {
+        let mut config = state.config.write().await;
+        config.settings.plan_usage_display = display;
+        persist(&app, &config)?;
+    }
+    let _ = app.emit("plan-usage-display-changed", display);
+    crate::tray::refresh_tray_menu(&app).await;
     Ok(())
 }
 
@@ -2556,8 +2577,10 @@ mod tests {
             safeguards_judge_model_id: cfg.settings.safeguards_judge_model_id.clone(),
             safeguards_model_judge_enabled: SAFEGUARDS_MODEL_JUDGE_ENABLED,
             quota_float_enabled: cfg.settings.quota_float_enabled,
+            plan_usage_display: cfg.settings.plan_usage_display,
         };
         assert!(v.sync_claude_context);
+        assert_eq!(v.plan_usage_display, PlanUsageDisplay::Used);
     }
 
     /// 最小可用的 AppState(默认配置、内存密钥库,无统计/记录服务),供 settings 类命令测试用。
