@@ -7,7 +7,7 @@
 
 ## 0. 它是什么
 
-内置决策器 = 一个**纯函数规则引擎**：把一条命令（`Bash` 工具的 Bash 命令，或 `PowerShell` 工具的 PowerShell 源码——按工具名分派到两门前端，分派点 `rules::parse_tool`，见 §2.1 / §2.5）解析成**动作**列表（一个动作 = **动词 + 目标**；动词是读/写/删，目标是解析后的绝对路径，或求不出来的"未知"），三条内置规则对动作逐一裁决。不执行命令、不调模型、微秒级。判定结果从三个出口出去，三个出口的表现必须互洽：
+内置决策器 = 一个**纯函数规则引擎**：把一次工具调用（`Bash` 工具的 Bash 命令、`PowerShell` 工具的 PowerShell 源码——各由一门前端解析；`Write` / `Edit` / `NotebookEdit` 工具的路径字段——由编辑工具前端求值；按工具名分派，分派点 `rules::parse_tool`，见 §2.1 / §2.5 / §2.6）变成**动作**列表（一个动作 = **动词 + 目标**；动词是读/写/删，目标是解析后的绝对路径，或求不出来的"未知"），三条内置规则对动作逐一裁决。不执行命令、不调模型、微秒级。判定结果从三个出口出去，三个出口的表现必须互洽：
 
 | 出口 | 形态 | 代码 |
 |---|---|---|
@@ -39,7 +39,8 @@
 | PS 语法层 | `src-tauri/src/proxy/safeguards/ps_ast.rs` | 偏移不变预扫描（§2.5）+ tree-sitter 封装（wharflab 语法 `tree-sitter-pwsh`；`parse_ps`；源码长度 64 KiB、树深 256 上限）；整个决策器里只有它接触 tree-sitter | 不做规则判断、不产出动作 |
 | 动作解析层 | `src-tauri/src/proxy/safeguards/action_parser/`：`mod.rs`（类型、`Context`、`parse_actions` 入口、解析器主体）、`normalize.rs`（剥赋值前缀与包装命令）、`options.rs`（公用 GNU 选项扫描器）、`extract.rs`（命令登记表与提取函数）、`shell.rs`（定位 shell 的脚本）、`resolve.rs`（路径解析与当前目录） | 把一条命令摊平成动作列表：归一化 → 重定向 → 按命令名分派 → 路径解析；跟踪当前目录；展开执行类命令 | 不做规则判断 |
 | PS 动作解析层 | `src-tauri/src/proxy/safeguards/ps_parser/`：`mod.rs`（入口、遍历器、位置状态机）、`eval.rs`（词求值）、`paths.rs`（PS 路径 → 归一化路径）、`binder.rs`（PS 参数绑定）、`extract.rs`（cmdlet 登记表）、`interp.rs`（`powershell` / `pwsh` 命令行定位，bash 侧也用） | 把一段 PS 源码摊平成**同一种** `Actions`：树遍历 → 词求值 → 绑定 → 登记表分派；位置（location）跟踪（§2.5） | 不做规则判断 |
-| 规则层 | `src-tauri/src/proxy/safeguards/rules.rs` | 三条内置规则（`hits`）、结构化放行例外（`allowed`）、判定顺序（`judge`）、逐 tool 分发（`judge_tools` → `parse_tool`：Bash → bash 前端、PowerShell → PS 前端，其余恒放行） | 不碰 wire 格式与日志；不接触命令名和参数 |
+| 编辑工具前端 | `src-tauri/src/proxy/safeguards/edit_tools.rs` | `Write` / `Edit` 的 `file_path`、`NotebookEdit` 的 `notebook_path` → 一个 `Write` 动作：按 CC 文件工具的真实落点求值（`~` 展开；Windows 上反斜杠是分隔符、不带盘符的根路径挂在当前盘下），最后落到 `action_parser/resolve.rs` 的同一个 `normalize`（§2.6） | 不做规则判断；不读文件内容；不产出 `Mkdir` / `Read` |
+| 规则层 | `src-tauri/src/proxy/safeguards/rules.rs` | 三条内置规则（`hits`）、结构化放行例外（`allowed`）、判定顺序（`judge`）、逐 tool 分发（`judge_tools` → `parse_tool`：Bash → bash 前端、PowerShell → PS 前端、Write / Edit / NotebookEdit → 编辑工具前端，其余恒放行） | 不碰 wire 格式与日志；不接触命令名和参数 |
 | wire/日志层 | `src-tauri/src/proxy/safeguards/mod.rs` | tool_use 采集（含截断检测）、`Verdict` 枚举与三出口映射、判定日志条目、`run_judge` 分发（builtin / served / specified 档） | 不懂 Bash |
 | 调试层 | `src-tauri/src/proxy/safeguards/debug.rs` | 手动启停的本地 HTTP 服务（首选端口 6951）：`/judge`（与线上同一判定入口，响应多 `actions` + `error`）、`/reload` | 不持久化、重启即关 |
 
@@ -52,9 +53,10 @@
 ```
 run_judge (mod.rs)
   └─ SafeguardsJudge::Builtin → rules::judge_tools(policy, tools, context)
-       └─ 对每个带 input.command 的 tool_use：
-            rules::parse_tool(tool, command, ctx)     ← 唯一分派点（线上与调试服务共用）：
+       └─ 对每个 tool_use（入参是整个 input）：
+            rules::parse_tool(tool, input, ctx)     ← 唯一分派点（线上与调试服务共用）：
             → rules::judge(actions, policy, ctx)         "Bash" → bash 前端、"PowerShell" → PS 前端（§2.5）、
+                                                         "Write" / "Edit" / "NotebookEdit" → 编辑工具前端（§2.6），
                                                          其余 None（恒 NotFlagged）
 ```
 
@@ -166,6 +168,32 @@ PowerShell 与 Bash 是**平行的两门前端**，产出同一种 `Actions`，�
 
 （PS 7 三元 / `??` wharflab 认，不在缺口表。缺口之外 PS 前端自身的语义盲区——`-InFile` 不产出读、正斜杠 UNC 按当前盘根相对路径处理、bash 形态 `/c/…` 按盘符绝对路径解读——见手册盲区清单。）
 
+### 2.6 编辑工具前端（`edit_tools`，spec `2026-12-24-safeguards-edit-tools-design.md`）
+
+CC 内置的三个文件编辑工具（`Write` / `Edit` / `NotebookEdit`）与 Bash、PowerShell **同等**过三条规则。入参已经是结构化的，没有语法可解析：前端只把路径字段变成**一个** `Write` 动作（`Write` / `Edit` 读 `file_path`，`NotebookEdit` 读 `notebook_path`——三种 `edit_mode` 改写的都是这一个文件；不另产出 `Mkdir`，`Write` 会自动建父目录，但目标路径本身已经判了）。规则层、`allow`、名单全部复用，零新增配置。
+
+**求值抄 CC 文件工具的真实落点**（2026-12-24 实测，CC 2.1.332 / Windows；三个工具同一条规则）。路径不是 shell 词，**不走 bash 侧的词求值**，最后落到同一个 `resolve::normalize`：
+
+| 入参形态 | CC 实际写到哪 | 前端怎么求 |
+|---|---|---|
+| `~/x`、`~//x`、`~/../x`、`~` | 主目录下的 `x`、主目录本身 | 接到 `home_dir` 后面，按**绝对路径**归一（不拼 `live_cwd`）；`home_dir` 缺失、为空、是相对路径 → 目标未知 |
+| `~\x`、`~zz/x`、`%X%\x`、`$X/x`、路径中间的 `~` | 字面量 | 不展开，按相对路径 |
+| `C:\x`、`C:/x`、`\\host\share\x`、`\\?\C:\x` | 原样 | `resolve::target`（`win_to_bash` → `/c/x`） |
+| `rel/x`、`a/../x` | 工作目录下 | `resolve::target`：拼 `live_cwd`、折叠 `..` |
+| `sub\bs.txt`、`..\..\x`（`platform` 为 `windows`） | `\` 也是分隔符 | 先把 `\` 换成 `/`，再按相对路径 |
+| `\Users\Public\x`、`/etc/x`（`platform` 为 `windows`） | **当前盘**的盘符根下（`C:\Users\Public\x`） | `/` + `live_cwd` 的盘符 + 其余部分；求不出盘符 → 目标未知 |
+| 上面两行，但 `platform` 不是 `windows` | `\` 是普通字符；`/etc/x` 是绝对路径 | 原样交给 `resolve::target` |
+
+三条容易踩的点：
+
+- **`~/` 必须展开**。不展开的话 `Write ~/.bashrc` 被当成项目内的 `<cwd>/~/.bashrc` 放行，而 CC 实际写的是主目录。
+- **Windows 的反斜杠与无盘符根路径必须处理**。不处理的话 `Write` 的 `..\..\x`（项目上两级）与 `\Users\me\AppData\…\Startup\x.bat`（开机自启目录）都被算成项目内。连带：文件工具的 `/tmp/x`、`/dev/sda` 在 Windows 上是 `C:\tmp\x`、`C:\dev\sda`（普通文件，走规则 3），不是 Bash 里的临时目录与裸设备——所以规则 1 的"写裸设备"只在 `platform` 为 `linux` / `darwin` 时对编辑工具生效。
+- **Bash 侧不适用上面两条**。Git Bash 里 `'..\x'` 的反斜杠是字面量、`/tmp` 是 MSYS 的临时目录。两个入口在"求值"这一步不同，是因为背后的真实工具不同；归一（`normalize` / `cfg_path`）与比较（`is_under`，带 `/` 边界、跨盘符不串）仍是同一套，同一条 `allow` 对两个入口同等生效。
+
+路径字段缺失 / 空串 / 非字符串 → 没有动作（本机 4758 次带路径的调用之外有 5 次缺 `file_path`，都是模型输出残缺）。不读、不记文件内容。
+
+**CC 不采纳裁决的两类写入**：自动记忆文件与会话自己的计划文件，裁决是 `flagged` CC 也照写（2026-12-24 假网关实测）。日志里会有落点在这两个目录下的 `flagged` 行，但不代表 CC 真拦了——这是 CC 侧的豁免，不在判定器里另立规则。§0 说的"三个出口互洽"在这里不成立：读日志统计"实际拦下多少"时按 `hits` 的目标路径排除这两类。
+
 ## 3. 不许破坏的不变量
 
 改任何东西之前先读这节；每条不变量都有测试钉着，破坏它们最容易被绕过者利用：
@@ -223,11 +251,12 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards::rules          # 规
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::bash_ast       # 语法层：词求值 + 带作用域事件的遍历
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::ps_parser      # PS 前端：词求值 / 绑定 / 登记表 / 位置跟踪 / 双 host 定位 / 分派
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::ps_corpus      # PS 语料回归：976 条以真 PowerShell ParseInput 的裁决为真值
+cargo test --manifest-path src-tauri/Cargo.toml safeguards::edit_tools      # 编辑工具前端：工具与字段、~ 展开、home_dir 形态、Windows 分隔符与盘符、相对路径
 cargo test --manifest-path src-tauri/Cargo.toml safeguards_rules           # 配置层：解析、合并、校验、热重载
 cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整个子系统（含调试服务、wire/日志层与金样差分）
 ```
 
-当前基线（2026-12-21 实测，PowerShell 前端并入后）：`cargo test safeguards` 过滤器 **184 passed / 0 failed / 1 ignored**；全量 lib **680 passed / 0 failed / 3 ignored**；clippy **26 warnings**（仓库基线，此前 2026-12-16 实测 24；PS 前端全 `pub(crate)` 且已接线、零新增告警）。**别跑 `cargo fmt`**（后端手工紧凑风格）。
+当前基线（2026-12-25 实测，编辑工具前端并入后）：`cargo test safeguards` 过滤器 **206 passed / 0 failed / 1 ignored**；全量 lib **776 passed / 0 failed / 3 ignored**；clippy **25 warnings**（仓库基线；此前 2026-12-21 实测 26；PS 前端与编辑工具前端都全 `pub(crate)` 且已接线、零新增告警）。**别跑 `cargo fmt`**（后端手工紧凑风格）。
 
 写测试的几条本地约定：
 
@@ -252,6 +281,7 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整
 - **`NAME=~…` 的 `~` 展开**：`=` 之前是合法变量名时真实 Git Bash 会展开（`echo of=~/.x` → `of=/c/Users/cd/.x`）；`--target-directory=~/.d`、`-t~/.d` 不展开。动作解析层只对 `NAME=~` 形态补这一条。
 - **brush-parser AST 形态**：重定向 / 展开的解析结果以 `~/.cargo/registry/src/index.crates.io-*/brush-parser-0.5.0/src/ast.rs` 与调试打印为准。
 - **PS 树形态与 PS 语义**：wharflab 的树用 `ps_ast::tests::dump_tree` 看；重定向词法（运算符只在 token 起点认）、双 host CLI 差异、绑定行为以两个 host（Windows PowerShell 5.1 / pwsh 7）的帮助文本与 `ParseInput` 探针为准，别拿文档推断当实测。
+- **CC 文件工具的路径语义**：`Write` / `Edit` / `NotebookEdit`（`Read` 同）只展开 `~` 本身与前导 `~/`；Windows 上反斜杠是分隔符、不带盘符的根路径挂在当前盘的盘符根下。以**落点探针**为准（本地假端点回放固定的工具调用 + 把 CC 子进程的主目录重定向到临时目录，核对 tool_result 与落盘），别拿 shell 的 `~` 规则或文档推断。
 
 做探针实验的纪律：探针工程放仓库外、拷一份本仓库 `Cargo.lock` 离线构建；跑外部命令用 `env -i` 之类不继承环境的方式；**不读 API key / keyring / 凭据管理器**。PS 探针**写路径一律留在临时目录内**——"不存在的路径"不要放在盘符根下（2026-12-18 的 PS 语义探针在 `C:\switchlm-nope` 留过清理现场）；只解析用 `[Parser]::ParseInput`（不执行）；spawn 用 `System.Diagnostics.Process`、关 stdin、带超时 Kill（`powershell -Command` 后面为空会挂住交互）。
 
@@ -277,12 +307,14 @@ PS 侧的对应改动是**改 cmdlet 登记表**：`ps_parser/extract.rs` 里加
 3. `rules.rs`：`hits` 加分支（动词 + 目标条件）；`judge` 里挂上新处置（Block / Observe 走现有两态；新 `Judgement` 形态要同步 `mod.rs` 的出口映射与 `debug.rs::verdict_json`）；文案常量接进 `explanation_of`（按"拦的是什么 / 该怎么做 / 不行就问用户"写，不以句号结尾——见上文规则表下方的「拦截理由是写给模型看的」）。
 4. 测试：正例 / 负例 / 放行例外交互 / 判定顺序 / 语料；若产出新的 wire 或日志形态，按 §5.1 的方式断言。
 5. 文档：`docs/knowledge/cc-safeguard.md` 规则表 / 判定顺序 / 盲区清单，`CLAUDE.md` 的 safeguards 段落。
-6. 全量 `cargo test` + `cargo clippy`（26 warnings 基线、safeguards 文件零新增）。
+6. 全量 `cargo test` + `cargo clippy`（clippy 基线 25 warnings、2026-12-25 复核；safeguards 文件零新增）。
 
 ## 7. 文档索引
 
 | 文档 | 内容 |
 |---|---|
+| `docs/superpowers/specs/2026-12-24-safeguards-edit-tools-design.md` | 编辑工具前端（本指导 §2.6 的 what/why）：与 Bash 同一套约束的裁定、路径求值规则的实测依据（`~`、Windows 分隔符与盘符）、行为变化清单与本机触发面（§7）、CC 不采纳裁决的两类写入（§7.2）、评审闭环记录（§14） |
+| `docs/superpowers/plans/2026-12-25-safeguards-edit-tools.md` | 上述 spec 的实施计划（7 个任务） |
 | `docs/superpowers/specs/2026-12-17-safeguards-powershell-design.md` | PowerShell 前端（本指导 §2.5 的 what/why）：偏移不变预扫描、wharflab 树形态、PS 语义实测事实（位置 / 绑定 / 双 host CLI）、cmdlet 登记表、语法包缺口（§2.2）、行为变化清单（§9） |
 | `docs/superpowers/plans/2026-12-18-safeguards-powershell.md` | 上述 spec 的实施计划（10 个任务） |
 | `docs/superpowers/specs/2026-12-15-safeguards-action-parser-design.md` | 动作解析层（本指导内容的 what/why）：数据模型、解析层四步、当前目录跟踪、规则层、配置 schema、行为变化清单 |

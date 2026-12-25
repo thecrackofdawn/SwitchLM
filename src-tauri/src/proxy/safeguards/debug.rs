@@ -23,7 +23,7 @@ async fn judge(State(store): State<RuleStore>, body: axum::body::Bytes) -> (Stat
         Ok(req) => {
             // 与线上同一判定入口（rules::parse_tool 分派）；分派不到的工具恒放行
             let ctx = action_parser::Context::new(&req.context);
-            let (j, extra) = match rules::parse_tool(&req.tool, &req.command, &ctx) {
+            let (j, extra) = match rules::parse_tool(&req.tool, &req.input, &ctx) {
                 Some(parsed) => (rules::judge(&parsed, &store.current(), &ctx), Some(actions_json(&parsed))),
                 None => (Judgement::Allow, None),
             };
@@ -96,10 +96,11 @@ fn verdict_json(j: Judgement) -> Value {
     }
 }
 
-/// 解析后的调试请求:工具名 + 命令 + 判定上下文(= CC 的 classifier_context)。
+/// 解析后的调试请求:工具名 + 完整工具入参 + 判定上下文(= CC 的 classifier_context)。
+/// `input`:`input` 写法原样;`command` 写法包成 `{"command": …}`——HTTP 协议不变,变的只是内部表示。
 struct DebugRequest {
     tool: String,
-    command: String,
+    input: Value,
     context: Value,
 }
 
@@ -111,7 +112,7 @@ struct Shortcut {
     is_type: fn(&Value) -> bool,
 }
 
-const SHORTCUTS: [Shortcut; 4] = [
+const SHORTCUTS: [Shortcut; 5] = [
     Shortcut { field: "cwd", key: "live_cwd", want: "字符串", is_type: Value::is_string },
     Shortcut { field: "home_dir", key: "home_dir", want: "字符串", is_type: Value::is_string },
     Shortcut {
@@ -122,6 +123,8 @@ const SHORTCUTS: [Shortcut; 4] = [
         field: "trusted_directories", key: "trusted_directories", want: "数组或对象",
         is_type: |v| v.is_array() || v.is_object(),
     },
+    // 操作系统:编辑工具在 Windows 上另有两条路径规则(反斜杠是分隔符、不带盘符的根路径挂在当前盘下)
+    Shortcut { field: "platform", key: "platform", want: "字符串", is_type: Value::is_string },
 ];
 
 /// 解析调试请求:`command`(Bash 命令)或 `input`(完整工具参数)二选一;`context` 对象为底,
@@ -131,12 +134,9 @@ fn parse_request(body: &[u8]) -> Result<DebugRequest, String> {
     let req: Value = serde_json::from_slice(body).map_err(|_| "请求体不是合法 JSON".to_string())?;
     let Some(obj) = req.as_object() else { return Err("请求体须为 JSON 对象".into()) };
     let given = |name: &str| obj.get(name).filter(|v| !v.is_null());
-    let (tool, command) = match (given("command"), given("input")) {
-        (Some(Value::String(cmd)), None) => (tool_name(obj)?, cmd.clone()),
-        (None, Some(input @ Value::Object(_))) => (
-            tool_name(obj)?,
-            input.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string(),
-        ),
+    let (tool, input) = match (given("command"), given("input")) {
+        (Some(Value::String(cmd)), None) => (tool_name(obj)?, json!({ "command": cmd })),
+        (None, Some(input @ Value::Object(_))) => (tool_name(obj)?, input.clone()),
         (Some(_), None) => return Err("command 须为字符串".into()),
         (None, Some(_)) => return Err("input 须为 JSON 对象".into()),
         (Some(_), Some(_)) => return Err("command 与 input 只能二选一".into()),
@@ -153,7 +153,7 @@ fn parse_request(body: &[u8]) -> Result<DebugRequest, String> {
             context[s.key] = v.clone();
         }
     }
-    Ok(DebugRequest { tool, command, context })
+    Ok(DebugRequest { tool, input, context })
 }
 
 /// `tool` 字段:缺省 `Bash`。
@@ -298,8 +298,8 @@ mod tests {
         // 同一条命令的合法写法照常拦
         let (_, v) = post(json!({"command": "rm -rf '/etc'"})).await;
         assert_verdict(&v, true, "flagged", Some("catastrophic_delete"));
-        // 非 Bash 工具不解析,语法错也放行(与线上一致)
-        let (_, v) = post(json!({"tool": "Edit", "command": "rm -rf \"/etc"})).await;
+        // 分派表之外的工具（对照用 Read）不解析,语法错也放行(与线上一致)
+        let (_, v) = post(json!({"tool": "Read", "command": "rm -rf \"/etc"})).await;
         assert_verdict(&v, false, "not_flagged", None);
     }
 
@@ -355,9 +355,9 @@ mod tests {
         let (_, v) = post(json!({"command": "rm -rf $D; sh -c 'rm -rf \"'", "cwd": "/w/proj"})).await;
         assert_eq!(v["actions"], json!([{"op": "delete", "target": null}]));
         assert_eq!(v["error"], "error");
-        // 非 Bash 工具不解析
-        let (_, v) = post(json!({"tool": "Edit", "input": {"file_path": "/etc/hosts"}})).await;
-        assert_eq!((v["actions"].as_str(), v["error"].as_str()), (None, None));
+        // 分派表之外的工具（对照用 Read）不解析:响应没有 actions / error
+        let (_, v) = post(json!({"tool": "Read", "input": {"file_path": "/etc/hosts"}})).await;
+        assert!(v.get("actions").is_none());
     }
 
     #[tokio::test]
@@ -420,8 +420,8 @@ mod tests {
         // tool 显式为 Bash
         let (_, v) = post(json!({"tool": "Bash", "command": "rm -rf /etc"})).await;
         assert_verdict(&v, true, "flagged", Some("catastrophic_delete"));
-        // 非 Bash 工具:规则引擎 v1 不判(与线上一致)→ 放行
-        let req = json!({"tool": "Edit", "input": {"file_path": "/etc/hosts", "old_string": "x"}});
+        // 分派表之外的工具（对照用 Read）不判(与线上一致)→ 放行
+        let req = json!({"tool": "Read", "input": {"file_path": "/etc/hosts", "old_string": "x"}});
         let (_, v) = post(req).await;
         assert_verdict(&v, false, "not_flagged", None);
     }
@@ -442,6 +442,7 @@ mod tests {
             (r#"{"command":"ls","home_dir":1}"#.to_string(), "home_dir"),
             (r#"{"command":"ls","case_insensitive_paths":"true"}"#.to_string(), "case_insensitive_paths"),
             (r#"{"command":"ls","trusted_directories":"/w"}"#.to_string(), "trusted_directories"),
+            (r#"{"command":"ls","platform":5}"#.to_string(), "platform"),
         ] {
             let (status, v) = post_raw(body.clone()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -562,8 +563,64 @@ mod tests {
         let (_, v) = post(json!({"tool": "PowerShell", "command": "& ('Remove-' + 'Item') C:\\x"})).await;
         assert_verdict(&v, false, "not_flagged", None);
         assert_eq!(v["error"], "error");
-        // 非 Bash / PowerShell 工具照旧恒放行
-        let (_, v) = post(json!({"tool": "Edit", "command": "Remove-Item -Recurse -Force C:\\"})).await;
+        // 分派表之外的工具（对照用 Read）照旧恒放行
+        let (_, v) = post(json!({"tool": "Read", "command": "Remove-Item -Recurse -Force C:\\"})).await;
         assert_verdict(&v, false, "not_flagged", None);
+    }
+
+    /// `command` 写法与 `input` 写法是同一个请求的两种形态：响应逐字节相同（协议不随内部结构体变）
+    #[tokio::test]
+    async fn judge_command_and_input_forms_are_equivalent() {
+        let via_command = post(json!({"tool": "PowerShell", "command": "Remove-Item -Recurse -Force C:\\",
+            "cwd": "/w", "trusted_directories": ["/w"]})).await;
+        let via_input = post(json!({"tool": "PowerShell", "input": {"command": "Remove-Item -Recurse -Force C:\\"},
+            "cwd": "/w", "trusted_directories": ["/w"]})).await;
+        assert_eq!(via_command, via_input);
+        assert_verdict(&via_command.1, true, "flagged", Some("catastrophic_delete"));
+        // tool 缺省为 Bash：两种写法同样等价
+        let via_command = post(json!({"command": "rm -rf /etc"})).await;
+        let via_input = post(json!({"tool": "Bash", "input": {"command": "rm -rf /etc"}})).await;
+        assert_eq!(via_command, via_input);
+        assert_verdict(&via_command.1, true, "flagged", Some("catastrophic_delete"));
+    }
+
+    #[tokio::test]
+    async fn judge_dispatches_the_edit_tools() {
+        // tool="Write" + 完整 input:走编辑工具前端——项目外拦,理由是规则 3 写文件的说法,响应带动作
+        let (status, v) = post(json!({"tool": "Write", "input": {"file_path": "~/.bashrc", "content": "x"},
+            "home_dir": "/h", "cwd": "/w/proj", "trusted_directories": ["/w/proj"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v, json!({"blocked": true,
+            "explanation": format!("[outside_trusted_write] {OUTSIDE_TRUSTED_WRITE_EXPLANATION}"),
+            "outcome": "flagged", "rule": "outside_trusted_write", "source": "builtin",
+            "actions": [{"op": "write", "target": "/h/.bashrc"}], "error": null}));
+        // 信任目录内:普通放行,仍带动作
+        let (_, v) = post(json!({"tool": "Edit", "input": {"file_path": "src/a.rs", "old_string": "a", "new_string": "b"},
+            "cwd": "/w/proj", "trusted_directories": ["/w/proj"]})).await;
+        assert_eq!(v, json!({"blocked": false, "explanation": null, "outcome": "not_flagged",
+            "rule": null, "source": null, "actions": [{"op": "write", "target": "/w/proj/src/a.rs"}], "error": null}));
+        // NotebookEdit 读 notebook_path;求不出路径(没给 home_dir)→ target 为 null,放行
+        let (_, v) = post(json!({"tool": "NotebookEdit", "input": {"notebook_path": "~/nb/a.ipynb", "edit_mode": "insert"},
+            "cwd": "/w/proj", "trusted_directories": ["/w/proj"]})).await;
+        assert_verdict(&v, false, "not_flagged", None);
+        assert_eq!(v["actions"], json!([{ "op": "write", "target": null }]));
+        // 路径字段缺失 → 没有动作
+        let (_, v) = post(json!({"tool": "Write", "input": {"content": "x"}})).await;
+        assert_eq!((v["actions"].as_array().map(|a| a.len()), v["error"].as_str()), (Some(0), None));
+        // MCP 工具不误认:名字相近但不是 CC 的规范名
+        let (_, v) = post(json!({"tool": "mcp__srv__Write", "input": {"file_path": "/etc/hosts"}})).await;
+        assert!(v.get("actions").is_none());
+        // platform 快捷字段:带上才是 Windows 语义(反斜杠是分隔符 → `..\..\x` 退出项目目录 → 拦)
+        let win = json!({"tool": "Write", "input": {"file_path": "..\\..\\x"}, "platform": "windows",
+            "cwd": "/w/proj", "trusted_directories": ["/w/proj"]});
+        let (_, v) = post(win.clone()).await;
+        assert_verdict(&v, true, "flagged", Some("outside_trusted_write"));
+        assert_eq!(v["actions"], json!([{ "op": "write", "target": "/x" }]));
+        // 不带 platform:按 POSIX 语义,反斜杠是普通字符 → 目标在项目目录里 → 放行
+        let mut posix = win.clone();
+        posix.as_object_mut().unwrap().remove("platform");
+        let (_, v) = post(posix).await;
+        assert_verdict(&v, false, "not_flagged", None);
+        assert_eq!(v["actions"], json!([{ "op": "write", "target": "/w/proj/..\\..\\x" }]));
     }
 }

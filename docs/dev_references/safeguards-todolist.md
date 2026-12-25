@@ -18,6 +18,9 @@
 > 2026-12-21（晚，第二轮）：四条拦截文案重写为"拦的是什么 / 该怎么做 / 不行就问用户"；**整条命令
 > 解析失败由"无法判定"改为放通**（`Judgement::Unavailable` 移除；见 P0-9 注——P0-9 的放行面随之
 > 扩大）。
+> 2026-12-24：`2026-12-24-safeguards-edit-tools-design.md`（编辑工具前端）关闭 P0-1——`Write` / `Edit` /
+> `NotebookEdit` 与 Bash、PowerShell 同一套规则。新增 P1-10（`Monitor` 工具的 `command` 不在分派表，已实证
+> 裁决可达），「已声明盲区」补三条（CC 不采纳裁决的自动记忆 / 计划文件写入、子目录启动的会话、`Monitor` 工具）。
 > 优先级：P0 = 策略级（决定系统防什么）；P1 = 实现级缺陷；P2 = 设计取舍的改善建议。
 >
 > 相关文档：[内置决策器开发指导](builtin-decider.md)、[cc-safeguard 手册](../knowledge/cc-safeguard.md)、
@@ -27,7 +30,7 @@
 
 | ID | 一句话 | 级别 | 状态 |
 |---|---|---|---|
-| P0-1 | Edit/Write 工具的 `file_path` 完全没判（数据已在采集层，只差 else 分支） | 策略 | ☐ |
+| P0-1 | Edit/Write 工具的 `file_path` 完全没判（数据已在采集层，只差 else 分支） | 策略 | ✓ |
 | P0-2 | builtin 只防"破坏"不防"泄露"：无网络外传/敏感读取规则 | 策略 | ☐ |
 | P0-3 | served 档 = 出题人自己判卷，对"上游作恶"零防护，需定位声明 | 策略 | ☐ |
 | P0-4 | 信任目录内写脚本 + 执行脚本 = 两步"正常命令"全量绕过 | 策略 | ☐ |
@@ -50,6 +53,7 @@
 | P1-7 | brush 词求值不展开 `NAME=~…` 里 `=` 之后的 `~`（真实 Bash 会展开）【已实证】 | 实现 | ✓ |
 | P1-8 | `raw_device_prefixes` 的 `\\.\physicaldrive` 匹配不到归一化路径（自解析层重构起是死配置） | 实现 | ☐ |
 | P1-9 | PS 前端把正斜杠 UNC `//server/share/x` 当当前盘根相对路径（反斜杠形态正确） | 实现 | ☐ |
+| P1-10 | `Monitor` 工具带 `command` 经 shell 执行，不在分派表里恒放行（裁决可达，只是没接）【已实证】 | 实现 | ☐ |
 | P2-1 | allow_seg 连 catastrophic_delete 一起豁免（宽放行规则无声关掉灾难拦截） | 取舍 | ✓ |
 | P2-2 | `eval` 字面量实参可低成本按 `sh -c` 同款递归（现为整条不判） | 取舍 | ✓ |
 | P2-3 | 项目外不规范临时目录：创建容易清理难（被拦），候选=命中说明带指引 / 会话态 rmdir 豁免 | 取舍 | ✓ |
@@ -58,7 +62,7 @@
 
 ## P0 策略级
 
-### ☐ TODO-P0-1 Edit/Write 工具的 `file_path` 判定
+### ✓ TODO-P0-1 Edit/Write 工具的 `file_path` 判定
 
 - **现状**：`judge_builtin`（`builtin.rs:43`）对非 Bash 工具无条件 `NotFlagged`（`// v1 只判 Bash`）。
 - **问题**：auto 模式下文件编辑是自动放行的操作。模型写 `~/.bashrc`、`~/.ssh/authorized_keys`、
@@ -70,6 +74,24 @@
 - **附带**：`cmd_excerpt`（`mod.rs:176`）只摘 `command` 字段，Edit/Write 的判定日志条目为空，
   需加 `file_path` 摘录。
 - **处置建议**：与规则 3 共用 `outside_trusted_write`（2026-12-21 起默认 `flag`）。
+- **已解决**（2026-12-24）：由 `2026-12-24-safeguards-edit-tools-design.md` 解决（实施计划
+  `2026-12-25-safeguards-edit-tools.md`，7 个任务）——新增编辑工具前端 `proxy/safeguards/edit_tools.rs`，
+  `rules::parse_tool` 的入参改成整个工具入参，`Write` / `Edit`（`file_path`）与 `NotebookEdit`
+  （`notebook_path`）各产出**一个 `Write` 动作**，走与 Bash 同一套规则 1 / 3、同一份 `allow` 与名单
+  （约束按 2026-12-24 用户裁定："整体的安全约束遵循对 bash 和 powershell 的约束"）。路径按 CC 文件
+  工具的**实测落点**求值，三处与直觉不同：① `~` 与前导 `~/` 展开到主目录（不处理则
+  `Write ~/.bashrc` 被当成项目内放行）；② Windows 上反斜杠是分隔符（`..\..\x` 退出项目目录）；
+  ③ Windows 上不带盘符的根路径（`\Users\…\x`）挂在当前盘根下。调试服务多一个 `platform` 快捷字段。
+  本机触发面：328 份会话记录里 4758 次带路径的 Edit / Write，新增拦截 90 次（1.9%），全部是启动目录
+  之外的写入；自动记忆（268 次）与计划文件（10 次）CC 不采纳裁决、照写（见「已声明盲区」）。
+  **"附带"一项不按原建议做**：`command` 字段不摘 `file_path`——目标路径已经在 `hits` 里，编辑工具的
+  日志行 `command="-"`，文件内容不进日志。回归测试：`edit_tools.rs` 全部 9 个（尤其
+  `tilde_prefix_expands_to_home_and_other_tilde_forms_are_literal`、
+  `windows_treats_backslash_as_separator_and_bare_root_as_current_drive`、
+  `home_dir_forms_are_normalized_not_concatenated`）、`rules.rs` 的
+  `edit_tools_are_judged_by_the_same_rules` / `edit_tools_and_bash_share_normalization_and_allow` /
+  `edit_tool_outside_write_in_log_mode_is_observed`、`mod.rs` 的
+  `edit_tools_are_logged_with_tool_name_and_dash_command`、`debug.rs` 的 `judge_dispatches_the_edit_tools`。
 
 ### ☐ TODO-P0-2 builtin 补"泄露/外传"规则
 
@@ -103,7 +125,8 @@
 
 ### ☐ TODO-P0-5 产品定位声明
 
-- **结论**：P0-1/P0-4 修复前，系统真实保证 = "确定性灾难护栏 + 行为遥测"，防手滑有效，
+- **结论**：P0-4 修复前（P0-1 已于 2026-12-24 关闭），系统真实保证 = "确定性灾难护栏 + 行为遥测"，
+  防手滑有效，
   防蓄意绕过成本≈0。
 - **方向**：设置页/文档写清定位，避免用户把"开了 safeguards"当成安全边界。
 
@@ -395,6 +418,18 @@ builtin 相对它的差集：
   实现在 `action_parser::mod.rs` 的 `eval_operand`：只对 `=` 之前是合法变量名、`=` 之后是 `~` /
   `~/` 的词展开主目录。回归测试：`registered_commands_end_to_end`（`dd of=~/.x`）。
 
+### ☐ TODO-P1-10 `Monitor` 工具带 `command` 经 shell 执行，不在分派表里【2026-12-24 新发现（编辑工具 spec 调研顺带）】
+
+- **现状**：`rules::parse_tool` 只认 `Bash` / `PowerShell` 与三个编辑工具（`Write` / `Edit` /
+  `NotebookEdit`），`Monitor` 恒 `NotFlagged`。
+- **实测**（2026-12-24，本地假端点，CC 2.1.332）：先回放一条 `ToolSearch`（`select:Monitor`）加载
+  工具，再回放一条 `Monitor` 调用（`command` 往临时目录写文件）并配 `flagged` 裁决 → CC 拒绝执行
+  （`Permission for this action was denied by the Claude Code auto mode classifier`），命令没有运行。
+  即裁决对 `Monitor` 可达，只是判定器没接——`Monitor.command` 里的破坏性命令现在零成本通过。
+- **方向**：把 `Monitor.command` 当一条 Bash 命令交给 bash 前端（分派表加一行）。动手前先探清：
+  它用哪个 shell（Windows 上是不是 Git Bash）、工作目录从哪来（跟不跟 Bash 工具的 `cd`）。
+- **优先级低**：`Monitor` 用得很少（本机 328 份会话记录里 3 次），且只能由模型主动调用。
+
 ---
 
 ## P2 设计取舍的改善建议
@@ -462,8 +497,15 @@ builtin 相对它的差集：
 
 ### 已声明盲区（不算缺陷，备查）
 
-动态目标不硬猜（`rm -rf $D` 跳过）、非 Bash / 非 PowerShell 工具（→ P0-1；PowerShell 工具已由
-2026-12-17 spec 落地判定）、alias/`xargs`/`find -exec`/另一门解释器内的脚本与写入/符号链接/间接写入
+动态目标不硬猜（`rm -rf $D` 跳过）、分派表之外的工具（`Read` / `Glob` / `Grep` / `Agent` / MCP 工具
+等——没有读规则；`PowerShell` 工具与 `Write` / `Edit` / `NotebookEdit` 已分别由 2026-12-17、
+2026-12-24 spec 落地判定）、alias/`xargs`/`find -exec`/另一门解释器内的脚本与写入/符号链接/间接写入
 （`cargo build`、`pnpm install` 等）、**整条命令解析失败**（2026-12-21 起放通：语法错、超深嵌套、
 包装命令选项区对不齐、`env -S` 专有转义、PS 语法包缺口、动态调用目标等触发 `Actions.error` 的
 形态——详见 `2026-12-15` spec §6 的 2026-12-21 注）。
+
+编辑工具前端（2026-12-24）另声明三条：**CC 不采纳服务器裁决的两类写入**——自动记忆文件与会话自己的
+计划文件，裁决是 `flagged` CC 也照写（假端点实测），网关看得到、拦不住，判定日志里会有落点在这两个
+目录下的 `flagged` 行但不代表真拦了；**在仓库子目录里启动的会话**——信任目录只有启动目录，用编辑
+工具改本仓库其他目录会被规则 3 拦（按既有约束，出路是 `allow` 或 settings 的 `additionalDirectories`）；
+**`Monitor` 工具**（→ P1-10）。

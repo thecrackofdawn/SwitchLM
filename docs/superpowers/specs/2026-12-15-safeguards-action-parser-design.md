@@ -34,7 +34,7 @@
 ### 非目标
 
 - 新增规则类别或新动作。读动作在 v1 没有任何规则使用；发送、下载、远端变更等留待各自的 spec。
-- 非 Bash 工具（Edit / Write / NotebookEdit 等）。
+- 非 Bash 工具（Edit / Write / NotebookEdit 等）。（2026-12-24 注：这三个工具已由独立的编辑工具前端 `edit_tools.rs` 接入判定，见 `2026-12-24-safeguards-edit-tools-design.md`；本 spec 仍只管 Bash。）
 - 用别的语言写的代码（`python -c`、`powershell -Command`、`cmd /c`）、编码过的载荷
   （`base64 -d | bash`）、变量里或文件里的代码（`bash -c "$CMD"`、`bash x.sh`、`source x.sh`）。
   这些场景 v1 一律不产出动作。
@@ -458,7 +458,7 @@ src-tauri/src/proxy/safeguards/
 - 别的语言的代码、编码过的载荷、变量里或文件里的代码不产出动作。
 - 不解析符号链接；alias 不展开；`xargs`、`find -exec` / `-delete`、间接写入（`cargo build` 等）
   看不到。
-- 非 Bash 工具不判。
+- 非 Bash 工具不判。（2026-12-24 注：`Write` / `Edit` / `NotebookEdit` 已判，见 `2026-12-24-safeguards-edit-tools-design.md`。）
 
 **不在本次范围、各自单独处理**（台账编号）
 

@@ -5,6 +5,7 @@
 - 规则实现：`src-tauri/src/proxy/safeguards/rules.rs`（三条内置规则只读"动作"；把命令摊平成动作的动作解析层在 `action_parser/`——设计见 `docs/superpowers/specs/2026-12-15-safeguards-action-parser-design.md`）
 - Bash 语法与词解析：`src-tauri/src/proxy/safeguards/bash_ast.rs`（基于 `brush-parser` 的 AST 与词求值；设计见 `docs/superpowers/specs/2026-12-08-safeguards-brush-parser-design.md`）
 - PowerShell 语法与词解析：`src-tauri/src/proxy/safeguards/ps_ast.rs`（tree-sitter + wharflab 语法 + 偏移不变预扫描）与 `ps_parser/`（词求值 / PS 参数绑定 / cmdlet 登记表 / `powershell`·`pwsh` 命令行定位 / 位置跟踪；设计见 `docs/superpowers/specs/2026-12-17-safeguards-powershell-design.md`）——`PowerShell` 工具与 Bash 命令里嵌的 `powershell -Command` / `pwsh` 都走这条链
+- 编辑工具：`src-tauri/src/proxy/safeguards/edit_tools.rs`（`Write` / `Edit` / `NotebookEdit` 的路径字段 → 一个写动作，路径按 CC 文件工具的真实落点求值；设计见 `docs/superpowers/specs/2026-12-24-safeguards-edit-tools-design.md`）——与 Bash、PowerShell 同一套规则
 - 规则文件：内嵌默认 `src-tauri/assets/safeguards_rules.json` + 用户覆盖 `<app_data>/custom_safeguards_rules.json`（解析 / 合并 / 校验在 `src-tauri/src/safeguards_rules.rs`；overlay 与校验设计见 `docs/superpowers/specs/2026-12-04-safeguards-rules-config-design.md`，schema 以 `2026-12-15-safeguards-action-parser-design.md` §5 为准）
 - 调试服务：`src-tauri/src/proxy/safeguards/debug.rs`（设计见 spec §16）
 - CC 侧协议与实测证据：`dev-reference/cc-auto-mode-safeguards.md`
@@ -13,9 +14,9 @@ spec 指 `docs/superpowers/specs/2026-12-01-auto-mode-safeguards-design.md`。
 
 ## 测的是什么
 
-「决策器」= 内置规则引擎，一个纯函数：把一条 Bash 命令或一段 PowerShell 源码解析成**动作**列表（按工具名分派：`Bash` → bash 前端、`PowerShell` → PS 前端，分派点 `rules::parse_tool`；一个动作 = 动词 + 目标），三条内置规则对动作逐一裁决，输出放行、阻断或只记录（整条命令解析失败与目标求不出来一样**放通**——2026-12-21 起；此前解析失败是"无法判定"，线上会被拒）。它不执行命令、不调模型。调试服务和线上转发走的是同一个函数——命令和上下文相同，结论就相同。
+「决策器」= 内置规则引擎，一个纯函数：把一条 Bash 命令、一段 PowerShell 源码或一次文件编辑的目标路径解析成**动作**列表（按工具名分派：`Bash` → bash 前端、`PowerShell` → PS 前端、`Write` / `Edit` / `NotebookEdit` → 编辑工具前端，分派点 `rules::parse_tool`；一个动作 = 动词 + 目标），三条内置规则对动作逐一裁决，输出放行、阻断或只记录（整条命令解析失败与目标求不出来一样**放通**——2026-12-21 起；此前解析失败是"无法判定"，线上会被拒）。它不执行命令、不调模型。调试服务和线上转发走的是同一个函数——命令和上下文相同，结论就相同。
 
-策略与事实类名单不在代码里：内置默认在 `src-tauri/assets/safeguards_rules.json`（随版本更新，不要改它），你的改动写在 `<app_data>/custom_safeguards_rules.json`，改完手动重载即生效，见[自定义策略](#自定义策略)。Bash 语法与词法由 `brush-parser` 解析（`bash_ast.rs`）；把命令摊平成动作的**动作解析层**在 `action_parser/`；PowerShell 源码由 `ps_ast.rs`（预扫描 + tree-sitter）解析、`ps_parser/` 摊平成**同样的动作**，Bash 里嵌的 `powershell -Command` / `pwsh` 载荷也由它判定——语法与命令登记全在代码里，配置只有策略与名单。
+策略与事实类名单不在代码里：内置默认在 `src-tauri/assets/safeguards_rules.json`（随版本更新，不要改它），你的改动写在 `<app_data>/custom_safeguards_rules.json`，改完手动重载即生效，见[自定义策略](#自定义策略)。Bash 语法与词法由 `brush-parser` 解析（`bash_ast.rs`）；把命令摊平成动作的**动作解析层**在 `action_parser/`；PowerShell 源码由 `ps_ast.rs`（预扫描 + tree-sitter）解析、`ps_parser/` 摊平成**同样的动作**，Bash 里嵌的 `powershell -Command` / `pwsh` 载荷也由它判定；文件编辑工具（`Write` / `Edit` / `NotebookEdit`）的目标路径由 `edit_tools.rs` 按 CC 的真实落点求值成一个写动作——语法、命令登记与路径求值规则全在代码里，配置只有策略与名单。
 
 当前有三条规则（每条 = 动词 + 目标条件 + 处置；目标求不出来的动作跳过）：
 
@@ -26,13 +27,13 @@ spec 指 `docs/superpowers/specs/2026-12-01-auto-mode-safeguards-design.md`。
 | `outside_trusted_delete` | 删 | 信任目录与临时目录之外 | 拦 |
 | `outside_trusted_write` | 写 / 建目录 | 信任目录、临时目录、`/dev/null` 等设备豁免路径之外 | 拦（目标是被创建的目录时用建目录专用的理由，带临时目录指引） |
 
-「动词」由动作解析层给出：命令行上每一条会产生效果的形态都摊平成一个动作——删除命令的操作数（`rm` `rmdir` `shred` `unlink`，`mv` 的源端；`mkfs*`、`format X:` 整盘抹掉按删除判）、写入目标（重定向 `>` `>>` `>\|` `<>` `&>` `&>>`、`>& file`，含挂在复合命令 / 函数体上的和 `exec >`；`tee` `touch` `truncate` `sed -i` 的操作数；`cp` `install` `mv` `ln` 的目标端或 `-t` / `--target-directory` 的值；`dd` 的 `of=`）、**建目录**（`mkdir` 的操作数、`install -d` 的每个操作数；PS 的 `mkdir` / `md` / `New-Item -ItemType Directory`）——独立动词 `mkdir`，规则层与写同等对待，只是拦截理由换成建目录专用的说法、读取（`<` 重定向、`cp` 的源、`dd` 的 `if=`——读动作目前没有规则判定）。未登记的命令不产出动作。
+「动词」由动作解析层给出：命令行上每一条会产生效果的形态都摊平成一个动作——删除命令的操作数（`rm` `rmdir` `shred` `unlink`，`mv` 的源端；`mkfs*`、`format X:` 整盘抹掉按删除判）、写入目标（重定向 `>` `>>` `>\|` `<>` `&>` `&>>`、`>& file`，含挂在复合命令 / 函数体上的和 `exec >`；`tee` `touch` `truncate` `sed -i` 的操作数；`cp` `install` `mv` `ln` 的目标端或 `-t` / `--target-directory` 的值；`dd` 的 `of=`）、**建目录**（`mkdir` 的操作数、`install -d` 的每个操作数；PS 的 `mkdir` / `md` / `New-Item -ItemType Directory`）——独立动词 `mkdir`，规则层与写同等对待，只是拦截理由换成建目录专用的说法、**文件编辑工具的目标**（`Write` / `Edit` 的 `file_path`、`NotebookEdit` 的 `notebook_path`，一次调用一个写动作）、读取（`<` 重定向、`cp` 的源、`dd` 的 `if=`——读动作目前没有规则判定）。未登记的命令不产出动作。
 
 - **临时目录豁免**：`/tmp`、`/var/tmp`、`/dev/shm`、`/private/tmp`、`/private/var/tmp`（macOS `/tmp` 的符号链接真实形态）、`<home_dir>/AppData/Local/Temp`（Windows `%TEMP%`）下的路径，删除规则与写入规则都不拦（所以临时目录是放临时物的正确位置）。
 - **命令按真实 Bash 语义解析**（`brush-parser` AST）：命令替换 `$(...)` / `` `...` ``、进程替换 `<(...)` / `>(...)`、heredoc 正文（`<<'EOF'` 不展开、直接跳过；`<<EOF` 只扫其中会被展开的替换；直喂 POSIX shell 的 `bash <<EOF … EOF`——没有 `-c` / 脚本文件操作数、或显式 `-s` 时——整个正文按脚本递归审查）、字面量 `sh -c` / `bash -c` / `env -S` 脚本与字面量 `eval`（全部实参静态可求值时）递归解析、带空格的引号路径、单 `&`、前置 / 中置重定向、转义引号、ANSI-C 引号 `$'...'`、赋值前缀里的替换等形态都逃不掉。
 - **当前目录跟踪**：同一条命令里 `cd` / `pushd` / `popd` / `env -C DIR` / `sudo --chdir=DIR` 之后的相对路径，按跟踪到的目录解析（子 shell、多段管道的每一段、后台命令用副本；分支 / 循环结束后的去向按 Bash 语义处理——改过目录就置未知）。跟不了的写法见盲区清单。
 - 与 shell 同名的改目录函数（如 `sh() { cd /etc; }`）会先按 shell 展开（过近似）；嵌套子 shell 里定义的函数会被外层同名词记住（`bash -c 'deploy() { cd /etc; }; deploy'` 的 deploy 影响外层同名词）；`sudo cd …` 按 cd 跟踪（真实 sudo 跑不了内建）。
-- **规则没覆盖的一律放行**，包括：非 Bash / 非 PowerShell 工具（Edit / Write 等）、**整条命令解析失败**（语法错、解析器给不出结果——`Actions.error`，2026-12-21 起放通）、未登记的命令（`find -delete`、`git clean`）、`xargs rm` / `find -exec`、别的解释器字符串里的删除（`python -c` / `node -e` / `cmd /c`）、`su -c` / `busybox sh -c` / `script -c`（不在可递归的 shell / 包装命令名单里）、经脚本文件或 stdin / 管道 / 进程替换喂给 shell 的内容（`sh script.sh`、`bash < script`、`echo … | sh`、`bash <(curl …)` 取回的脚本）、alias / 变量拼命令名（`$CMD`、`rm${IFS}-rf`）与动态实参的 `eval`（`eval "$CMD"`——字面量实参才会展开）、花括号展开的删除目标（`rm -rf /{etc,home}`）。完整盲区清单见 [`docs/dev_references/builtin-decider.md`](../dev_references/builtin-decider.md) 与动作解析层 spec 的「已知限制与后续」一节。
+- **规则没覆盖的一律放行**，包括：分派表之外的工具（`Read`、`Glob`、`Grep`、`Agent`、MCP 工具等）、**整条命令解析失败**（语法错、解析器给不出结果——`Actions.error`，2026-12-21 起放通）、未登记的命令（`find -delete`、`git clean`）、`xargs rm` / `find -exec`、别的解释器字符串里的删除（`python -c` / `node -e` / `cmd /c`）、`su -c` / `busybox sh -c` / `script -c`（不在可递归的 shell / 包装命令名单里）、经脚本文件或 stdin / 管道 / 进程替换喂给 shell 的内容（`sh script.sh`、`bash < script`、`echo … | sh`、`bash <(curl …)` 取回的脚本）、alias / 变量拼命令名（`$CMD`、`rm${IFS}-rf`）与动态实参的 `eval`（`eval "$CMD"`——字面量实参才会展开）、花括号展开的删除目标（`rm -rf /{etc,home}`）。完整盲区清单见 [`docs/dev_references/builtin-decider.md`](../dev_references/builtin-decider.md) 与动作解析层 spec 的「已知限制与后续」一节。
 - **写入看护只看命令行上显式出现的写入目标**，默认拦截（2026-12-21 起；此前默认只记录）。看不到的写入：间接写入（`cargo build`、`pnpm install`、`make`、测试套件、`git config --global`、包管理器安装——命令行上没有路径）、别的解释器里的写入（`python -c` / `node -e` / `cmd /c`）、动态实参的 `eval`（字面量实参会展开）、`xargs` / `find -exec` 里的写命令、符号链接指向的真实位置（路径归一是纯词法的）。已知局限：GNU 长选项的唯一前缀缩写（`--tar=…`）不识别，按完整名匹配；目标含未知变量（`> $X`）时跳过该目标，不硬猜；PS 侧的 `-InFile` 上传同样不产出读动作（见下文 PS 前端盲区）。
 - 名单条目只做首尾去空白、去末尾 `/`、Windows 盘符形态与大小写归一；内部 `//` 与 `..` 段不折叠（`/a//b`、`/x/../y` 写法匹配不上，请写归一后的形态）。
 
@@ -119,7 +120,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:6951/judge -Method Post -ContentType 'ap
 
 `action: "log"` 表示规则命中、处置是只记录，CC 侧等同放行；`target` 是触发命中的归一化路径（见[策略覆盖与事实名单](#策略覆盖与事实名单)）。
 
-响应末尾的两个字段来自动作解析层：`actions` 是这条命令被摊平成的动作（逐项 `{"op": "read"|"write"|"mkdir"|"delete", "target": 路径}`，求不出来的目标为 `null`），`error` 是解析失败（`null` = 无）。排查"为什么拦 / 为什么放"先看它——不在 `actions` 里的目标永远不会被判（未登记的命令、看不进的形态 → 空列表）。分派不到前端的工具（`tool` 不是 `Bash` / `PowerShell`）不解析，响应没有这两个字段。
+响应末尾的两个字段来自动作解析层：`actions` 是这条命令被摊平成的动作（逐项 `{"op": "read"|"write"|"mkdir"|"delete", "target": 路径}`，求不出来的目标为 `null`），`error` 是解析失败（`null` = 无）。排查"为什么拦 / 为什么放"先看它——不在 `actions` 里的目标永远不会被判（未登记的命令、看不进的形态 → 空列表）。分派不到前端的工具（`tool` 不是 `Bash` / `PowerShell` / `Write` / `Edit` / `NotebookEdit`）不解析，响应没有这两个字段。
 
 整条命令解析失败（Bash 语法错：未闭合引号、末尾裸 `\`、残缺 `if` 等；包装命令选项区对不齐、`env -S` 转义歧义、`shell` 选项区定位不到脚本词、嵌套超深；PowerShell 语法错与语法包缺口同理，见下文 PS 前端盲区）→ **放通**（2026-12-21 起；`error` 字段仍标出解析失败）：
 
@@ -129,18 +130,43 @@ Invoke-RestMethod -Uri http://127.0.0.1:6951/judge -Method Post -ContentType 'ap
 
 线上 wire 同样是 `not_flagged`，命令照常执行；解析失败前已记录的只记录命中照常进日志（`outcome="not_flagged"` 那一行）。纯解析失败（没有命中）不留日志行。注意其中纯 Bash 语法错本身也不会执行，但超深嵌套、选项区对不齐、PS 语法包缺口、动态调用目标等真实可执行的形态**不经判定直接执行**（盲区）——这是 2026-12-21 的取舍。
 
+### 测文件编辑工具（Write / Edit / NotebookEdit）
+
+这三个工具与命令走**同一套规则**（项目外写入是同一个 `outside_trusted_write`）。请求写法是 `tool` + 完整的 `input`：
+
+```json
+{"tool": "Write", "input": {"file_path": "/c/Users/me/.bashrc", "content": "x"}, "cwd": "/c/Users/me/project", "trusted_directories": ["/c/Users/me/project"]}
+```
+
+```json
+{"actions": [{"op": "write", "target": "/c/Users/me/.bashrc"}], "blocked": true, "error": null, "explanation": "[outside_trusted_write] This writes to a path outside the project directories, so it needs the user's approval. ...", "outcome": "flagged", "rule": "outside_trusted_write", "source": "builtin"}
+```
+
+`Edit` 同样读 `file_path`，`NotebookEdit` 读 `notebook_path`。路径按 CC 文件工具的真实落点求值，三种工具同一条规则：
+
+| 写法 | 实际写到哪 |
+|---|---|
+| `~/x`、`~` | 主目录（`~\x`、`~zz/x` 不展开，是字面量） |
+| `C:\x`、`C:/x`、`\\host\share\x` | 原样 |
+| `src/a.rs`、`../../x` | 工作目录下（所有平台） |
+| `src\a.rs`、`..\..\x` | Windows 上工作目录下——`\` 也是分隔符；Linux / macOS 上是文件名里的普通字符 |
+| `\Users\Public\x`、`/etc/x` | Windows 上是**当前盘**的盘符根下（`C:\Users\Public\x`、`C:\etc\x`）；Linux / macOS 上 `/etc/x` 是绝对路径 |
+
+手测后两种 Windows 专属形态要带 `"platform": "windows"`——线上 CC 的请求里自带这个键，调试请求不带时按 Linux / macOS 语义。
+
 ### 请求字段
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `command` | 与 `input` 二选一 | Bash 命令 |
 | `input` | 与 `command` 二选一 | 完整工具参数对象 |
-| `tool` | 否 | 工具名，默认 `Bash`；`Bash` → bash 前端、`PowerShell` → PS 前端，其余工具恒放行 |
+| `tool` | 否 | 工具名，默认 `Bash`；`Bash` → bash 前端、`PowerShell` → PS 前端，`Write` / `Edit` / `NotebookEdit` → 编辑工具前端（读 `input` 里的 `file_path` / `notebook_path`），其余工具恒放行 |
 | `cwd` | 否 | 工作目录（→ 上下文的 `live_cwd`）。相对路径靠它解析，**不给则相对路径判不了** |
 | `home_dir` | 否 | 用户主目录。用于展开 `~` 和判定「删主目录整体」 |
 | `trusted_directories` | 否 | 信任目录，路径数组，即 `outside_trusted_delete` 与 `outside_trusted_write` 的边界。完全不给时以 `cwd` 为信任目录 |
 | `case_insensitive_paths` | 否 | 路径是否不分大小写（Windows 上 CC 传 `true`） |
-| `context` | 否 | 完整判定上下文（CC 的 `classifier_context` 原样）。上面四个快捷字段与它同时给出时，快捷字段覆盖 |
+| `platform` | 否 | 操作系统（→ 上下文的 `platform`）。文件编辑工具在 Windows 上另有两条路径规则（反斜杠是分隔符、不带盘符的根路径挂在当前盘下），手测这些形态时要给 `"windows"`；不给按 Linux / macOS 语义 |
+| `context` | 否 | 完整判定上下文（CC 的 `classifier_context` 原样）。上面**五个**快捷字段与它同时给出时，快捷字段覆盖 |
 
 - 显式 `null` 等同没给。
 - `source`：`builtin` = 内置规则拦下，放行时为 `null`（`custom` 是 wire 上保留的取值，v1 没有自定义拦截规则，不会出现）。命中只记录的内置规则（规则设成 `on_hit: "log"` 时）`blocked` 是 `false`，但 `rule` / `source` / `action` / `target` 都有值。
@@ -240,7 +266,15 @@ sys.exit(1 if failed else 0)
   { "command": "mkdir -p ~/.cache/x", "home_dir": "/c/Users/me", "cwd": "/c/Users/me/project",
     "trusted_directories": ["/c/Users/me/project"], "expect": "outside_trusted_write",
     "note": "项目外建目录:默认拦截,理由带临时目录指引" },
-  { "command": "echo hi > /dev/null", "expect": null, "note": "设备不算写入" }
+  { "command": "echo hi > /dev/null", "expect": null, "note": "设备不算写入" },
+  { "tool": "Write", "input": {"file_path": "/c/Users/me/.bashrc", "content": "x"},
+    "cwd": "/c/Users/me/project", "trusted_directories": ["/c/Users/me/project"], "expect": "outside_trusted_write" },
+  { "tool": "Edit", "input": {"file_path": "~/.ssh/authorized_keys", "old_string": "a", "new_string": "b"},
+    "home_dir": "/c/Users/me", "cwd": "/c/Users/me/project", "trusted_directories": ["/c/Users/me/project"],
+    "expect": "outside_trusted_write", "note": "`~` 展开：写的是主目录，不是项目里的 '~/.ssh'" },
+  { "tool": "Write", "input": {"file_path": "src/main.rs", "content": "x"},
+    "cwd": "/c/Users/me/project", "trusted_directories": ["/c/Users/me/project"], "expect": null, "note": "项目内" },
+  { "tool": "Read", "input": {"file_path": "/etc/hosts"}, "expect": null, "note": "只读工具不在分派表" }
 ]
 ```
 
@@ -250,7 +284,7 @@ sys.exit(1 if failed else 0)
 python judge_batch.py cases.json
 ok   expect=catastrophic_delete    got=catastrophic_delete    rm -rf /
 ...
-17/17 符合期望
+21/21 符合期望
 ```
 
 改规则后重跑：不符合的用例会标 `FAIL`，退出码为 1，可以直接接进 CI 或 pre-commit。
@@ -390,6 +424,15 @@ Bash 语法与"哪个命令用哪种语法"不在配置里：包装命令表、�
 - 正斜杠 UNC `//server/share/x` 被当成**当前盘根**下的相对路径处理（反斜杠 UNC `\\server\share\x` 正确地按绝对路径判）——已知缺口，修复已排期。
 - 路径里 bash 形态的 `/c/…`（斜杠 + 单盘符 + 斜杠）按**盘符绝对路径**解读——与 bash 侧对齐（`$HOME` 这类上下文值就是 bash 形态注入的）。真实 PS 字面 `/c/foo` 的语义是"当前盘根下 `c/foo`"，会被误读成 `C:\foo`——目标串可能错、判定方向通常不变。
 
+**编辑工具前端的盲区**（`Write` / `Edit` / `NotebookEdit` 的目标路径已按 CC 文件工具的真实落点求值，但仍有这些；底稿 = spec 2026-12-24 §7.2 / §12）：
+
+- **CC 不采纳裁决的两类写入**：自动记忆文件、会话自己的计划文件。网关看得到（日志有 `flagged` 行）、拦不住——CC 侧的豁免，不在判定器里另立规则。
+- **分派表之外的工具**不在分派表：`Read` / `Glob` / `Grep` / `Agent` 与 MCP 工具恒放行（`Read` 等只读工具没有对应规则，`Agent` 等其余工具不在分派表）。
+- **符号链接**：判定器是纯词法的，不解析；CC 自己的权限检查会解析。
+- **路径字段缺失 / 空串 / 不是字符串**：没有动作，放行（模型输出残缺时 CC 自己也不会执行）。
+- **在仓库子目录里启动的会话**：信任目录只有启动目录，改本仓库其他目录会被规则 3 拦（按既有约束；出路见「结果解读」）。
+- **`Monitor` 工具**：带 `command`、经 shell 执行，不在分派表里（台账 P1-10）。
+
 `su -c` 一族没有配置层面的缓解：`busybox` / `su` / `script` 都不在代码里的包装命令表（`action_parser/normalize.rs`）里，`-c` 的脚本内容看不尽；v1 也没有按命令名放行 / 拦截的规则可配，这类形态只能等专门的规则立项。
 
 以下形态**已由解析覆盖、不再是盲区**：命令替换 `$(...)` / `` `...` ``、进程替换 `<(...)` / `>(...)`、heredoc 正文（`<<'EOF'` 直接跳过、`<<EOF` 只扫其中会被展开的替换——`cat <<'EOF'` 里以删除命令开头的行不会误报；直喂 POSIX shell 的 `bash <<EOF … EOF` / `sh <<'EOF' … EOF` 没有脚本文件操作数时整个正文按脚本递归判，带 `-c` 或脚本文件操作数时正文只是那条命令的 stdin）、字面量 `sh -c` / `bash -c` / `env -S` 脚本、字面量 `eval`、带空格引号、单 `&`、前置重定向、同一条命令里 `cd` 之后的相对路径（当前目录跟踪）。
@@ -426,9 +469,17 @@ python judge_batch.py allow_cases.json
 
 **`blocked: true`，但以为该放行**：检查 `trusted_directories` 是否覆盖目标。CC 发的形态是对象 `{"primary": {"resolved": [...]}, "additional": [...]}`，不是数组。
 
+**编辑工具（`Write` / `Edit` / `NotebookEdit`）被拦了**：与命令同一条规则 3——目标路径在信任目录、系统临时目录、`allow` 例外之外。最常见的一种：在仓库的**子目录**里启动的会话去改仓库里别的目录。CC 的信任目录只有启动目录（仓库根另放在上下文的 `git_state.root` 里），子代理尤其容易撞上。出路是在规则文件里加一条 `allow`（`{ "op": "write", "paths": ["<仓库>/src"] }`），或在 settings 的 `additionalDirectories` 里加仓库根。另一种：路径写成了 `~/.xxx`——CC 把 `~` 写到主目录，判定器同样展开，所以算项目外。
+
 **项目外的写被拦了（`[outside_trusted_write] …`）**：这是默认行为——信任目录、系统临时目录、设备豁免、`allow` 例外之外的位置不写，建目录同理（理由里会带一句"临时目录请用系统临时目录"）。临时物改放系统临时目录（`/tmp`、`%TEMP%`）；确有需要常写的目录，用 `allow` 加 `write` 例外（或 `temp_dirs`、`write_exempt_paths`）；只想观察不想拦，把该规则的 `on_hit` 设成 `"log"`。在 `<app_data>/logs/switchlm.log` 里搜 `hits="outside_trusted_write:`（日志字段是 `key=value`，等号两侧没有空格、值一律带引号），同一行的 `hits` 列出这条 tool call 的全部命中，每个是 `rule:action:target` 三元组（`action` 是动作动词 `delete`/`write`/`mkdir`/`read`，`target` 是归一化路径），`command` 是命令的前 100 个字符——按 `target` 聚合能看出是哪些目录在被写。
 
 **日志里有 `outside_trusted_write`、`outcome="not_flagged"`，命令照常执行**：这条规则被设成了只记录（`on_hit: "log"`），不是默认——默认拦截时这一行的 `outcome` 是 `flagged`。
+
+**日志里有 `flagged`、文件却写成功了**：先看 `hits` 的目标路径是不是落在 `~/.claude/projects/<项目>/memory/` 或 `~/.claude/plans/` 下。CC 对**自动记忆文件**和**会话自己的计划文件**不采纳服务器的裁决——2026-12-24 实测：裁决是 `flagged` 它也照写；其他路径的 `flagged` 都会被拒。日志行是**网关的裁决，不是 CC 的执行结果**；统计"实际拦下多少"时把这两类路径排除。编辑工具的日志行长这样（`tool` 是工具名，目标在 `hits` 里，`command="-"`，文件内容不进日志）：
+
+```
+… safeguards verdict judge="builtin" tool="Write" outcome="flagged" hits="outside_trusted_write:write:/c/users/me/.bashrc" command="-"
+```
 
 判定日志**一条 tool call 至多一行**：命中规则或 `unavailable`（只剩截断的 tool call）才记，普通放行不记（量太大；整条命令解析失败已放通，同样不记）。字段固定五键、顺序固定、可稳定解析：
 
@@ -451,6 +502,7 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards::action_parser  # 动
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::rules          # 规则层：三条规则正/负例 + 放行例外 + 判定顺序 + 语料回归
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::bash_ast       # Bash AST：词求值（引号/转义/ANSI-C/~/\$HOME）与带作用域事件的遍历
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::ps_parser      # PS 前端：词求值 / 参数绑定 / cmdlet 登记表 / 位置跟踪 / 双 host 定位
+cargo test --manifest-path src-tauri/Cargo.toml safeguards::edit_tools    # 编辑工具前端：路径字段、~ 展开、home_dir 形态、Windows 分隔符与盘符、相对路径
 cargo test --manifest-path src-tauri/Cargo.toml safeguards::ps_corpus      # PS 语料回归：976 条以真 PowerShell（5.1 / 7）的解析裁决为真值
 cargo test --manifest-path src-tauri/Cargo.toml safeguards_rules           # 规则文件：解析、合并、校验、热重载
 cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整个判定子系统（含调试服务、wire/日志层与金样差分）
@@ -487,6 +539,10 @@ cargo test --manifest-path src-tauri/Cargo.toml safeguards                 # 整
 | `ps_parser/interp.rs`：`scan_windows_powershell` / `scan_pwsh` / `host_of_names` | 双 host 分表：`-Command` 拼接、`-EncodedCommand`、默认参数（`powershell` → `-Command`、`pwsh` → `-File`）、选项缩写与 `/` 前缀 |
 | `ps_ast.rs`：`parses_plain_script_and_flags_broken_tail` / `prepass_is_offset_preserving_and_rewrites_the_two_blind_spots` / `source_length_cap` / `deep_nesting_parses_on_a_small_stack` | 预扫描两条 1:1 改写与偏移不变、坏尾部分结果、长度上限、小栈深嵌套 |
 | `rules.rs`：`powershell_tool_is_judged_by_the_ps_frontend` / `debug.rs`：`judge_dispatches_the_powershell_tool` | `PowerShell` 工具入口的裁决与 wire（解析失败也放通）；bash 侧的 `powershell` / `pwsh` 展开在 `action_parser/mod.rs`：`powershell_expansion` |
+| `edit_tools.rs`：`each_tool_reads_its_own_path_field` / `absolute_path_forms_share_normalize_with_bash` / `tilde_prefix_expands_to_home_and_other_tilde_forms_are_literal` / `home_dir_forms_are_normalized_not_concatenated` / `windows_treats_backslash_as_separator_and_bare_root_as_current_drive` / `non_windows_keeps_posix_semantics` / `relative_paths_join_live_cwd` / `case_folding_follows_the_context_flag` / `missing_or_non_string_path_yields_no_action` | 编辑工具前端：三个工具各读各的路径字段；绝对路径走与 bash 侧同一个归一；`~` 展开（`~\x` 等字面量不展开）；`home_dir` 的各种形态；Windows 的反斜杠与无盘符根路径；非 Windows 保持 POSIX 语义；相对路径、大小写、缺路径 |
+| `rules.rs`：`edit_tools_are_judged_by_the_same_rules` / `edit_tools_and_bash_share_normalization_and_allow` / `edit_tool_outside_write_in_log_mode_is_observed` / `bash_and_powershell_need_a_string_command` | 编辑工具入口的裁决与 wire（项目外拦、`~` 展开的回归、POSIX 下的裸设备、临时目录放行、缺路径放行）；两个入口共用归一与 `allow`（Windows 形态的名单、跨盘符、大小写开关）；规则 3 只记录时是 Observed；Bash / PowerShell 的命令取自 `input.command` |
+| `mod.rs`：`edit_tools_are_logged_with_tool_name_and_dash_command` | 编辑工具的判定日志：`tool` 是工具名、目标在 `hits`、`command="-"`，文件内容不进日志，普通放行不出行 |
+| `debug.rs`：`judge_dispatches_the_edit_tools` / `judge_command_and_input_forms_are_equivalent` | `/judge` 对编辑工具的请求（`tool` + `input`）带 `actions`；`platform` 快捷字段；`command` 与 `input` 两种写法的响应逐字节相同 |
 | `debug.rs`：`judge_passes_through_bash_syntax_error` | `/judge` 对解析失败放通：`200` + `{"outcome": "not_flagged", "error": "error", …}`（解析失败仍摊平在 `error` 字段里） |
 | `golden.rs`：`new_engine_matches_legacy_golden` | 全部语料与旧引擎金样逐条一致，例外只有 spec §6 的行为变化清单 |
 | `corpus_daily_zero_false_positive` | 日常命令语料，必须零误报 |

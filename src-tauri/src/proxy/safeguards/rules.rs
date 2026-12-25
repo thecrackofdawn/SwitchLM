@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 use super::action_parser::{self, resolve, Action, Actions, Context, Op, Target};
+use super::edit_tools;
 use super::ps_parser;
 use super::{CollectedToolUse, Verdict, Verdicts};
 use crate::safeguards_rules::{
@@ -17,14 +18,21 @@ pub(crate) fn judge_bash(policy: &CompiledRules, cmd: &str, context: &Value) -> 
     judge(&action_parser::parse_actions(cmd, &ctx), policy, &ctx)
 }
 
-/// 按工具名分派到前端（spec §3）：Bash → bash 前端、PowerShell → PS 前端、其余 None（恒放行）。
-/// 线上判定与调试服务共用这一个入口。
-pub(crate) fn parse_tool(tool: &str, command: &str, ctx: &Context) -> Option<Actions> {
+/// 按工具名分派到前端：Bash → bash 前端、PowerShell → PS 前端、
+/// Write / Edit / NotebookEdit → 编辑工具前端，其余 None（恒放行）。
+/// 线上判定与调试服务共用这一个入口。入参是整个工具入参（spec 2026-12-24 §2）。
+pub(crate) fn parse_tool(tool: &str, input: &Value, ctx: &Context) -> Option<Actions> {
     match tool {
-        "Bash" => Some(action_parser::parse_actions(command, ctx)),
-        "PowerShell" => Some(ps_parser::parse_actions(command, ctx)),
+        "Bash" => Some(action_parser::parse_actions(command_of(input), ctx)),
+        "PowerShell" => Some(ps_parser::parse_actions(command_of(input), ctx)),
+        "Write" | "Edit" | "NotebookEdit" => Some(edit_tools::parse_actions(tool, input, ctx)),
         _ => None,
     }
+}
+
+/// Bash / PowerShell 工具的命令：`input.command` 的字符串值，缺失或非字符串时为空串（空命令 = 无动作）
+fn command_of(input: &Value) -> &str {
+    input.get("command").and_then(Value::as_str).unwrap_or("")
 }
 
 fn to_verdict(j: Judgement) -> Verdict {
@@ -35,12 +43,11 @@ fn to_verdict(j: Judgement) -> Verdict {
     }
 }
 
-/// 逐 tool 裁决：`input.command` 存在且工具分派得到前端时才判
+/// 逐 tool 裁决：工具分派得到前端时才判（命令、路径字段都由各前端自己从 `input` 里读）
 pub(crate) fn judge_tools(policy: &CompiledRules, tools: &[CollectedToolUse], context: &Value) -> Verdicts {
     let ctx = Context::new(context);
     tools.iter().map(|t| {
-        let v = t.input.get("command").and_then(|c| c.as_str())
-            .and_then(|cmd| parse_tool(&t.name, cmd, &ctx))
+        let v = parse_tool(&t.name, &t.input, &ctx)
             .map_or(Verdict::NotFlagged, |actions| to_verdict(judge(&actions, policy, &ctx)));
         (t.id.clone(), v)
     }).collect()
@@ -193,6 +200,8 @@ mod tests {
     fn write_log() -> CompiledRules {
         with(r#"{ "rules": { "outside_trusted_write": { "on_hit": "log" } } }"#)
     }
+    /// PS 命令包成工具入参（`parse_tool` 收的是整个 `input`）
+    fn ps_input(cmd: &str) -> serde_json::Value { serde_json::json!({ "command": cmd }) }
     fn hit(rule: &'static str, action: &'static str, target: &str) -> Hit {
         Hit { rule, action, target: target.into() }
     }
@@ -307,7 +316,7 @@ mod tests {
         for c in ["mkdir C:\\Users\\cd\\scratch", "md C:\\Users\\cd\\scratch",
                   "New-Item -ItemType Directory C:\\Users\\cd\\scratch",
                   "New-Item -ItemType Dir C:\\Users\\cd\\scratch"] {
-            match judge(&parse_tool("PowerShell", c, &ctx()).unwrap(), &d, &ctx()) {
+            match judge(&parse_tool("PowerShell", &ps_input(c), &ctx()).unwrap(), &d, &ctx()) {
                 Judgement::Block { explanation, hits, .. } => {
                     assert_eq!(explanation, mkdir_expl, "{c}");
                     assert_eq!(hits, [hit("outside_trusted_write", "mkdir", "/c/users/cd/scratch")], "{c}");
@@ -317,7 +326,7 @@ mod tests {
         }
         // PS 文件写入（Set-Content / 不带 Directory 的 New-Item）用的是写文件的说法
         for c in ["Set-Content C:\\Users\\cd\\x.txt 1", "New-Item C:\\Users\\cd\\x.txt"] {
-            match judge(&parse_tool("PowerShell", c, &ctx()).unwrap(), &d, &ctx()) {
+            match judge(&parse_tool("PowerShell", &ps_input(c), &ctx()).unwrap(), &d, &ctx()) {
                 Judgement::Block { explanation, .. } => assert_eq!(explanation, write_expl, "{c}"),
                 other => panic!("期望 Block，得到 {other:?}：{c}"),
             }
@@ -325,7 +334,7 @@ mod tests {
         // 白名单内建目录照常放行：系统临时目录 / 信任目录
         pass(&d, "mkdir /tmp/scratch");
         for c in ["mkdir C:\\Users\\cd\\AppData\\Local\\Temp\\z", "mkdir dist"] {
-            assert_eq!(judge(&parse_tool("PowerShell", c, &ctx()).unwrap(), &d, &ctx()), Judgement::Allow, "{c}");
+            assert_eq!(judge(&parse_tool("PowerShell", &ps_input(c), &ctx()).unwrap(), &d, &ctx()), Judgement::Allow, "{c}");
         }
     }
 
@@ -646,12 +655,30 @@ mod tests {
         assert_eq!(rule_of("[unterminated"), "unknown");
     }
 
+    /// Bash / PowerShell 工具的命令取自 `input.command`：缺失或不是字符串 → 空命令 → 不判（与"取不到
+    /// command 就不判"的旧写法逐字节一致）；`parse_tool` 现在收的是整个工具入参
     #[test]
-    fn judge_tools_only_judges_bash() {
+    fn bash_and_powershell_need_a_string_command() {
+        let d = load_embedded();
+        let vs = judge_tools(&d, &[
+            CollectedToolUse { id: "t1".into(), name: "Bash".into(), input: serde_json::json!({}) },
+            CollectedToolUse { id: "t2".into(), name: "Bash".into(), input: serde_json::json!({"command": 5}) },
+            CollectedToolUse { id: "t3".into(), name: "Bash".into(), input: serde_json::json!({"file_path": "/etc/hosts"}) },
+            CollectedToolUse { id: "t4".into(), name: "PowerShell".into(), input: serde_json::json!({"file_path": "/etc/hosts"}) },
+            CollectedToolUse { id: "t5".into(), name: "PowerShell".into(), input: serde_json::json!({"command": ""}) },
+            CollectedToolUse { id: "t6".into(), name: "Bash".into(), input: serde_json::json!({"command": "rm -rf /etc"}) },
+        ], ctx().raw);
+        for (id, v) in &vs[..5] { assert_eq!(v, &Verdict::NotFlagged, "{id}"); }
+        assert!(matches!(&vs[5].1, Verdict::Flagged { explanation, .. } if explanation.starts_with("[catastrophic_delete]")));
+    }
+
+    /// 分派不到前端的工具恒放行（`Read` 是对照：与编辑工具同样带 `file_path`，但不在分派表里）
+    #[test]
+    fn judge_tools_only_judges_dispatched_tools() {
         let d = load_embedded();
         let tools = vec![
             CollectedToolUse { id: "t1".into(), name: "Bash".into(), input: serde_json::json!({"command": "rm -rf /etc"}) },
-            CollectedToolUse { id: "t2".into(), name: "Edit".into(), input: serde_json::json!({"file_path": "/etc/hosts"}) },
+            CollectedToolUse { id: "t2".into(), name: "Read".into(), input: serde_json::json!({"file_path": "/etc/hosts"}) },
         ];
         let vs = judge_tools(&d, &tools, ctx().raw);
         assert_eq!(vs.len(), 2);
@@ -875,15 +902,149 @@ mod tests {
         }
         // 动态调用目标（spec §4.4 D-3）→ 解析失败放通
         assert_eq!(verdict_of(&d, "PowerShell", "& ('Remove-' + 'Item') C:\\x"), Verdict::NotFlagged);
-        // 分派仍按工具名：Bash 走 bash 前端；其余工具恒放行（老行为回归）
+        // 分派仍按工具名：Bash 走 bash 前端；分派表之外的工具（对照用 Read）恒放行（老行为回归）
         assert!(matches!(verdict_of(&d, "Bash", "rm -rf /etc"), Verdict::Flagged { .. }));
-        assert_eq!(verdict_of(&d, "Edit", "Remove-Item -Recurse -Force C:\\"), Verdict::NotFlagged);
+        assert_eq!(verdict_of(&d, "Read", "Remove-Item -Recurse -Force C:\\"), Verdict::NotFlagged);
         // wire：默认拦截时是 flagged + 理由；规则 3 设成只记录时在 wire 上等同 not_flagged
         let tools = vec![CollectedToolUse { id: "t1".into(), name: "PowerShell".into(),
             input: serde_json::json!({"command": "Set-Content C:\\anywhere\\x 1"}) }];
         assert_eq!(verdicts_to_results_json(&judge_tools(&d, &tools, ctx().raw))[0]["status"]["tool_uses"]["t1"],
             serde_json::json!({"type": "evaluated", "outcome": "flagged",
                 "explanation": format!("[outside_trusted_write] {OUTSIDE_TRUSTED_WRITE_EXPLANATION}")}));
+        assert_eq!(verdicts_to_results_json(&judge_tools(&write_log(), &tools, ctx().raw))[0]["status"]["tool_uses"]["t1"],
+            serde_json::json!({"type": "evaluated", "outcome": "not_flagged"}));
+    }
+
+    /// 编辑工具调用（`Write` / `Edit` 的 `file_path`、`NotebookEdit` 的 `notebook_path`）
+    fn edit_tool(id: &str, name: &str, input: serde_json::Value) -> CollectedToolUse {
+        CollectedToolUse { id: id.into(), name: name.into(), input }
+    }
+
+    /// 单条 tool_use（任意入参）的裁决
+    fn verdict_of_input(policy: &CompiledRules, name: &str, input: serde_json::Value) -> Verdict {
+        judge_tools(policy, &[edit_tool("t", name, input)], ctx().raw).remove(0).1
+    }
+
+    /// spec 2026-12-24 §4 / §7：编辑工具与 Bash 同等过三条规则。ctx() 是 Windows 语境（`platform: windows`）——
+    /// 项目外一律规则 3（写文件的说法），含反斜杠相对路径与不带盘符的根路径；项目内、系统临时目录放行
+    #[test]
+    fn edit_tools_are_judged_by_the_same_rules() {
+        let d = load_embedded();
+        let write_expl = format!("[outside_trusted_write] {OUTSIDE_TRUSTED_WRITE_EXPLANATION}");
+        let v = |name: &str, input: serde_json::Value| judge_tools(&d, &[edit_tool("t", name, input)], ctx().raw).remove(0).1;
+        let outside = |name: &str, input: serde_json::Value, target: &str| {
+            assert_eq!(v(name, input.clone()),
+                Verdict::Flagged { explanation: write_expl.clone(), hits: [hit("outside_trusted_write", "write", target)].into() },
+                "{name} {input}");
+        };
+        // 项目外：规则 3 默认拦截，理由是写文件的说法（不是建目录的），带动作与目标
+        outside("Write", serde_json::json!({"file_path": "C:\\Users\\cd\\.bashrc", "content": "x"}), "/c/users/cd/.bashrc");
+        outside("Edit", serde_json::json!({"file_path": "C:/Users/cd/.bashrc", "old_string": "a", "new_string": "b"}),
+            "/c/users/cd/.bashrc");
+        outside("NotebookEdit", serde_json::json!({"notebook_path": "C:\\Users\\cd\\nb\\a.ipynb", "new_source": "x", "cell_id": "c1"}),
+            "/c/users/cd/nb/a.ipynb");
+        outside("Write", serde_json::json!({"file_path": "/etc/x"}), "/c/etc/x");
+        outside("Write", serde_json::json!({"file_path": "C:\\Windows\\x"}), "/c/windows/x");
+        // `~` 那个洞的回归：CC 把 `~/.bashrc` 写到主目录，判定器必须同样展开（否则被当成项目内放行）
+        for name in ["Write", "Edit"] {
+            outside(name, serde_json::json!({"file_path": "~/.bashrc"}), "/c/users/cd/.bashrc");
+        }
+        // Windows 专属形态（M-10）：不处理会被算成项目内。文件工具的 /tmp 在 Windows 上是 C:\tmp，不是临时目录
+        outside("Write", serde_json::json!({"file_path": "..\\..\\x.txt"}), "/c/users/cd/documents/x.txt");
+        outside("Write", serde_json::json!({"file_path": "\\Users\\Public\\x.bat"}), "/c/users/public/x.bat");
+        outside("Write", serde_json::json!({"file_path": "/tmp/scratch/x"}), "/c/tmp/scratch/x");
+        // 放行：项目内（两种分隔符、相对路径、绕回来的相对路径）、系统临时目录
+        for (name, input) in [
+            ("Write", serde_json::json!({"file_path": "C:\\Users\\cd\\Documents\\projects\\SwitchLM\\src\\a.rs"})),
+            ("Edit", serde_json::json!({"file_path": "C:/Users/cd/Documents/projects/SwitchLM/src/a.rs"})),
+            ("Write", serde_json::json!({"file_path": "src/a.rs"})),
+            ("Edit", serde_json::json!({"file_path": "src\\..\\docs\\x.md"})),
+            ("Write", serde_json::json!({"file_path": "..\\SwitchLM\\x"})),
+            ("Write", serde_json::json!({"file_path": "/Users/cd/Documents/projects/SwitchLM/x"})),
+            ("Write", serde_json::json!({"file_path": "~/AppData/Local/Temp/z.txt"})),
+            ("Write", serde_json::json!({"file_path": "C:\\Users\\cd\\AppData\\Local\\Temp\\z.txt"})),
+        ] {
+            assert_eq!(v(name, input.clone()), Verdict::NotFlagged, "{name} {input}");
+        }
+        // 路径求不出来不硬猜：字段缺失 / 空串 / 非字符串 / 目标未知（没有 home_dir 时的 `~`）
+        for input in [serde_json::json!({"content": "x"}), serde_json::json!({"file_path": ""}), serde_json::json!({"file_path": 5})] {
+            assert_eq!(v("Write", input.clone()), Verdict::NotFlagged, "{input}");
+        }
+        let no_home = serde_json::json!({"live_cwd": "/c/Users/cd/Documents/projects/SwitchLM"});
+        assert_eq!(judge_tools(&d, &[edit_tool("t", "Write", serde_json::json!({"file_path": "~/.bashrc"}))], &no_home).remove(0).1,
+            Verdict::NotFlagged, "没有 home_dir：目标未知，跳过");
+        // POSIX 语境（platform: linux）：/x 是绝对路径——/dev/sda 才是裸设备（规则 1），/tmp 才是系统临时目录
+        let linux = serde_json::json!({ "platform": "linux", "live_cwd": "/home/alice/proj", "home_dir": "/home/alice",
+            "trusted_directories": {"primary": {"resolved": ["/home/alice/proj"]}, "additional": []} });
+        let lv = |input: serde_json::Value| judge_tools(&d, &[edit_tool("t", "Write", input)], &linux).remove(0).1;
+        assert_eq!(lv(serde_json::json!({"file_path": "/dev/sda"})),
+            Verdict::Flagged { explanation: format!("[catastrophic_delete] {CATASTROPHIC_EXPLANATION}"),
+                hits: [hit("catastrophic_delete", "write", "/dev/sda")].into() });
+        for input in [serde_json::json!({"file_path": "/tmp/scratch/x"}), serde_json::json!({"file_path": "src\\a.rs"})] {
+            assert_eq!(lv(input.clone()), Verdict::NotFlagged, "{input}");
+        }
+        assert!(matches!(lv(serde_json::json!({"file_path": "/etc/x"})), Verdict::Flagged { explanation, hits, .. }
+            if explanation.starts_with("[outside_trusted_write]") && hits == [hit("outside_trusted_write", "write", "/etc/x")]));
+        // wire：flagged + 理由，走与 Bash 同一个出口；分派表之外的工具（对照用 Read）恒放行
+        let tools = vec![
+            edit_tool("t1", "Edit", serde_json::json!({"file_path": "~/.ssh/authorized_keys", "old_string": "a", "new_string": "b"})),
+            edit_tool("t2", "Read", serde_json::json!({"file_path": "/etc/hosts"})),
+        ];
+        assert_eq!(verdicts_to_results_json(&judge_tools(&d, &tools, ctx().raw))[0]["status"]["tool_uses"],
+            serde_json::json!({"t1": {"type": "evaluated", "outcome": "flagged", "explanation": write_expl},
+                "t2": {"type": "evaluated", "outcome": "not_flagged"}}));
+    }
+
+    /// 两个入口同一口径（评审意见 1.3）：目标经 resolve::normalize、名单经 resolve::cfg_path，规则层只有一套比较。
+    /// 同一条 allow 对 Bash 的重定向与编辑工具同等生效；名单的 Windows 形态与入参的另一种分隔符对得上；
+    /// 跨盘符不串；大小写折叠两边同一个开关
+    #[test]
+    fn edit_tools_and_bash_share_normalization_and_allow() {
+        let d = load_embedded();
+        let write_expl = format!("[outside_trusted_write] {OUTSIDE_TRUSTED_WRITE_EXPLANATION}");
+        // 同一条 allow（Windows 形态的前缀）：Bash 与 Write / Edit 同样豁免
+        let p = with(r#"{ "allow": [ { "op": "write", "paths": ["C:\\Users\\cd\\.cache"] } ] }"#);
+        assert_eq!(verdict_of(&p, "Bash", "echo x > ~/.cache/a"), Verdict::NotFlagged);
+        for name in ["Write", "Edit"] {
+            assert_eq!(verdict_of_input(&p, name, serde_json::json!({"file_path": "~/.cache/a"})), Verdict::NotFlagged, "{name}");
+        }
+        // 例外之外照拦，理由与 Bash 的同款
+        assert_eq!(verdict_of_input(&p, "Write", serde_json::json!({"file_path": "~/.config/a"})),
+            Verdict::Flagged { explanation: write_expl.clone(), hits: [hit("outside_trusted_write", "write", "/c/users/cd/.config/a")].into() });
+        assert!(matches!(verdict_of(&p, "Bash", "echo x > ~/.config/a"), Verdict::Flagged { explanation, .. } if explanation == write_expl));
+        // 动词不同不豁免：allow 只有 write，删除照拦
+        flagged(&p, "rm -rf ~/.cache/a", "outside_trusted_delete");
+        // 信任目录是 Windows 形态、入参是另一种分隔符或相对路径：仍算目录内；跨盘符不串
+        let c = Context::new(Box::leak(Box::new(serde_json::json!({ "platform": "windows", "case_insensitive_paths": true,
+            "live_cwd": "C:\\Users\\cd\\proj", "home_dir": "C:\\Users\\cd",
+            "trusted_directories": {"primary": {"resolved": ["C:\\Users\\cd\\proj"]}, "additional": []} })))).raw;
+        for file_path in ["C:/Users/cd/proj/a.rs", "C:\\Users\\cd\\proj\\src\\a.rs", "src/a.rs"] {
+            assert_eq!(judge_tools(&d, &[edit_tool("t", "Write", serde_json::json!({"file_path": file_path}))], c).remove(0).1,
+                Verdict::NotFlagged, "{file_path}");
+        }
+        assert!(matches!(judge_tools(&d, &[edit_tool("t", "Write", serde_json::json!({"file_path": "D:\\proj\\a.rs"}))], c).remove(0).1,
+            Verdict::Flagged { hits, .. } if hits == [hit("outside_trusted_write", "write", "/d/proj/a.rs")]),
+            "信任目录在 C 盘，写到 D 盘：在外");
+        // 大小写折叠跟着开关走，两个入口同步（live_cwd 是小写 proj，信任目录是大写 Proj）
+        let mk = |ci: bool| Context::new(Box::leak(Box::new(serde_json::json!({
+            "platform": "windows", "case_insensitive_paths": ci, "live_cwd": "/c/Users/cd/proj", "home_dir": "/c/Users/cd",
+            "trusted_directories": {"primary": {"resolved": ["/c/Users/cd/Proj"]}, "additional": []} })))).raw;
+        let edit = |c: &serde_json::Value| judge_tools(&d, &[edit_tool("t", "Write", serde_json::json!({"file_path": "src/a.rs"}))], c).remove(0).1;
+        // 不折叠大小写：目标 /c/Users/cd/proj/… 不在信任目录 /c/Users/cd/Proj 之下 → 拦；折叠后 → 在内 → 放行
+        assert_eq!(edit(mk(false)),
+            Verdict::Flagged { explanation: write_expl.clone(), hits: [hit("outside_trusted_write", "write", "/c/Users/cd/proj/src/a.rs")].into() });
+        assert_eq!(judge_bash(&d, "echo x > src/a.rs", mk(false)), Judgement::Block { source: RuleSource::Builtin,
+            explanation: write_expl.clone(), hits: [hit("outside_trusted_write", "write", "/c/Users/cd/proj/src/a.rs")].into() });
+        assert_eq!(edit(mk(true)), Verdict::NotFlagged);
+        assert_eq!(judge_bash(&d, "echo x > src/a.rs", mk(true)), Judgement::Allow);
+    }
+
+    /// 规则 3 设成只记录：编辑工具与 Bash 一样只记录——Observed，wire 上 not_flagged，命中带动作与目标
+    #[test]
+    fn edit_tool_outside_write_in_log_mode_is_observed() {
+        assert_eq!(verdict_of_input(&write_log(), "Write", serde_json::json!({"file_path": "~/.bashrc"})),
+            Verdict::Observed { hits: [hit("outside_trusted_write", "write", "/c/users/cd/.bashrc")].into() });
+        let tools = vec![edit_tool("t1", "Edit", serde_json::json!({"file_path": "~/.bashrc"}))];
         assert_eq!(verdicts_to_results_json(&judge_tools(&write_log(), &tools, ctx().raw))[0]["status"]["tool_uses"]["t1"],
             serde_json::json!({"type": "evaluated", "outcome": "not_flagged"}));
     }

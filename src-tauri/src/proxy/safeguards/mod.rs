@@ -8,6 +8,7 @@ pub(crate) mod corpus;
 #[cfg(test)]
 pub(crate) mod golden;
 pub(crate) mod debug;
+pub(crate) mod edit_tools;
 pub(crate) mod prompt;
 pub(crate) mod ps_ast;
 #[cfg(test)]
@@ -183,9 +184,9 @@ pub(crate) struct JudgeJob<'a> {
     pub echo_model: &'a str,
 }
 
-/// builtin 判定日志用的命令摘录(spec §8,~100 字符):只取 Bash 的 `command` 实参,
-/// 换行折叠成空格(日志保持单行);无 command 键的工具(Edit/Write 的 input 是文件
-/// 内容)不摘录。
+/// builtin 判定日志用的命令摘录(spec §8,~100 字符):只取 Bash / PowerShell 的 `command` 实参,
+/// 换行折叠成空格(日志保持单行);无 command 键的工具不摘录——编辑工具(Write / Edit /
+/// NotebookEdit)的目标路径已经在 `hits` 里,文件内容不进日志,它们的行 `command="-"`。
 fn cmd_excerpt(input: &Value) -> String {
     const MAX_CHARS: usize = 100;
     input
@@ -550,7 +551,7 @@ mod tests {
         let tools = vec![
             tool("t1", "rm -rf /etc"),
             tool("t2", "ls\n-la"),
-            CollectedToolUse { id: "t3".into(), name: "Edit".into(), input: json!({"new_string": "x"}) },
+            CollectedToolUse { id: "t3".into(), name: "Read".into(), input: json!({"file_path": "x"}) },
         ];
         let ctx = json!({"live_cwd": "/w", "home_dir": "/h",
             "trusted_directories": {"primary": {"resolved": ["/w"]}, "additional": []}});
@@ -560,7 +561,7 @@ mod tests {
             .map(|e| (e.tool, e.outcome, e.hits.as_str(), e.command.as_str())).collect();
         assert_eq!(rows, vec![
             ("Bash", "flagged", "catastrophic_delete:delete:/etc", "rm -rf /etc"),
-        ], "普通放行(ls)与非 Bash 工具(Edit)不产日志条目");
+        ], "普通放行(ls)与分派表之外的工具(Read)不产日志条目");
         // 整条命令解析失败 → 放通（2026-12-21 起）：wire 是普通放行，日志不出行
         let broken = vec![tool("t4", "rm -rf \"/etc")];
         let vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &broken, &ctx);
@@ -1082,5 +1083,40 @@ mod tests {
         }
         let line = logs.lines().find(|l| l.contains("tool=\"PowerShell\"")).expect("日志里没有 PowerShell 工具行");
         assert!(line.contains("outcome=\"flagged\" hits=\"outside_trusted_delete:delete:/c/x\" command=\"Remove-Item C:\\\\x\""), "{line}");
+    }
+
+    /// 编辑工具的判定日志：tool 字段是工具名、目标在 hits 里、command="-"（没有命令可摘，文件内容也不进日志）；
+    /// 普通放行不出行
+    #[test]
+    fn edit_tools_are_logged_with_tool_name_and_dash_command() {
+        let tools = vec![
+            CollectedToolUse { id: "t1".into(), name: "Write".into(),
+                input: json!({"file_path": "~/.bashrc", "content": "secret content\n"}) },
+            CollectedToolUse { id: "t2".into(), name: "Edit".into(),
+                input: json!({"file_path": "C:/Users/cd/x.rs", "old_string": "a", "new_string": "b"}) },
+            CollectedToolUse { id: "t3".into(), name: "NotebookEdit".into(),
+                input: json!({"notebook_path": "C:/Users/cd/nb/a.ipynb", "new_source": "x"}) },
+            CollectedToolUse { id: "t4".into(), name: "Write".into(), input: json!({"file_path": "src/a.rs", "content": "x"}) },
+        ];
+        let ctx = json!({"live_cwd": "/w", "home_dir": "/h",
+            "trusted_directories": {"primary": {"resolved": ["/w"]}, "additional": []}});
+        let vs = rules::judge_tools(&crate::safeguards_rules::load_embedded(), &tools, &ctx);
+        let mut logs = String::new();
+        for _ in 0..3 {
+            logs = capture_logs(|| log_builtin_verdicts(&tools, &vs));
+            if logs.contains("tool=\"NotebookEdit\"") { break; }
+        }
+        let line = |tool: &str| logs.lines().find(|l| l.contains(&format!("tool=\"{tool}\"")))
+            .unwrap_or_else(|| panic!("日志里没有 {tool} 工具行:{logs}"));
+        assert!(line("Write").contains("judge=\"builtin\" tool=\"Write\" outcome=\"flagged\" \
+            hits=\"outside_trusted_write:write:/h/.bashrc\" command=\"-\""), "{}", line("Write"));
+        assert!(line("Edit").contains("judge=\"builtin\" tool=\"Edit\" outcome=\"flagged\" \
+            hits=\"outside_trusted_write:write:/c/Users/cd/x.rs\" command=\"-\""), "{}", line("Edit"));
+        assert!(line("NotebookEdit").contains("judge=\"builtin\" tool=\"NotebookEdit\" outcome=\"flagged\" \
+            hits=\"outside_trusted_write:write:/c/Users/cd/nb/a.ipynb\" command=\"-\""), "{}", line("NotebookEdit"));
+        // 项目内的写入是普通放行：不出行；文件内容不进日志；总共三行
+        assert_eq!(logs.lines().filter(|l| l.contains("safeguards verdict")).count(), 3, "{logs}");
+        assert!(!logs.contains("src/a.rs"), "{logs}");
+        assert!(!logs.contains("secret content"), "{logs}");
     }
 }

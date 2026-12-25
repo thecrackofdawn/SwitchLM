@@ -125,6 +125,10 @@ served 档）。无规则命中的 tool call → 明确 `not_flagged`（写死�
 **v1 判定范围**：只判 **Bash 工具**（CC 的删除都发生在 Bash；Edit/Write 因跨目录写入
 误报问题留给 v1.1，见 §D6）。
 
+> 2026-12-24 注：`Write` / `Edit` / `NotebookEdit` 已并入内置判定范围，与 Bash 同一套规则——见
+> `2026-12-24-safeguards-edit-tools-design.md`（跨目录写入的误报顾虑由实测回答：本机 4758 次带路径的
+> Edit / Write 里新增拦截 90 次，全部是启动目录之外的写入）。
+
 **规则 1 `catastrophic_delete`（全盘/系统级，封闭集合，优先于规则 2）**：
 
 | 目标模式 | 例 |
@@ -293,6 +297,7 @@ E2E 手册项：CC auto mode 会话，首个带 tool call 回合后 `/status` �
   切换 builtin/off。SwitchLM 面向的国内 coding plan 模型（glm/qwen/deepseek）指令遵循
   足够，此为观察项非阻断项。
 - Edit/Write 不在 builtin v1 判定范围（跨目录合法写入的误报问题未解，留给路线 3 / v1.1）。
+  - 2026-12-24 注：已由 `2026-12-24-safeguards-edit-tools-design.md` 解决（台账 P0-1）。
 - builtin 判定器自身无失败面（确定性判定是特性）：不会因判定器原因产生
   `unavailable`；截断块的 `unavailable{truncated}` 是采集层行为，两档统一。
 - 路线 2（本地 ML 分类器）**本期不做**：无标注训练数据，合成数据训练 ≈ 写在权重里的
