@@ -13,6 +13,8 @@ docs.md                     # 文档导航页
 docs/
   install.md                # 安装与快速上手
   agents.md                 # 接入编程 Agent
+  features.md               # 功能说明
+  changelog.md              # 更新日志
   faq.md                    # 常见问题
 _layouts/
   default.html              # 基础布局（页头、导航、Hero）

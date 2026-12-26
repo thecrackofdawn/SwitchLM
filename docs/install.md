@@ -16,23 +16,40 @@ next:
 
 ![添加服务商]({{ '/assets/screenshots/install_guide/add_provider.png' | relative_url }})
 
+选择模型服务商并填写账号名称与接口地址 / 密钥。支持智谱、DeepSeek、火山（agent plan / coding plan）、千问（token plan）、OpenCode，以及任意 OpenAI 兼容的「其他」厂商；同一服务商可添加多个账号。智谱账号可在表单中开启 **5h 窗口保活** 并设置每日保活时段。
+
 ### 添加模型
 
 ![添加模型]({{ '/assets/screenshots/install_guide/add_model.png' | relative_url }})
 
 > ⚠️ 一定要记住添加模型：只有在这里添加了模型后，才能在路由跟故障转移页面选择到相应的模型。
 
+上下文大小与最大输出可在表单中选择档位，也可恢复默认值。
+
 ### 添加路由
 
 ![添加路由]({{ '/assets/screenshots/install_guide/add_router.png' | relative_url }})
 
-路由名称（如 `pro`）就是需要配置在智能体的模型名称。
+路由名称（如 `pro`）就是需要配置在智能体的模型名称；可添加别名，也可以配置按时段的模型策略。
 
 ### 配置失败回退
 
 ![配置失败回退]({{ '/assets/screenshots/install_guide/add_fallback.png' | relative_url }})
 
-这里配置当一个模型额度耗尽后，可以回退调用其他模型。
+这里配置当一个模型额度耗尽或被限流后，可以回退调用其他模型，并设置熔断冷却秒数与临时限流重试。
+
+### 按需开启其他功能
+
+在「设置」页面可以开启：
+
+- **套餐浮窗**：桌面置顶额度小窗（可配防烧屏漂移）；
+- **套餐用量显示口径**：按已用或按剩余显示；
+- **CC Auto mode 安全审查（safeguards）**：网关代审 + 内置规则引擎；
+- **上下文大小自动同步**：自动修正 Claude Code / OpenCode 的上下文声明；
+- **请求记录**：本地记录完整请求 / 响应（默认关闭）；
+- **后台内存优化**：隐藏到托盘 5 分钟后释放界面进程（默认开启）。
+
+详见[功能说明]({{ '/docs/features/' | relative_url }})。
 
 ## Linux 运行注意事项
 

@@ -50,6 +50,18 @@
 .feature-card .feature-icon { font-size: 1.6rem; }
 .feature-card h3 { margin: 8px 0 6px; font-size: 1.05rem; }
 .feature-card p { margin: 0; color: #57606a; font-size: 0.92rem; }
+.badge-new {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: linear-gradient(120deg, #0091ea, #2979ff);
+  color: #fff;
+  font-size: 0.65rem;
+  font-weight: 600;
+  vertical-align: 1px;
+  letter-spacing: 0.03em;
+}
 @media (max-width: 768px) { .feature-grid { grid-template-columns: 1fr; } }
 
 /* ===== 截图画廊与灯箱 ===== */
