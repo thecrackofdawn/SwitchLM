@@ -20,3 +20,7 @@ Gemfile.lock
 # OS
 .DS_Store
 Thumbs.db
+
+# Local worktree files
+/.claude/
+/CLAUDE.md
